@@ -24,8 +24,13 @@ def ghidra_available() -> bool:
 
 
 def run_ghidra(exe_path: str | Path, out_json: str | Path,
-               ghidra_home: str | None = None, timeout: int = 300) -> Path:
-    """对单个 exe 执行 headless 分析+反编译, 产出 JSON. 返回 JSON 路径."""
+               ghidra_home: str | None = None, timeout: int = 300,
+               emulate: bool = False) -> Path:
+    """对单个 exe 执行 headless 分析+反编译, 产出 JSON. 返回 JSON 路径.
+
+    emulate: 开启 Ghidra 内 DOS 仿真执行覆盖 (实验性, 默认关 —— x86 实模式
+             EmulatorHelper 存在 context 寄存器折叠等上游限制, 见 M3 备注).
+    """
     exe_path = Path(exe_path).resolve()
     out_json = Path(out_json).resolve()
     out_json.parent.mkdir(parents=True, exist_ok=True)
@@ -45,6 +50,7 @@ def run_ghidra(exe_path: str | Path, out_json: str | Path,
            "-import", str(exe_path),
            "-scriptPath", str(SCRIPT_DIR),
            "-postScript", "ExportFunctions.java", str(out_json),
+           "emu" if emulate else "noemu",
            "-deleteProject"]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
                           encoding="utf-8", errors="replace")
