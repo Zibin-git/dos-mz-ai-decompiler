@@ -26,7 +26,10 @@ interface Task {
   filename: string;
   mz?: MzInfo;
   error?: string | null;
-  report?: { summary: Record<string, number | boolean | string | null | any[]>; functions: FnInfo[] };
+  report?: { summary: Record<string, number | boolean | string | null | any[]>;
+             functions: FnInfo[];
+             llm?: Record<string, {summary?: string; conclusion?: string;
+                                   mode: string; meta?: {reason?: string; model?: string}}>; };
 }
 
 export default function App() {
@@ -136,6 +139,34 @@ export default function App() {
               </>
             )}
           </div>
+        </section>
+      )}
+
+      {task?.report?.llm && (
+        <section className="llm-panel">
+          <h3>LLM 技能层（试验版：confidence ≤ 0.6，推测_ 前缀）</h3>
+          {task.report.llm.p2_trace_digest && (
+            <div className="llm-block">
+              <b>P2 trace 摘要</b>
+              <span className={`mode mode-${task.report.llm.p2_trace_digest.mode}`}>
+                {task.report.llm.p2_trace_digest.mode === "llm"
+                  ? `LLM·${task.report.llm.p2_trace_digest.meta?.model ?? ""}`
+                  : `规则降级 (${task.report.llm.p2_trace_digest.meta?.reason ?? ""})`}
+              </span>
+              <p>{task.report.llm.p2_trace_digest.summary}</p>
+            </div>
+          )}
+          {task.report.llm.p3_evidence_reasoning && (
+            <div className="llm-block">
+              <b>P3 佐证推理</b>
+              <span className={`mode mode-${task.report.llm.p3_evidence_reasoning.mode}`}>
+                {task.report.llm.p3_evidence_reasoning.mode === "llm"
+                  ? `LLM·${task.report.llm.p3_evidence_reasoning.meta?.model ?? ""}`
+                  : `规则降级 (${task.report.llm.p3_evidence_reasoning.meta?.reason ?? ""})`}
+              </span>
+              <p>{task.report.llm.p3_evidence_reasoning.conclusion}</p>
+            </div>
+          )}
         </section>
       )}
     </div>

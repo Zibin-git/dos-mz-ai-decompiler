@@ -18,12 +18,14 @@ from pydantic import BaseModel
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "emulator"))
 sys.path.insert(0, str(ROOT / "backend"))
+sys.path.insert(0, str(ROOT / "skills"))
 
 import mz_parser                       # noqa: E402
 import ghidra_runner                   # noqa: E402
 import dosboxx_runner                  # noqa: E402
 import trace_normalizer                # noqa: E402
 import cross_validator                 # noqa: E402
+import probe_patcher                   # noqa: E402
 
 DATA = Path(ROOT / "data")
 UPLOADS = DATA / "uploads"
@@ -60,6 +62,22 @@ def _pipeline(task_id: str, dynamic: bool):
         gh_json = ghidra_runner.run_ghidra(exe, out_dir / "ghidra_export.json")
         t["static"] = json.loads(Path(gh_json).read_text(encoding="utf-8"))
 
+        # ---- stub 探针补丁 (M4.5 地址级命中) ----
+        # 失败不致命: 探针未应用时动态阶段退回行为证据链
+        _set(task_id, progress="stub 探针补丁中")
+        probe_map = None
+        dyn_exe = exe
+        try:
+            probe_map = probe_patcher.apply_probe(exe, out_dir / "probe.exe",
+                                                  t["static"], t["mz"])
+            if probe_map.get("probe_applied"):
+                dyn_exe = out_dir / "probe.exe"
+                _set(task_id, probe_map=probe_map)
+            else:
+                probe_map = None
+        except Exception as pe:  # noqa: BLE001
+            _set(task_id, probe_warning=f"探针补丁失败: {pe}")
+
         if dynamic:
             # ---- 动态 ----
             # DOSBox-X 无头 INT21 日志偶发行缺失 -> 连跑 2 次合并事件流 (M3 稳定性对策)
@@ -67,7 +85,7 @@ def _pipeline(task_id: str, dynamic: bool):
             runs = []
             exec_name = None
             for i in range(2):
-                run = dosboxx_runner.run_traced(exe, out_dir / f"dyn_run{i+1}", timeout=180)
+                run = dosboxx_runner.run_traced(dyn_exe, out_dir / f"dyn_run{i+1}", timeout=180)
                 exec_name = run.get("exec_name", exec_name)
                 runs.append(trace_normalizer.normalize(run["log_path"]))
             trace = trace_normalizer.merge(runs)
@@ -81,7 +99,23 @@ def _pipeline(task_id: str, dynamic: bool):
             _set(task_id, status="validating", progress="静态×动态交叉验证中")
             # 用 DOS 8.3 短名做窗口归因匹配 (EXEC/文件读取日志里是该短名)
             report = cross_validator.cross_validate(t["static"], trace,
-                                                    exe_name=exec_name or exe.name)
+                                                    exe_name=exec_name or exe.name,
+                                                    probe_map=probe_map)
+
+            # ---- LLM 技能槽 (P2 摘要 + P3 佐证推理, 试验版 GLM-4-Flash) ----
+            # 失败/未配置均降级规则版, 不阻塞流水线
+            _set(task_id, progress="LLM 技能槽推理中")
+            report["llm"] = {}
+            try:
+                import p2_trace_digest
+                report["llm"]["p2_trace_digest"] = p2_trace_digest.summarize(trace, report["summary"])
+            except Exception as e:  # noqa: BLE001
+                report["llm"]["p2_trace_digest"] = {"mode": "error", "meta": {"reason": str(e)}}
+            try:
+                import p3_evidence_reason
+                report["llm"]["p3_evidence_reasoning"] = p3_evidence_reason.reason(report)
+            except Exception as e:  # noqa: BLE001
+                report["llm"]["p3_evidence_reasoning"] = {"mode": "error", "meta": {"reason": str(e)}}
         else:
             report = {"summary": {"static_functions": len(t["static"].get("functions", [])),
                                   "confirmed": None, "dynamic": False},

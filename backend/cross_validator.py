@@ -47,6 +47,9 @@ INT21_FUNCS = {
 # DOS 装载器自身引入的功能号 (EXEC 链路), 不作为程序语义证据
 LOADER_AHS = {0x4A, 0x4B}
 
+# stub 探针标记功能号 (AH=30h), 语义统计中需剔除 (M4.5)
+MARKER_AH = 0x30
+
 
 def _load_functions(ghidra_json: dict) -> list[dict]:
     fns = []
@@ -85,7 +88,8 @@ def _static_int21(ghidra_json: dict) -> list[dict]:
     return out
 
 
-def cross_validate(ghidra_json: dict, trace: dict, exe_name: str | None = None) -> dict:
+def cross_validate(ghidra_json: dict, trace: dict, exe_name: str | None = None,
+                   probe_map: dict | None = None) -> dict:
     fns = _load_functions(ghidra_json)
     executed = set(trace.get("executed_addrs", []))
     int_events = trace.get("interrupt_events", [])
@@ -104,6 +108,13 @@ def cross_validate(ghidra_json: dict, trace: dict, exe_name: str | None = None) 
     per_fn = {f["name"]: {"entry": f"0x{f['entry']:x}", "executed": False,
                           "hit_count": 0, "int21": [], "hit_source": []} for f in fns}
     dynamic_only = set()
+
+    # ---- M4.5: stub 探针标记映射 ----
+    marker_to_fn: dict[int, dict] = {}
+    if probe_map:
+        for k, v in probe_map.items():
+            if k.isdigit() and isinstance(v, dict):
+                marker_to_fn[int(k)] = v
 
     # 仿真命中 (入口地址精确匹配)
     for addr in emu_executed:
@@ -129,6 +140,9 @@ def cross_validate(ghidra_json: dict, trace: dict, exe_name: str | None = None) 
         f = _find_function(fns, ev.get("addr") or 0) if ev.get("addr") else None
         int_no = ev.get("int_no")
         ah = ev.get("ah")
+        al = ev.get("al")
+        if int_no == 21 and ah == MARKER_AH and al in marker_to_fn:
+            continue    # 探针标记调用, 不计入语义 int21 列表
         if int_no == 21:
             if ah is not None and ah in INT21_FUNCS:
                 note = f"int 21h AH={ah:02X}h: {INT21_FUNCS[ah]}"
@@ -155,7 +169,33 @@ def cross_validate(ghidra_json: dict, trace: dict, exe_name: str | None = None) 
     for w in windows:
         window_ahs.update(w.get("int21_ahs", []))
     program_ahs = window_ahs - LOADER_AHS   # 程序自己的语义调用 (排除 4B/4A)
+    program_ahs = {a for a in program_ahs if a != (probe_map or {}).get("marker_ah")}
     exec_prog = windows[0].get("exec_program") if windows else None
+
+    # ---- M4.5: stub 探针地址级命中 ----
+    # probe_patcher 在函数入口注入 INT 21h AH=30h AL=idx 标记, 窗口内出现
+    # 即该函数地址级确认 (不再依赖可达性归因).
+    probe_hits_total = 0
+    probe_confirmed_fns: set[str] = set()
+    probe_evidence: list[dict] = []
+    for w in windows:
+        for idx in w.get("probe_markers", []):
+            info_m = marker_to_fn.get(idx)
+            if not info_m:
+                continue
+            probe_hits_total += 1
+            fname = info_m.get("function")
+            if fname and fname in per_fn:
+                per_fn[fname]["executed"] = True
+                per_fn[fname]["hit_count"] += 1
+                if "probe" not in per_fn[fname]["hit_source"]:
+                    per_fn[fname]["hit_source"].append("probe")
+                probe_confirmed_fns.add(fname)
+            probe_evidence.append({
+                "marker_al": idx,
+                "function": fname,
+                "entry": info_m.get("entry"),
+                "window": w.get("exec_program")})
 
     # 加载段提示: 子进程 PSP 段 + 0x10 = 装载模块段 (MZ 镜像基址)
     psp_segs = [w["child_psp_segment"] for w in windows if w.get("child_psp_segment")]
@@ -239,6 +279,14 @@ def cross_validate(ghidra_json: dict, trace: dict, exe_name: str | None = None) 
         info = per_fn[f["name"]]
         status = "confirmed" if info["executed"] else "unexecuted"
         annotations = []
+        if "probe" in info["hit_source"]:
+            ev = next((e for e in probe_evidence if e["function"] == f["name"]), None)
+            annotations.append({
+                "source": "probe",
+                "value": (f"stub 探针地址级命中 (INT 21h AH={MARKER_AH:02X}h "
+                          f"AL={ev['marker_al'] if ev else '?'}, 入口 {f['entry']}, "
+                          "运行时真实执行)"),
+                "confidence": 0.95})
         if "emulation" in info["hit_source"]:
             annotations.append({"source": "emulation", "value": "仿真执行命中该函数入口",
                                 "confidence": 0.95})
@@ -266,7 +314,7 @@ def cross_validate(ghidra_json: dict, trace: dict, exe_name: str | None = None) 
                                         or bool(unique_int21))
     behavior_confirmed = 0
     if emu_status in ("skipped", "error", "missing") and not emu_executed \
-            and behavior_evidence and functions_out:
+            and not probe_confirmed_fns and behavior_evidence and functions_out:
         conf = 0.7
         ev_bits = [f"被测程序 EXEC 加载执行 (窗口归因: {exec_prog})"]
         if con_bytes_program:
@@ -316,6 +364,9 @@ def cross_validate(ghidra_json: dict, trace: dict, exe_name: str | None = None) 
             "program_int21_ahs": sorted(program_ahs),
             "static_int21_ahs": sorted(static_ahs),
             "semantic_bridges": bridges,
+            "probe_hits_total": probe_hits_total,
+            "probe_confirmed_functions": sorted(probe_confirmed_fns),
+            "probe_evidence": probe_evidence,
             "runtime_load_segment_hint": f"0x{load_seg_hint:x}" if load_seg_hint else None,
             "ghidra_image_base": f"0x{ghidra_base:x}",
             "int21_calls": unique_int21,

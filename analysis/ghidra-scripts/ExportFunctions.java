@@ -435,12 +435,39 @@ public class ExportFunctions extends GhidraScript {
                     ? res.getDecompiledFunction().getC()
                     : "// 反编译失败: " + (res != null ? res.getErrorMessage() : "timeout");
             long bodyLen = f.getBody() != null ? f.getBody().getNumAddresses() : 0;
+
+            // 探针信息 (M4.5): 入口前 4 条指令的长度/助记符/字节 —— stub 探针
+            // 补丁器用它判定入口字节组是否可安全搬移 (无相对分支/边界对齐)
+            StringBuilder probe = new StringBuilder();
+            {
+                List<String> lens = new ArrayList<>();
+                List<String> mnems = new ArrayList<>();
+                StringBuilder hex = new StringBuilder();
+                Address a = f.getEntryPoint();
+                for (int k = 0; k < 4; k++) {
+                    Instruction i2 = currentProgram.getListing().getInstructionAt(a);
+                    if (i2 == null) break;
+                    lens.add(String.valueOf(i2.getLength()));
+                    mnems.add("\"" + esc(i2.getMnemonicString()) + "\"");
+                    try {
+                        byte[] bs = new byte[i2.getLength()];
+                        currentProgram.getMemory().getBytes(a, bs);
+                        for (byte bb : bs) hex.append(String.format("%02X", bb));
+                    } catch (Exception e) { break; }
+                    a = a.add(i2.getLength());
+                }
+                probe.append("\"probe\": {\"lens\": [").append(String.join(",", lens))
+                    .append("], \"mnems\": [").append(String.join(",", mnems))
+                    .append("], \"bytes\": \"").append(hex).append("\"}");
+            }
+
             fnJson.add(new String[]{
                 esc(f.getName()),
                 "0x" + Long.toHexString(f.getEntryPoint().getOffset()),
                 String.valueOf(bodyLen),
                 String.valueOf(f.isThunk()),
-                esc(code)});
+                esc(code),
+                probe.toString()});
             fnEntries.add(f.getEntryPoint());
         }
 
@@ -525,6 +552,7 @@ public class ExportFunctions extends GhidraScript {
                 .append("\"entry\": \"").append(f[1]).append("\", ")
                 .append("\"size\": ").append(f[2]).append(", ")
                 .append("\"isThunk\": ").append(f[3]).append(", ")
+                .append(f[5]).append(", ")
                 .append("\"pseudocode\": \"").append(f[4]).append("\"}");
         }
         json.append("\n  ]\n}\n");

@@ -43,3 +43,14 @@ h1 .sub { font-size: 12px; color: var(--muted); font-weight: 400; margin-left: 8
 .code-head code { color: var(--muted); }
 .note { font-size: 12px; color: var(--ok); background: rgba(63,185,111,.12);
   border: 1px solid var(--ok); border-radius: 6px; padding: 1px 8px; }
+
+.llm-panel { margin-top: 16px; background: var(--card); border: 1px solid var(--border);
+  border-radius: 12px; padding: 10px 14px; }
+.llm-panel h3 { font-size: 13px; font-weight: 500; color: var(--muted); margin: 4px 0 10px; }
+.llm-block { margin-bottom: 10px; }
+.llm-block b { font-size: 12px; margin-right: 8px; }
+.llm-block .mode { font-size: 11px; border-radius: 6px; padding: 1px 8px;
+  background: rgba(63,185,111,.15); color: var(--ok); }
+.llm-block .mode-rule, .llm-block .mode-error { background: rgba(216,163,83,.15);
+  color: #d8a353; }
+.llm-block p { margin: 6px 0 0; font-size: 13px; line-height: 1.6; white-space: pre-wrap; }

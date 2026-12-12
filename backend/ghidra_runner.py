@@ -18,6 +18,26 @@ def _ghidra_home() -> Path:
     return Path(os.environ.get("GHIDRA_HOME", "D:/tools/ghidra_12.2_PUBLIC"))
 
 
+def _subprocess_env() -> dict:
+    """Ghidra 12.2 要求 JDK 21+ (实测 25). JAVA_HOME 未设置时按候选路径自动定位,
+    避免 API 服务环境缺失 JAVA_HOME 导致 headless 直接失败."""
+    env = dict(os.environ)
+    if not env.get("JAVA_HOME"):
+        candidates = [
+            Path("D:/tools/jdk-25.0.5.1+2"),
+            Path("D:/tools/jdk-21.0.13.1+2"),
+        ]
+        env_java = os.environ.get("JAVA_HOME_CANDIDATES")  # 部署方可自定义
+        if env_java:
+            candidates = [Path(p) for p in env_java.split(";")] + candidates
+        for c in candidates:
+            if (c / "bin").exists():
+                env["JAVA_HOME"] = str(c)
+                env["PATH"] = f"{c / 'bin'};{env.get('PATH', '')}"
+                break
+    return env
+
+
 def ghidra_available() -> bool:
     home = _ghidra_home()
     return (home / "support").exists()
@@ -53,7 +73,8 @@ def run_ghidra(exe_path: str | Path, out_json: str | Path,
            "emu" if emulate else "noemu",
            "-deleteProject"]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                          encoding="utf-8", errors="replace")
+                          encoding="utf-8", errors="replace",
+                          env=_subprocess_env())
     log_path = out_json.with_suffix(".ghidra.log")
     log_path.write_text((proc.stdout or "") + "\n---STDERR---\n" + (proc.stderr or ""),
                         encoding="utf-8", errors="replace")
