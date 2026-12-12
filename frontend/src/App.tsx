@@ -26,7 +26,7 @@ interface Task {
   filename: string;
   mz?: MzInfo;
   error?: string | null;
-  report?: { summary: Record<string, number>; functions: FnInfo[] };
+  report?: { summary: Record<string, number | boolean | string | null | any[]>; functions: FnInfo[] };
 }
 
 export default function App() {
@@ -105,6 +105,15 @@ export default function App() {
         <section className="workspace">
           <div className="fn-list">
             <h3>函数（{task.report.summary.static_functions} 静态 / {task.report.summary.confirmed ?? 0} 地址级验证 / {task.report.summary.behavior_confirmed ?? 0} 行为级验证）</h3>
+            {task.report.summary.program_load_evidence === false && (
+              <div className="note">⚠ 未发现被测程序执行证据（EXEC/文件读取窗口未命中）——动态结果不可归因</div>
+            )}
+            {((task.report.summary.semantic_bridges ?? []) as {detail: string; confidence: number}[]).map((b, i) => (
+              <div key={i} className="note">🔗 {b.detail}（置信 {b.confidence}）</div>
+            ))}
+            {task.report.summary.runtime_load_segment_hint && (
+              <div className="note">地址映射提示: Ghidra 装载块 {task.report.summary.ghidra_image_base} ↔ 运行时段 {task.report.summary.runtime_load_segment_hint}</div>
+            )}
             {task.report.functions.map((f) => (
               <div key={f.entry}
                 className={`fn-item ${selected?.entry === f.entry ? "sel" : ""} st-${f.status}`}

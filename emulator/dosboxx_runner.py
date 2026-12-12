@@ -13,6 +13,7 @@ DOSBox-X 为 GPL-2.0, 独立进程使用不构成衍生作品.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -56,6 +57,25 @@ def dosboxx_available() -> bool:
         return False
 
 
+_DOS83_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_!#$%&'{}()\-@^`~]{0,7}$")
+_DOS83_EXT_RE = re.compile(r"^[A-Za-z0-9_!#$%&'{}()\-@^`~]{1,3}$")
+
+
+def dos83_safe_name(exe_name: str) -> str:
+    """DOS 8.3 兼容名 (M4 修正).
+
+    根因: 上传文件名带 sha 前缀 (如 006c36dd_hello.exe) 超出 8.3 限制时,
+    COMMAND.COM 无法执行该程序 —— trace 里只有 mount.com 的 4B/4A/4C,
+    被测程序根本没有运行, 此前的 'AH=4Bh 程序加载证据' 是误归因.
+    短名 (hello.exe) 实测可正常 EXEC 加载 (dyn_v3: EXEC:Execute hello.exe).
+    """
+    stem, dot, ext = exe_name.rpartition(".")
+    stem, ext = stem or exe_name, ext if dot else ""
+    if _DOS83_NAME_RE.match(stem) and (not ext or _DOS83_EXT_RE.match(ext)):
+        return exe_name
+    return "prog.exe"
+
+
 def run_traced(exe_path: str | Path, out_dir: str | Path,
                env_dir: str | Path | None = None, timeout: int = 120,
                trace_level: str = "int21") -> dict:
@@ -71,7 +91,9 @@ def run_traced(exe_path: str | Path, out_dir: str | Path,
     out_dir = Path(out_dir).resolve()
     workdir = out_dir / "c_drive"
     workdir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(exe_path, workdir / exe_path.name)
+    # DOS 8.3 兼容短名 (超长文件名会导致程序不被执行, 见 dos83_safe_name)
+    exec_name = dos83_safe_name(exe_path.name)
+    shutil.copy2(exe_path, workdir / exec_name)
 
     if env_dir:
         env_dir = Path(env_dir).resolve()
@@ -86,7 +108,7 @@ def run_traced(exe_path: str | Path, out_dir: str | Path,
     conf = out_dir / "dosbox-x.conf"
     conf.write_text(CONF_TEMPLATE.format(logfile=logfile.as_posix(),
                                          workdir=workdir.as_posix(),
-                                         exename=exe_path.name), encoding="utf-8")
+                                         exename=exec_name), encoding="utf-8")
 
     cmd = [str(_dosboxx_exe()), "-conf", str(conf), "-silent"]
     if trace_level == "int21":
@@ -103,4 +125,4 @@ def run_traced(exe_path: str | Path, out_dir: str | Path,
             "请检查 [log] logfile 配置与 -log-int21 参数. stderr 摘要: "
             + (proc.stderr or "")[:500])
     return {"log_path": str(logfile), "returncode": proc.returncode, "seconds": seconds,
-            "conf": str(conf), "trace_level": trace_level}
+            "conf": str(conf), "trace_level": trace_level, "exec_name": exec_name}

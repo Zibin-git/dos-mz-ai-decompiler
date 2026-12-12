@@ -65,8 +65,10 @@ def _pipeline(task_id: str, dynamic: bool):
             # DOSBox-X 无头 INT21 日志偶发行缺失 -> 连跑 2 次合并事件流 (M3 稳定性对策)
             _set(task_id, status="dynamic_running", progress="DOSBox-X 克隆环境插桩运行中 (2 轮)")
             runs = []
+            exec_name = None
             for i in range(2):
                 run = dosboxx_runner.run_traced(exe, out_dir / f"dyn_run{i+1}", timeout=180)
+                exec_name = run.get("exec_name", exec_name)
                 runs.append(trace_normalizer.normalize(run["log_path"]))
             trace = trace_normalizer.merge(runs)
             _set(task_id, progress="trace 归一化中")
@@ -77,7 +79,9 @@ def _pipeline(task_id: str, dynamic: bool):
 
             # ---- 交叉验证 ----
             _set(task_id, status="validating", progress="静态×动态交叉验证中")
-            report = cross_validator.cross_validate(t["static"], trace, exe_name=exe.name)
+            # 用 DOS 8.3 短名做窗口归因匹配 (EXEC/文件读取日志里是该短名)
+            report = cross_validator.cross_validate(t["static"], trace,
+                                                    exe_name=exec_name or exe.name)
         else:
             report = {"summary": {"static_functions": len(t["static"].get("functions", [])),
                                   "confirmed": None, "dynamic": False},

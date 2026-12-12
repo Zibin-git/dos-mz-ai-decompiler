@@ -1,12 +1,27 @@
-"""静态 × 动态交叉验证器 (DESIGN.md §P3, M3 版).
+"""静态 × 动态交叉验证器 (DESIGN.md §P3, M4 版).
 
 证据源:
 - Ghidra 仿真执行覆盖 (emulation.executed): headless 内 DOS 最小环境运行,
   函数入口断点记录 —— 地址级命中匹配的主证据 (M3);
-- DOSBox-X int21/文件 I/O 日志: DOS 行为证据 (AH 功能号语义), 无地址级信息;
-- 置信度规则: 动态证据 > 静态推断 (annotations.source = emulation/dynamic).
+- Ghidra 静态 INT21 语义 (int21_static): 指令级 MOV AH,imm 回溯 (M4);
+- DOSBox-X 程序窗口 (attribute_program_window): 按被测程序名切窗归因,
+  CON 输出字节数 / int21 功能号 / 加载段提示 (M4 修正误归因);
+- 语义桥 (M4): 静态字符串长度 ↔ 窗口输出字节数; 静态 AH ↔ 动态 AH 交集.
+
+M4 误归因修正: 此前 "AH=4Bh 全局出现即程序加载证据" 会把 DOSBox-X autoexec
+的 mount.com 误归因给被测程序 (sha 长文件名导致程序实际未执行). 现在程序
+加载证据 = 被测程序 EXEC/文件读取窗口命中, 匹配不到则诚实标记未执行.
 """
 from __future__ import annotations
+
+try:
+    import trace_normalizer  # app.py 已注入 emulator 路径
+except ImportError:  # 独立运行 (单测/CLI)
+    import os
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                    "..", "emulator"))
+    import trace_normalizer
 
 # int 21h 常用功能号 -> 语义 (M2 最小集, M4 由 LLM 技能槽扩充)
 INT21_FUNCS = {
@@ -29,6 +44,9 @@ INT21_FUNCS = {
     0x4C: "终止程序, 返回码 AL (AH=4Ch)",
 }
 
+# DOS 装载器自身引入的功能号 (EXEC 链路), 不作为程序语义证据
+LOADER_AHS = {0x4A, 0x4B}
+
 
 def _load_functions(ghidra_json: dict) -> list[dict]:
     fns = []
@@ -50,6 +68,21 @@ def _find_function(fns: list[dict], addr: int) -> dict | None:
         if f["entry"] <= addr < f["entry"] + max(f["size"], 1):
             return f
     return None
+
+
+def _static_int21(ghidra_json: dict) -> list[dict]:
+    """Ghidra 静态 INT21 提取结果: [{addr, ah, function, dx, string}]"""
+    out = []
+    for c in ghidra_json.get("int21_static", []):
+        try:
+            out.append({"addr": c.get("addr"),
+                        "ah": int(c["ah"]) if c.get("ah") is not None else None,
+                        "function": c.get("function"),
+                        "dx": int(c["dx"]) if c.get("dx") is not None else None,
+                        "string": c.get("string")})
+        except (ValueError, TypeError):
+            continue
+    return out
 
 
 def cross_validate(ghidra_json: dict, trace: dict, exe_name: str | None = None) -> dict:
@@ -81,7 +114,7 @@ def cross_validate(ghidra_json: dict, trace: dict, exe_name: str | None = None) 
             if "emulation" not in per_fn[f["name"]]["hit_source"]:
                 per_fn[f["name"]]["hit_source"].append("emulation")
 
-    # DOSBox-X 地址命中 (当前 int21 日志无地址, 留作 heavy 模式扩展)
+    # DOSBox-X 地址命中 (int21 日志无地址; heavy 模式扩展点)
     for addr in executed:
         f = _find_function(fns, addr)
         if f:
@@ -112,21 +145,95 @@ def cross_validate(ghidra_json: dict, trace: dict, exe_name: str | None = None) 
         else:
             global_int21.append(note)
 
-    # DOS 级行为证据 (无地址级 trace 时的兜底证据链)
-    dos_ev = trace.get("dos_events", []) or []
-    exec_progs = [e.get("program") for e in dos_ev if e.get("kind") == "exec" and e.get("program")]
-    if exe_name:
-        stem = exe_name.lower().rsplit(".", 1)[0]
-        exec_prog = next((p for p in exec_progs if stem in str(p).lower()), None)
-    else:
-        exec_prog = exec_progs[-1] if exec_progs else None
-    con_writes = sum(1 for e in dos_ev if e.get("kind") == "con_write")
-    string_output_evidence = con_writes > 0
-    # 程序加载证据: int21 AH=4Bh (EXEC 子系统日志只记 DOSBox-X 自身启动的命令,
-    # 被测程序本身不出现, AH=4B 是其被 COMMAND.COM 加载执行的行为证据)
-    int21_ahs = {ev.get("ah") for ev in int_events if ev.get("int_no") == 21}
-    program_load_evidence = 0x4B in int21_ahs
+    # ---- M4: 程序窗口归因 (按被测程序名切窗, 拒绝 mount.com 误归因) ----
+    windows = trace_normalizer.attribute_program_window(trace, exec_name=exe_name)
+    attributed = bool(windows)
+    con_bytes_program = sum(w.get("con_write_bytes", 0) for w in windows)
+    con_count_program = sum(w.get("con_write_count", 0) for w in windows)
+    window_output_bytes = [w.get("con_write_bytes", 0) for w in windows]
+    window_ahs: set[int] = set()
+    for w in windows:
+        window_ahs.update(w.get("int21_ahs", []))
+    program_ahs = window_ahs - LOADER_AHS   # 程序自己的语义调用 (排除 4B/4A)
+    exec_prog = windows[0].get("exec_program") if windows else None
 
+    # 加载段提示: 子进程 PSP 段 + 0x10 = 装载模块段 (MZ 镜像基址)
+    psp_segs = [w["child_psp_segment"] for w in windows if w.get("child_psp_segment")]
+    load_seg_hint = (min(psp_segs) + 0x10) if psp_segs else None
+    try:
+        ghidra_base = int(str((ghidra_json.get("program") or {}).get("image_base", "0x0")), 16)
+    except ValueError:
+        ghidra_base = 0
+
+    # 全局 int21 (兼容 M3 字段): 两轮全量
+    int21_ahs_all = {ev.get("ah") for ev in int_events if ev.get("int_no") == 21}
+    con_writes_global = sum(1 for e in trace.get("dos_events", []) or []
+                            if e.get("kind") == "con_write")
+
+    # ---- M4: 语义桥 ----
+    bridges: list[dict] = []
+    static_int21 = _static_int21(ghidra_json)
+
+    # 桥 1: 输出语义 (静态字符串长度 ↔ 窗口 CON 输出字节数)
+    # 优先用 DX 回溯直接读出的 '$' 结尾字符串 (精确, 无扫描 artifact);
+    # 回退到通用字符串扫描 (±1 容差, AH=09h 输出 $ 前内容, 计数含终止符差异)
+    # 注意: 按单窗口比对 (多轮 trace 合并时总字节数 = 单轮 × 轮数, 不能直接比)
+    strings = ghidra_json.get("strings", [])
+    output_bridge = None
+    bridge_kind = None
+    matched_bytes = None
+    for c in static_int21:
+        s = c.get("string")
+        if c.get("ah") == 0x09 and s and len(s) >= 4:
+            for wb in window_output_bytes:
+                if wb in (len(s), len(s) + 1):
+                    output_bridge = {"string": s, "string_len": len(s), "addr": c.get("addr")}
+                    bridge_kind = "dx_exact"
+                    matched_bytes = wb
+                    break
+        if output_bridge:
+            break
+    if output_bridge is None:
+        for s in strings:
+            try:
+                slen = len(s.get("value", ""))
+            except TypeError:
+                continue
+            if slen < 4:
+                continue
+            for wb in window_output_bytes:
+                if wb in (slen, slen + 1):
+                    output_bridge = {"string": s.get("value"), "string_len": slen,
+                                     "addr": s.get("addr")}
+                    bridge_kind = "scan_approx"
+                    matched_bytes = wb
+                    break
+            if output_bridge:
+                break
+    if output_bridge:
+        bridges.append({
+            "type": "output_semantics",
+            "match": bridge_kind,
+            "detail": (f"静态字符串 '{output_bridge['string']}' ({output_bridge['string_len']} 字符)"
+                       f" ↔ 程序窗口 CON 输出 {matched_bytes} 字节, 长度匹配"
+                       " → AH=09h 显示语义确认"),
+            "confidence": 0.85 if bridge_kind == "dx_exact" else 0.8,
+        })
+
+    # 桥 2: INT21 语义 (静态 MOV AH 回溯 ↔ 动态窗口功能号交集)
+    static_ahs = {c["ah"] for c in static_int21 if c["ah"] is not None}
+    ah_overlap = static_ahs & program_ahs
+    if ah_overlap:
+        bridges.append({
+            "type": "int21_semantics",
+            "detail": (f"静态 INT21 提取 {sorted(f'AH={a:02X}h' for a in static_ahs)} "
+                       f"∩ 动态窗口实际调用 {sorted(f'AH={a:02X}h' for a in program_ahs)}"
+                       f" = {sorted(f'AH={a:02X}h' for a in ah_overlap)}"
+                       f" ({'; '.join(INT21_FUNCS[a] for a in sorted(ah_overlap))})"),
+            "confidence": 0.9,
+        })
+
+    # ---- 函数判定 ----
     functions_out = []
     for f in fns:
         info = per_fn[f["name"]]
@@ -149,24 +256,42 @@ def cross_validate(ghidra_json: dict, trace: dict, exe_name: str | None = None) 
         })
 
     confirmed = sum(1 for x in functions_out if x["status"] == "confirmed")
-    # 去重保持顺序
     seen: set[str] = set()
     unique_int21 = [n for n in global_int21 if not (n in seen or seen.add(n))]
 
-    # 行为证据降级 (M3): 仿真覆盖不可用时, DOS 行为证据链
-    # (AH=4B 程序被加载执行 + CON 输出/系统调用) 可将入口函数标为
-    # behavior_confirmed —— 诚实标注无地址级覆盖
-    behavior_evidence = program_load_evidence and (string_output_evidence or bool(unique_int21))
+    # ---- 行为证据链 (M4 修正: 以程序窗口归因为准) ----
+    # attributed=True 表示被测程序确实被 EXEC 加载执行; 窗口内的输出/系统
+    # 调用为程序自身行为. 无地址级覆盖时入口函数按可达性归因 behavior_confirmed.
+    behavior_evidence = attributed and (con_bytes_program > 0 or bool(program_ahs)
+                                        or bool(unique_int21))
     behavior_confirmed = 0
     if emu_status in ("skipped", "error", "missing") and not emu_executed \
             and behavior_evidence and functions_out:
+        conf = 0.7
+        ev_bits = [f"被测程序 EXEC 加载执行 (窗口归因: {exec_prog})"]
+        if con_bytes_program:
+            ev_bits.append(f"窗口内 CON 输出 {con_bytes_program} 字节/{con_count_program} 次")
+        if program_ahs:
+            ev_bits.append("程序级 int21 " + ", ".join(
+                f"AH={a:02X}h" for a in sorted(program_ahs)))
+        if bridges:
+            conf = max(b["confidence"] for b in bridges)
+            conf = min(conf, 0.9)   # 无地址级覆盖, 封顶 0.9
         functions_out[0]["status"] = "behavior_confirmed"
         functions_out[0]["annotations"].append({
             "source": "dynamic",
-            "value": "DOS 行为证据链命中: 程序被加载执行 (AH=4Bh) 且有输出/系统调用 "
-                     f"({con_writes} 次 CON 写入; 无地址级覆盖, 入口函数按可达性归因)",
-            "confidence": 0.7})
+            "value": ("DOS 行为证据链命中: " + "; ".join(ev_bits)
+                      + (". 语义桥: " + "; ".join(b["detail"] for b in bridges)
+                         if bridges else "")
+                      + ". 无地址级覆盖, 入口函数按可达性归因"),
+            "confidence": conf})
         behavior_confirmed = 1
+    elif not attributed and functions_out and not emu_executed:
+        functions_out[0]["annotations"].append({
+            "source": "dynamic",
+            "value": ("未发现被测程序执行证据 (无 EXEC/文件读取窗口匹配) —— "
+                      "程序可能未被加载 (文件名不符 8.3?) 或运行失败, 不作行为确认"),
+            "confidence": 0.3})
 
     return {
         "summary": {
@@ -180,9 +305,19 @@ def cross_validate(ghidra_json: dict, trace: dict, exe_name: str | None = None) 
             "executed_addrs_total": len(executed),
             "dynamic_only_addr_count": len(dynamic_only),
             "exec_program": exec_prog,
-            "program_load_evidence": program_load_evidence,
-            "con_write_events": con_writes,
-            "string_output_evidence": string_output_evidence,
+            "program_windows": len(windows),
+            "program_load_evidence": attributed,
+            "program_attribution": (windows[0].get("attribution") if windows else "none"),
+            "con_write_events": con_writes_global,
+            "con_write_bytes_program": con_bytes_program,
+            "con_write_count_program": con_count_program,
+            "program_output_bytes_windows": window_output_bytes,
+            "string_output_evidence": con_bytes_program > 0,
+            "program_int21_ahs": sorted(program_ahs),
+            "static_int21_ahs": sorted(static_ahs),
+            "semantic_bridges": bridges,
+            "runtime_load_segment_hint": f"0x{load_seg_hint:x}" if load_seg_hint else None,
+            "ghidra_image_base": f"0x{ghidra_base:x}",
             "int21_calls": unique_int21,
         },
         "functions": functions_out,
