@@ -14,6 +14,12 @@ SEGOFF_RE = re.compile(r"\b([0-9A-Fa-f]{3,5}):([0-9A-Fa-f]{4})\b")
 INT_RE = re.compile(r"\bINT\s*(\d{1,2})\b", re.IGNORECASE)
 EXEC_RE = re.compile(r"EXEC:Execute\s+(\S+)", re.IGNORECASE)
 CON_WRITE_RE = re.compile(r"FILES:Writing\s+(\d+)\s+bytes?\s+to\s+CON", re.IGNORECASE)
+FILE_READ_RE = re.compile(r"FILES:Reading\s+(\d+)\s+bytes?\s+from\s+(\S+)", re.IGNORECASE)
+ALLOC_RE = re.compile(
+    r"DOS_AllocateMemory\(blocks=0x([0-9A-Fa-f]+)\)\s*=\s*0x([0-9A-Fa-f]+)-0x([0-9A-Fa-f]+)",
+    re.IGNORECASE)
+RESIZE_RE = re.compile(r"DOS_ResizeMemory\(seg=0x([0-9A-Fa-f]+)\)\s*blocks=0x([0-9A-Fa-f]+)",
+                       re.IGNORECASE)
 # DOSBox-X DOSMISC debug: "Executing interrupt 21, ah=9, al=0"
 INT21_EXEC_RE = re.compile(r"Executing interrupt (\d{1,2}), ah=([0-9A-Fa-f]+)", re.IGNORECASE)
 
@@ -25,6 +31,10 @@ def _classify(line: str) -> str:
         return "exec"
     if CON_WRITE_RE.search(line):
         return "con_write"
+    if FILE_READ_RE.search(line):
+        return "file_read"
+    if ALLOC_RE.search(line) or RESIZE_RE.search(line):
+        return "mem_op"
     low = line.lower()
     if "int 21" in low or "int21" in low:
         return "int21"
@@ -64,8 +74,9 @@ def normalize(log_path: str | Path, max_events: int = 2_000_000) -> dict:
             m = SEGOFF_RE.search(line)
             kind = _classify(line)
             if not m:
-                # DOS 级事件 (EXEC/FILES/CON) 无 seg:off, 单独保留为事件
-                if kind in ("exec", "con_write", "int21", "interrupt"):
+                # DOS 级事件 (EXEC/FILES/CON/内存操作) 无 seg:off, 单独保留为事件
+                if kind in ("exec", "con_write", "int21", "interrupt",
+                            "file_read", "mem_op"):
                     ev = {"ts": ts, "addr": None, "kind": kind, "raw": line[:200]}
                     em = EXEC_RE.search(line)
                     if em:
@@ -73,6 +84,19 @@ def normalize(log_path: str | Path, max_events: int = 2_000_000) -> dict:
                     cm = CON_WRITE_RE.search(line)
                     if cm:
                         ev["bytes"] = int(cm.group(1))
+                    fm_ = FILE_READ_RE.search(line)
+                    if fm_:
+                        ev["bytes"] = int(fm_.group(1))
+                        ev["name"] = fm_.group(2)
+                    am = ALLOC_RE.search(line)
+                    if am:
+                        ev["blocks"] = int(am.group(1), 16)
+                        ev["seg_start"] = int(am.group(2), 16)
+                        ev["seg_end"] = int(am.group(3), 16)
+                    rm = RESIZE_RE.search(line)
+                    if rm:
+                        ev["seg"] = int(rm.group(1), 16)
+                        ev["blocks"] = int(rm.group(2), 16)
                     dos_events.append(ev)
                     if len(events) < max_events:
                         events.append(ev)
@@ -144,6 +168,85 @@ def merge(runs: list[dict], max_events: int = 2_000_000) -> dict:
         "events": merged_events,
         "runs": len(runs),
     }
+
+
+def attribute_program_window(trace: dict, exec_name: str | None = None,
+                             exe_stem: str | None = None) -> list[dict]:
+    """按被测程序切出执行窗口, 归属 CON 输出 / int21 / 内存证据 (M4).
+
+    M4 修正: 此前 'AH=4Bh 即程序加载证据' 是全局匹配 —— DOSBox-X autoexec
+    的 mount.com 也会产生 4B/4A/4C, 造成误归因. 现在按被测程序名匹配
+    EXEC:Execute / FILES:Reading 事件切窗, 匹配不到 => 程序未被执行 (诚实信号).
+
+    窗口边界: 程序 EXEC/首次文件读取事件 -> 下一个 int21 AH=4Ch (含).
+    窗口内归因:
+    - con_write: 程序自己的控制台输出 (剔除 banner/prompt 噪声);
+    - int21_ahs: 程序实际调用的 DOS 功能号 (实测 AH=09h 亦有日志);
+    - child_psp_segment: EXEC 后的大块内存分配基址 (加载段提示, 供地址映射).
+    返回窗口列表; 空列表表示未发现被测程序执行证据.
+    """
+    dos = trace.get("dos_events", [])
+    want_exec = exec_name.lower() if exec_name else None
+    want_stem = (exe_stem or (exec_name.rsplit(".", 1)[0] if exec_name else "")).lower()
+
+    def _hit_name(name: str | None) -> bool:
+        if not name:
+            return False
+        n = name.lower()
+        return (want_exec and n == want_exec) or (want_stem and n.rsplit(".", 1)[0] == want_stem)
+
+    windows: list[dict] = []
+    cur: dict | None = None
+    for ev in dos:
+        kind = ev.get("kind")
+        # ---- 窗口开启: EXEC 命中 或 目标文件读取命中 ----
+        opened = False
+        if kind == "exec" and _hit_name(ev.get("program")):
+            opened = True
+        elif kind == "file_read" and _hit_name(ev.get("name")) and cur is None:
+            opened = True
+        if opened:
+            if cur:
+                windows.append(cur)
+                cur = None
+            cur = {"exec_program": ev.get("program") or ev.get("name"),
+                   "attribution": "exec_match" if kind == "exec" else "file_read_match",
+                   "start_ts": ev["ts"], "end_ts": None,
+                   "con_write_count": 0, "con_write_bytes": 0,
+                   "int21_ahs": [], "file_read_bytes": 0,
+                   "child_psp_segment": None}
+            if kind == "file_read":
+                cur["file_read_bytes"] += ev.get("bytes", 0)
+            continue
+        if cur is None:
+            continue
+        # ---- 窗口内归因 ----
+        if kind == "con_write":
+            cur["con_write_count"] += 1
+            cur["con_write_bytes"] += ev.get("bytes", 0)
+        elif kind == "file_read":
+            cur["file_read_bytes"] += ev.get("bytes", 0)
+        elif kind == "int21" and ev.get("int_no") == 21:
+            ah = ev.get("ah")
+            if ah is not None:
+                cur["int21_ahs"].append(ah)
+            if ah == 0x4C:  # 程序终止 -> 窗口关闭
+                cur["end_ts"] = ev["ts"]
+                windows.append(cur)
+                cur = None
+                continue
+        elif kind == "mem_op":
+            if ev.get("seg_start") is not None and ev.get("blocks", 0) > 0x100 \
+                    and cur["child_psp_segment"] is None:
+                # EXEC 后的大块分配 = 子进程 PSP/镜像段 (0x97ed 量级 = maxalloc)
+                cur["child_psp_segment"] = ev["seg_start"]
+    if cur:
+        windows.append(cur)
+
+    for w in windows:
+        seen: set[int] = set()
+        w["int21_ahs"] = [a for a in w["int21_ahs"] if not (a in seen or seen.add(a))]
+    return windows
 
 
 if __name__ == "__main__":

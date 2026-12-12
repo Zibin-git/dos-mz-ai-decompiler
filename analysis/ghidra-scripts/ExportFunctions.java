@@ -23,6 +23,7 @@ import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.FunctionIterator;
 import ghidra.program.model.listing.FunctionManager;
 import ghidra.program.model.listing.Instruction;
+import ghidra.program.model.listing.InstructionIterator;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.address.AddressSpace;
@@ -107,6 +108,92 @@ public class ExportFunctions extends GhidraScript {
 
     private static boolean isPrintable(byte b) {
         return b >= 0x20 && b <= 0x7E;
+    }
+
+    // ---------------- 静态 INT21 语义提取 (M4) ----------------
+
+    /**
+     * 按 DX 偏移读取 '$' 结尾字符串 (tiny 模型 DS=CS).
+     * MZ 导入的 getImageBase() 可能为 0 而装载块在 0x10000 —— 遍历已初始化
+     * 内存块, 取 "块基址+dx 处为可打印运行且在 256 字节内终止" 的首个结果.
+     */
+    private String readDxString(Memory mem, int dx) {
+        if (dx < 0) return null;
+        for (MemoryBlock blk : mem.getBlocks()) {
+            if (!blk.isInitialized()) continue;
+            long blen = blk.getSize();
+            if (blen > (1 << 20)) blen = 1 << 20;
+            if (dx >= blen) continue;
+            StringBuilder sb = new StringBuilder();
+            try {
+                Address sa = blk.getStart().add(dx);
+                for (int k = 0; k < 256 && k < blen - dx; k++) {
+                    byte bt = mem.getByte(sa.add(k));
+                    if (bt == '$' || bt == 0) break;
+                    if (bt >= 0x20 && bt < 0x7F) sb.append((char) bt);
+                    else { sb.setLength(0); break; }
+                }
+            } catch (Exception e) {
+                continue;
+            }
+            if (sb.length() >= 4) return sb.toString();
+        }
+        return null;
+    }
+
+    /**
+     * 扫描所有 INT 21h 指令, 向前回溯最近 8 条找 "MOV AH, imm8" 恢复功能号.
+     * 动机: 反编译伪代码把 int 21h 折叠成 swi(0x21), AH 功能号语义全丢 ——
+     * 指令级回溯是恢复静态侧 DOS 服务语义的可靠来源 (mov ah,09h 等).
+     * AH=09h 额外回溯 "MOV DX, imm16", 按块基址+dx 直接读内存中的 '$' 结尾
+     * 字符串 (绕过通用字符串扫描的前导 artifact, 并还原 09h 参数).
+     * 返回 {addrHex, ah, funcName, dx(Integer|null), string(String|null)}
+     */
+    private List<Object[]> scanInt21Calls(FunctionManager fm) {
+        List<Object[]> out = new ArrayList<>();
+        Memory mem = currentProgram.getMemory();
+        ghidra.program.model.listing.InstructionIterator iIt =
+                currentProgram.getListing().getInstructions(true);
+        while (iIt.hasNext()) {
+            Instruction ins = iIt.next();
+            if (!ins.getMnemonicString().equalsIgnoreCase("INT")) continue;
+            ghidra.program.model.scalar.Scalar sc = ins.getScalar(0);
+            if (sc == null || sc.getUnsignedValue() != 0x21) continue;
+
+            Integer ah = null;
+            Integer dx = null;
+            String preview = null;
+            Instruction b = ins;
+            for (int k = 0; k < 8 && b != null; k++) {
+                b = currentProgram.getListing().getInstructionBefore(b.getAddress());
+                if (b == null) break;
+                String bm = b.getMnemonicString().toUpperCase();
+                if (bm.startsWith("INT") || bm.startsWith("CALL") || bm.startsWith("J")) break;
+                ghidra.program.model.lang.Register r0 = b.getRegister(0);
+                if (bm.startsWith("MOV") && r0 != null) {
+                    String rn = r0.getName().toUpperCase();
+                    ghidra.program.model.scalar.Scalar v = b.getScalar(1);
+                    if (v == null) continue;
+                    if (rn.equals("AH") && ah == null) {
+                        ah = (int) v.getUnsignedValue();
+                    } else if (rn.equals("DX") && dx == null) {
+                        dx = (int) v.getUnsignedValue();
+                    }
+                }
+            }
+            // AH=09h: DS:DX 指向 '$' 结尾字符串
+            if (ah != null && ah == 0x09 && dx != null) {
+                preview = readDxString(mem, dx);
+            }
+            Function fn = fm.getFunctionContaining(ins.getAddress());
+            out.add(new Object[]{
+                "0x" + Long.toHexString(ins.getAddress().getOffset()),
+                ah,
+                fn != null ? (Object) fn.getName() : null,
+                dx,
+                preview});
+        }
+        return out;
     }
 
     private static String fmtAddr(AddressSpace space, long off) {
@@ -311,6 +398,18 @@ public class ExportFunctions extends GhidraScript {
         DecompInterface decomp = new DecompInterface();
         decomp.openProgram(currentProgram);
 
+        // 装载块基址 (MZ 导入时 image_base 可能为 0, 装载镜像在独立块):
+        // 取最大的已初始化块作为装载模块基址, 供静态/动态地址映射
+        Memory mem0 = currentProgram.getMemory();
+        long loadBase = currentProgram.getImageBase().getOffset();
+        long bestBlk = 0;
+        for (MemoryBlock blk : mem0.getBlocks()) {
+            if (blk.isInitialized() && blk.getSize() > bestBlk) {
+                bestBlk = blk.getSize();
+                loadBase = blk.getStart().getOffset();
+            }
+        }
+
         FunctionManager fm = currentProgram.getFunctionManager();
         Memory mem = currentProgram.getMemory();
         AddressSpace space = currentProgram.getAddressFactory().getDefaultAddressSpace();
@@ -319,6 +418,10 @@ public class ExportFunctions extends GhidraScript {
             .append(esc(currentProgram.getName()))
             .append("\", \"language\": \"")
             .append(esc(currentProgram.getLanguageID().toString()))
+            .append("\", \"image_base\": \"0x")
+            .append(Long.toHexString(currentProgram.getImageBase().getOffset()))
+            .append("\", \"load_base\": \"0x")
+            .append(Long.toHexString(loadBase))
             .append("\"},\n");
 
         // 函数 + 伪代码 (先收集, 供仿真断点复用)
@@ -379,6 +482,25 @@ public class ExportFunctions extends GhidraScript {
             if (i > 0) json.append(",\n");
             json.append("    {\"addr\": \"").append(strings.get(i)[0])
                 .append("\", \"value\": \"").append(strings.get(i)[1]).append("\"}");
+        }
+        json.append("\n  ],\n");
+
+        // 静态 INT21 语义 (M4: MOV AH,imm 回溯)
+        List<Object[]> int21calls = scanInt21Calls(fm);
+        println("ExportFunctions: static int21 calls=" + int21calls.size());
+        json.append("  \"int21_static\": [\n");
+        for (int i = 0; i < int21calls.size(); i++) {
+            Object[] c = int21calls.get(i);
+            if (i > 0) json.append(",\n");
+            json.append("    {\"addr\": \"").append(c[0]).append("\", \"ah\": ")
+                .append(c[1] != null ? String.valueOf(c[1]) : "null")
+                .append(", \"function\": ")
+                .append(c[2] != null ? "\"" + esc(String.valueOf(c[2])) + "\"" : "null")
+                .append(", \"dx\": ")
+                .append(c[3] != null ? String.valueOf(c[3]) : "null")
+                .append(", \"string\": ")
+                .append(c[4] != null ? "\"" + esc(String.valueOf(c[4])) + "\"" : "null")
+                .append("}");
         }
         json.append("\n  ],\n");
 
