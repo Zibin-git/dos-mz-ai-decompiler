@@ -104,13 +104,14 @@ export default function App() {
       {task?.report && (
         <section className="workspace">
           <div className="fn-list">
-            <h3>函数（{task.report.summary.static_functions} 静态 / {task.report.summary.confirmed ?? "—"} 已执行验证）</h3>
+            <h3>函数（{task.report.summary.static_functions} 静态 / {task.report.summary.confirmed ?? 0} 地址级验证 / {task.report.summary.behavior_confirmed ?? 0} 行为级验证）</h3>
             {task.report.functions.map((f) => (
               <div key={f.entry}
                 className={`fn-item ${selected?.entry === f.entry ? "sel" : ""} st-${f.status}`}
                 onClick={() => setSelected(f)}>
                 <code>{f.entry}</code> {f.name}
-                <span className="hits">{f.status === "confirmed" ? `✓ 执行 ${f.hit_count}` : "未执行"}</span>
+                <span className="hits">{f.status === "confirmed" ? `✓ 执行 ${f.hit_count}`
+                  : f.status === "behavior_confirmed" ? "◐ 行为验证" : "未执行"}</span>
               </div>
             ))}
           </div>

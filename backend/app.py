@@ -62,10 +62,14 @@ def _pipeline(task_id: str, dynamic: bool):
 
         if dynamic:
             # ---- 动态 ----
-            _set(task_id, status="dynamic_running", progress="DOSBox-X 克隆环境插桩运行中")
-            run = dosboxx_runner.run_traced(exe, out_dir, timeout=180)
+            # DOSBox-X 无头 INT21 日志偶发行缺失 -> 连跑 2 次合并事件流 (M3 稳定性对策)
+            _set(task_id, status="dynamic_running", progress="DOSBox-X 克隆环境插桩运行中 (2 轮)")
+            runs = []
+            for i in range(2):
+                run = dosboxx_runner.run_traced(exe, out_dir / f"dyn_run{i+1}", timeout=180)
+                runs.append(trace_normalizer.normalize(run["log_path"]))
+            trace = trace_normalizer.merge(runs)
             _set(task_id, progress="trace 归一化中")
-            trace = trace_normalizer.normalize(run["log_path"])
             (out_dir / "trace_events.json").write_text(
                 json.dumps({k: v for k, v in trace.items() if k != "events"},
                            ensure_ascii=False), encoding="utf-8")

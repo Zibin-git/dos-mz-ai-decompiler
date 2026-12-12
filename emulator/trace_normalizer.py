@@ -106,6 +106,46 @@ def normalize(log_path: str | Path, max_events: int = 2_000_000) -> dict:
     }
 
 
+def merge(runs: list[dict], max_events: int = 2_000_000) -> dict:
+    """合并多次运行的归一化结果 (INT21 日志偶发行缺失的稳定性对策).
+
+    executed_addrs 取并集; 事件流按运行顺序拼接 (ts 重编).
+    """
+    merged_events: list[dict] = []
+    executed: set[int] = set()
+    int_events: list[dict] = []
+    dos_events: list[dict] = []
+    total = 0
+    unparsed = 0
+    ts = 0
+    for r in runs:
+        total += r.get("total_lines", 0)
+        unparsed += r.get("unparsed_lines", 0)
+        executed.update(r.get("executed_addrs", []))
+        for ev in r.get("interrupt_events", []):
+            e2 = dict(ev); e2["ts"] = ts; ts += 1
+            int_events.append(e2)
+        for ev in r.get("dos_events", []):
+            e2 = dict(ev); e2["ts"] = ts; ts += 1
+            dos_events.append(e2)
+        for ev in r.get("events", []):
+            if len(merged_events) >= max_events:
+                break
+            e2 = dict(ev); e2["ts"] = ts; ts += 1
+            merged_events.append(e2)
+    return {
+        "total_lines": total,
+        "event_count": len(merged_events),
+        "executed_addrs": sorted(executed),
+        "executed_count": len(executed),
+        "unparsed_lines": unparsed,
+        "interrupt_events": int_events,
+        "dos_events": dos_events,
+        "events": merged_events,
+        "runs": len(runs),
+    }
+
+
 if __name__ == "__main__":
     import sys, json
     result = normalize(sys.argv[1])
