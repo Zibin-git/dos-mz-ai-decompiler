@@ -50,8 +50,19 @@
 | M1 骨架 | exe 上传 + MZ 解析 + Ghidra headless 伪代码 + Web 查看 |
 | M2 动态 | DOSBox-X 无头插桩 + trace 入库 + 地址对齐 |
 | M3 交叉验证 | 命中比对 + int 21h 参数佐证 |
-| M4 问答 | RAG 问答 + 证据定位 + 反问卡片 |
-| M5 差分 | OpenWatcom 重编译对比回路 |
+| M4 语义桥 | 程序窗口归因（mount.com 误归因修正）+ 输出/INT21 语义桥 ✅ |
+| M4.5 地址级 | stub 探针（INT 21h AH=30h AL=idx 标记）→ 函数地址级确认 ✅ |
+| M4.5 LLM 层 | P2 trace 摘要 + P3 佐证推理槽（GLM-4-Flash 试验版，规则降级）✅ |
+| M4 问答 | RAG 问答 + 证据定位 + 反问卡片（M4 后续） |
+| M5 差分 | OpenWatcom 重编译对比回路 ✅（diff_loop） |
+
+### M4/M4.5 关键机制
+
+- **程序窗口归因**：动态证据按被测程序名切窗（EXEC 命中 → AH=4Ch），mount.com 噪声被剔除；匹配不到 = 诚实标记未执行。
+- **语义桥**：静态字符串长度 ↔ 动态窗口 CON 输出字节数；静态 `MOV AH,imm` 回溯 ↔ 动态功能号交集。
+- **stub 探针**：函数入口 3 字节 near jmp → 段尾 stub 发标记调用（AH=30h 只读安全）→ 窗口内标记 = 地址级 confirmed（0.95）。
+- **LLM 技能层**：`configs/models.yaml` 切换 provider/模型零代码改动；试验版输出 confidence ≤ 0.6 且推测必带「推测_」前缀；LLM 无权改判探针/语义桥硬证据。
+- **LLM key**：试验版设环境变量 `ZHIPU_API_KEY`（GLM-4-Flash 免费档）；未配置时全部槽自动降级规则版。
 
 ## 许可证
 
