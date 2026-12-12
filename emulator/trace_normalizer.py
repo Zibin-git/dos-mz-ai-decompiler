@@ -57,7 +57,7 @@ def normalize(log_path: str | Path, max_events: int = 2_000_000) -> dict:
                     cm = CON_WRITE_RE.search(line)
                     if cm:
                         ev["bytes"] = int(cm.group(1))
-                        dos_events.append(ev)
+                    dos_events.append(ev)
                     if len(events) < max_events:
                         events.append(ev)
                 else:
