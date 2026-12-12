@@ -49,11 +49,12 @@ class AnalyzeReq(BaseModel):
 
 
 def _pipeline(task_id: str, dynamic: bool):
-    t = TASKS[task_id]
-    exe = Path(t["exe_path"])
-    out_dir = OUT / t["sha256"]
-    out_dir.mkdir(parents=True, exist_ok=True)
     try:
+        t = TASKS[task_id]
+        exe = Path(t["exe_path"])
+        out_dir = OUT / t["mz"]["sha256"]
+        out_dir.mkdir(parents=True, exist_ok=True)
+
         # ---- 静态 ----
         _set(task_id, status="static_running", progress="Ghidra headless 分析中")
         gh_json = ghidra_runner.run_ghidra(exe, out_dir / "ghidra_export.json")

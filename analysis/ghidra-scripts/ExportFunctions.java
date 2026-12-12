@@ -1,12 +1,14 @@
-# Ghidra headless 伪代码导出脚本 (postScript)
-# 用法: analyzeHeadless <proj> <name> -import <exe> -scriptPath <本目录> -postScript ExportFunctions.java <输出json路径> -deleteProject
-# @category DOS.Decompiler
+// Ghidra headless 伪代码导出脚本 (postScript)
+// 用法: analyzeHeadless <proj> <name> -import <exe> -scriptPath <本目录> -postScript ExportFunctions.java <输出json路径> -deleteProject
+// @category DOS.Decompiler
 import ghidra.app.script.GhidraScript;
 import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.decompiler.DecompileResults;
 import ghidra.program.model.listing.Data;
+import ghidra.program.model.listing.DataIterator;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.FunctionIterator;
+import ghidra.program.model.listing.FunctionManager;
 import ghidra.program.model.address.Address;
 
 import java.io.PrintWriter;
