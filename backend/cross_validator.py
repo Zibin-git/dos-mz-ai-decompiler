@@ -24,6 +24,8 @@ INT21_FUNCS = {
     0x3E: "关闭文件 BX (AH=3Eh)",
     0x3F: "读文件 BX, CX 字节 -> DS:DX (AH=3Fh)",
     0x40: "写文件 BX, CX 字节 <- DS:DX (AH=40h)",
+    0x4A: "调整已分配内存块大小 (AH=4Ah)",
+    0x4B: "加载/执行程序 DS:DX (AH=4Bh)",
     0x4C: "终止程序, 返回码 AL (AH=4Ch)",
 }
 
@@ -50,10 +52,11 @@ def _find_function(fns: list[dict], addr: int) -> dict | None:
     return None
 
 
-def cross_validate(ghidra_json: dict, trace: dict) -> dict:
+def cross_validate(ghidra_json: dict, trace: dict, exe_name: str | None = None) -> dict:
     fns = _load_functions(ghidra_json)
     executed = set(trace.get("executed_addrs", []))
     int_events = trace.get("interrupt_events", [])
+    global_int21: list[str] = []
 
     per_fn = {f["name"]: {"entry": f"0x{f['entry']:x}", "executed": False,
                           "hit_count": 0, "int21": []} for f in fns}
@@ -70,13 +73,22 @@ def cross_validate(ghidra_json: dict, trace: dict) -> dict:
     for ev in int_events:
         f = _find_function(fns, ev.get("addr") or 0) if ev.get("addr") else None
         int_no = ev.get("int_no")
-        note = None
+        ah = ev.get("ah")
         if int_no == 21:
-            note = "int 21h 调用 (具体 AH 功能号需寄存器现场, M4 增强)"
+            if ah is not None and ah in INT21_FUNCS:
+                note = f"int 21h AH={ah:02X}h: {INT21_FUNCS[ah]}"
+            elif ah is not None:
+                note = f"int 21h AH={ah:02X}h (未收录功能号)"
+            else:
+                note = "int 21h 调用"
         elif int_no is not None:
             note = f"int {int_no}h 调用"
-        if f and note:
+        else:
+            continue
+        if f:
             per_fn[f["name"]]["int21"].append(note)
+        else:
+            global_int21.append(note)
 
     functions_out = []
     for f in fns:
@@ -93,10 +105,18 @@ def cross_validate(ghidra_json: dict, trace: dict) -> dict:
         })
 
     confirmed = sum(1 for x in functions_out if x["status"] == "confirmed")
+    # 去重保持顺序
+    seen: set[str] = set()
+    unique_int21 = [n for n in global_int21 if not (n in seen or seen.add(n))]
 
     # DOS 级行为证据 (无地址级 trace 时的兜底证据链)
     dos_ev = trace.get("dos_events", []) or []
-    exec_prog = next((e.get("program") for e in dos_ev if e.get("kind") == "exec"), None)
+    exec_progs = [e.get("program") for e in dos_ev if e.get("kind") == "exec" and e.get("program")]
+    if exe_name:
+        stem = exe_name.lower().rsplit(".", 1)[0]
+        exec_prog = next((p for p in exec_progs if stem in str(p).lower()), None)
+    else:
+        exec_prog = exec_progs[-1] if exec_progs else None
     con_writes = sum(1 for e in dos_ev if e.get("kind") == "con_write")
     string_output_evidence = con_writes > 0
 
@@ -110,6 +130,7 @@ def cross_validate(ghidra_json: dict, trace: dict) -> dict:
             "exec_program": exec_prog,
             "con_write_events": con_writes,
             "string_output_evidence": string_output_evidence,
+            "int21_calls": unique_int21,
         },
         "functions": functions_out,
     }

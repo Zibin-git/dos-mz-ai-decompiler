@@ -72,7 +72,7 @@ def _pipeline(task_id: str, dynamic: bool):
 
             # ---- 交叉验证 ----
             _set(task_id, status="validating", progress="静态×动态交叉验证中")
-            report = cross_validator.cross_validate(t["static"], trace)
+            report = cross_validator.cross_validate(t["static"], trace, exe_name=exe.name)
         else:
             report = {"summary": {"static_functions": len(t["static"].get("functions", [])),
                                   "confirmed": None, "dynamic": False},

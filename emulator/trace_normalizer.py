@@ -14,14 +14,18 @@ SEGOFF_RE = re.compile(r"\b([0-9A-Fa-f]{3,5}):([0-9A-Fa-f]{4})\b")
 INT_RE = re.compile(r"\bINT\s*(\d{1,2})\b", re.IGNORECASE)
 EXEC_RE = re.compile(r"EXEC:Execute\s+(\S+)", re.IGNORECASE)
 CON_WRITE_RE = re.compile(r"FILES:Writing\s+(\d+)\s+bytes?\s+to\s+CON", re.IGNORECASE)
+# DOSBox-X DOSMISC debug: "Executing interrupt 21, ah=9, al=0"
+INT21_EXEC_RE = re.compile(r"Executing interrupt (\d{1,2}), ah=([0-9A-Fa-f]+)", re.IGNORECASE)
 
 
 def _classify(line: str) -> str:
-    low = line.lower()
+    if INT21_EXEC_RE.search(line):
+        return "int21"
     if EXEC_RE.search(line):
         return "exec"
     if CON_WRITE_RE.search(line):
         return "con_write"
+    low = line.lower()
     if "int 21" in low or "int21" in low:
         return "int21"
     if re.search(INT_RE, line):
@@ -44,6 +48,18 @@ def normalize(log_path: str | Path, max_events: int = 2_000_000) -> dict:
             total += 1
             line = line.rstrip("\n")
             if not line.strip():
+                continue
+            kind = _classify(line)
+            if kind == "int21":
+                im = INT21_EXEC_RE.search(line)
+                ev = {"ts": ts, "addr": None, "kind": "int21", "raw": line[:200]}
+                if im:
+                    ev["int_no"] = int(im.group(1))
+                    ev["ah"] = int(im.group(2), 16)
+                int_events.append(ev)
+                dos_events.append(ev)
+                if len(events) < max_events:
+                    events.append(ev)
                 continue
             m = SEGOFF_RE.search(line)
             kind = _classify(line)

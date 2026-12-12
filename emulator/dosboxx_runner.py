@@ -27,11 +27,12 @@ exec = true
 dosmisc = debug
 files = debug
 fcb = debug
+int21 = debug
+fileio = debug
 
 [cpu]
 core = normal
 cycles = max
-{heavy}
 
 [autoexec]
 mount c {workdir}
@@ -62,8 +63,8 @@ def run_traced(exe_path: str | Path, out_dir: str | Path,
 
     env_dir: DOS 环境快照目录 (系统文件/驱动/输入数据), None 则用 DOSBox-X
              内置 DOS 最小环境 (无需镜像, 适合 M2 样例).
-    trace_level: "int21"  —— INT 21h/文件 I/O debug 日志, 无头稳定 (默认);
-                 "heavy"  —— heavydebug 逐指令日志, 需支持调试器的构建.
+    trace_level: "int21" —— INT 21h/文件 I/O debug 日志, 无头稳定 (默认);
+                 "heavy" —— 逐指令日志 (需交互式调试器, 无头不支持, 保留待 M3).
     返回 {log_path, returncode, seconds, conf}
     """
     exe_path = Path(exe_path).resolve()
@@ -82,12 +83,10 @@ def run_traced(exe_path: str | Path, out_dir: str | Path,
                 shutil.copy2(item, dest)
 
     logfile = out_dir / "trace.log"
-    heavy_block = "heavydebug = true" if trace_level == "heavy" else ""
     conf = out_dir / "dosbox-x.conf"
     conf.write_text(CONF_TEMPLATE.format(logfile=logfile.as_posix(),
                                          workdir=workdir.as_posix(),
-                                         exename=exe_path.name,
-                                         heavy=heavy_block), encoding="utf-8")
+                                         exename=exe_path.name), encoding="utf-8")
 
     cmd = [str(_dosboxx_exe()), "-conf", str(conf), "-silent"]
     if trace_level == "int21":
