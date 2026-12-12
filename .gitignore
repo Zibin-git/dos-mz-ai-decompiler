@@ -34,3 +34,5 @@ samples/env/*.img
 .vscode/
 Thumbs.db
 .DS_Store
+data/
+frontend/node_modules/
