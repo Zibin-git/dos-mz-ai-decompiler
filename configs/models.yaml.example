@@ -1,0 +1,26 @@
+# LLM 技能网关配置模板
+# 复制为 configs/models.yaml 后填入密钥（models.yaml 已被 .gitignore 忽略）
+# 试验版切正式版：profile: trial -> production，零代码改动
+
+profile: trial              # trial | production
+
+slots:
+  # 槽位 = 提示词模板 + 输入输出 Schema + 模型绑定 + 开关
+  pack_detect:   {provider: glm-free, model: glm-4-flash, fallback: ollama/qwen2.5-coder:7b, enabled: true}
+  compiler_fp:   {provider: ollama,  model: qwen2.5-coder:7b, enabled: true}
+  naming:        {provider: glm-free, model: glm-4-flash, fallback: ollama/qwen2.5-coder:7b, enabled: true}
+  trace_digest:  {provider: glm-free, model: glm-4-flash, enabled: true}
+  cross_verify:  {provider: glm-free, model: glm-4-flash, enabled: true}
+  qa:            {provider: glm-free, model: glm-4-flash, fallback: ollama/qwen2.5-coder:7b, enabled: true}
+  ask_back:      {provider: glm-free, model: glm-4-flash, enabled: true}
+  diff_diagnose: {provider: glm-free, model: glm-4-flash, enabled: true}
+
+providers:
+  glm-free:   {base_url: https://open.bigmodel.cn/api/paas/v4, api_key: ${GLM_API_KEY}}
+  ollama:     {base_url: http://127.0.0.1:11434/v1, api_key: ""}
+  openrouter: {base_url: https://openrouter.ai/api/v1, api_key: ${OR_API_KEY}}
+  production: {base_url: ${PROD_BASE_URL}, api_key: ${PROD_API_KEY}}
+
+policies:
+  trial_confidence_cap: 0.6        # 试验版输出置信度上限，强制「推测_」前缀
+  audit: true                       # 记录每次调用（模型/耗时/token 成本）

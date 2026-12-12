@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# Node
+node_modules/
+dist/
+build/
+
+# Ghidra / 分析产物
+ghidra_projects/
+*.gpr
+*.rep/
+analysis_out/
+trace_out/
+
+# 运行数据与密钥
+*.db
+*.sqlite
+configs/models.yaml
+.env
+*.key
+
+# 样例二进制（按需入库，默认忽略大文件）
+samples/bin/*.exe
+samples/bin/*.com
+samples/env/*.img
+
+# IDE / OS
+.idea/
+.vscode/
+Thumbs.db
+.DS_Store
