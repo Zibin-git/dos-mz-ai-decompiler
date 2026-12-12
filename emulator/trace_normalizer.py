@@ -12,15 +12,21 @@ from pathlib import Path
 # 常见 seg:off 形态 (十六进制 4 位或 5 位段值)
 SEGOFF_RE = re.compile(r"\b([0-9A-Fa-f]{3,5}):([0-9A-Fa-f]{4})\b")
 INT_RE = re.compile(r"\bINT\s*(\d{1,2})\b", re.IGNORECASE)
+EXEC_RE = re.compile(r"EXEC:Execute\s+(\S+)", re.IGNORECASE)
+CON_WRITE_RE = re.compile(r"FILES:Writing\s+(\d+)\s+bytes?\s+to\s+CON", re.IGNORECASE)
 
 
 def _classify(line: str) -> str:
     low = line.lower()
-    if "int" in low and re.search(INT_RE, line):
-        return "interrupt"
+    if EXEC_RE.search(line):
+        return "exec"
+    if CON_WRITE_RE.search(line):
+        return "con_write"
     if "int 21" in low or "int21" in low:
         return "int21"
-    return "instruction"
+    if re.search(INT_RE, line):
+        return "interrupt"
+    return "log"
 
 
 def normalize(log_path: str | Path, max_events: int = 2_000_000) -> dict:
@@ -29,6 +35,7 @@ def normalize(log_path: str | Path, max_events: int = 2_000_000) -> dict:
     events: list[dict] = []
     executed: set[int] = set()
     int_events: list[dict] = []
+    dos_events: list[dict] = []
     unparsed = 0
     total = 0
 
@@ -39,15 +46,28 @@ def normalize(log_path: str | Path, max_events: int = 2_000_000) -> dict:
             if not line.strip():
                 continue
             m = SEGOFF_RE.search(line)
+            kind = _classify(line)
             if not m:
-                unparsed += 1
-                if len(events) < max_events:
-                    events.append({"ts": ts, "addr": None, "kind": "unparsed", "raw": line[:200]})
+                # DOS 级事件 (EXEC/FILES/CON) 无 seg:off, 单独保留为事件
+                if kind in ("exec", "con_write", "int21", "interrupt"):
+                    ev = {"ts": ts, "addr": None, "kind": kind, "raw": line[:200]}
+                    em = EXEC_RE.search(line)
+                    if em:
+                        ev["program"] = em.group(1)
+                    cm = CON_WRITE_RE.search(line)
+                    if cm:
+                        ev["bytes"] = int(cm.group(1))
+                        dos_events.append(ev)
+                    if len(events) < max_events:
+                        events.append(ev)
+                else:
+                    unparsed += 1
+                    if len(events) < max_events:
+                        events.append({"ts": ts, "addr": None, "kind": "log", "raw": line[:200]})
                 continue
             seg = int(m.group(1), 16)
             off = int(m.group(2), 16)
             linear = seg * 16 + off
-            kind = _classify(line)
             executed.add(linear)
             ev = {"ts": ts, "addr": linear, "seg": seg, "off": off, "kind": kind,
                   "raw": line[:200]}
@@ -65,6 +85,7 @@ def normalize(log_path: str | Path, max_events: int = 2_000_000) -> dict:
         "executed_count": len(executed),
         "unparsed_lines": unparsed,
         "interrupt_events": int_events,
+        "dos_events": dos_events,
         "events": events,
     }
 

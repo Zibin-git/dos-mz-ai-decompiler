@@ -24,8 +24,8 @@ CODE = bytes([
 ])
 MSG_OFF = len(CODE)                      # 15 (0x0F)
 code = bytearray(CODE)
-code[10] = MSG_OFF & 0xFF                # 回填 mov dx, imm16
-code[11] = (MSG_OFF >> 8) & 0xFF
+code[5] = MSG_OFF & 0xFF                # 回填 mov dx, imm16 (imm 位于字节 5-6)
+code[6] = (MSG_OFF >> 8) & 0xFF
 load = bytes(code) + MSG.encode("ascii")  # 装载模块: 代码 + 字符串
 
 HEADER_PARA = 2                          # 头 32 字节

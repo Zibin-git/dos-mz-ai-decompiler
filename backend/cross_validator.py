@@ -93,6 +93,13 @@ def cross_validate(ghidra_json: dict, trace: dict) -> dict:
         })
 
     confirmed = sum(1 for x in functions_out if x["status"] == "confirmed")
+
+    # DOS 级行为证据 (无地址级 trace 时的兜底证据链)
+    dos_ev = trace.get("dos_events", []) or []
+    exec_prog = next((e.get("program") for e in dos_ev if e.get("kind") == "exec"), None)
+    con_writes = sum(1 for e in dos_ev if e.get("kind") == "con_write")
+    string_output_evidence = con_writes > 0
+
     return {
         "summary": {
             "static_functions": len(functions_out),
@@ -100,6 +107,9 @@ def cross_validate(ghidra_json: dict, trace: dict) -> dict:
             "unexecuted": len(functions_out) - confirmed,
             "executed_addrs_total": len(executed),
             "dynamic_only_addr_count": len(dynamic_only),
+            "exec_program": exec_prog,
+            "con_write_events": con_writes,
+            "string_output_evidence": string_output_evidence,
         },
         "functions": functions_out,
     }
