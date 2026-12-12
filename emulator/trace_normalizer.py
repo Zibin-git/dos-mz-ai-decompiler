@@ -21,7 +21,10 @@ ALLOC_RE = re.compile(
 RESIZE_RE = re.compile(r"DOS_ResizeMemory\(seg=0x([0-9A-Fa-f]+)\)\s*blocks=0x([0-9A-Fa-f]+)",
                        re.IGNORECASE)
 # DOSBox-X DOSMISC debug: "Executing interrupt 21, ah=9, al=0"
-INT21_EXEC_RE = re.compile(r"Executing interrupt (\d{1,2}), ah=([0-9A-Fa-f]+)", re.IGNORECASE)
+# al 捕获 (M4.5): stub 探针标记 INT 21h AH=30h AL=函数索引 依赖此字段
+INT21_EXEC_RE = re.compile(
+    r"Executing interrupt (\d{1,2}), ah=([0-9A-Fa-f]+)(?:, al=([0-9A-Fa-f]+))?",
+    re.IGNORECASE)
 
 
 def _classify(line: str) -> str:
@@ -66,6 +69,8 @@ def normalize(log_path: str | Path, max_events: int = 2_000_000) -> dict:
                 if im:
                     ev["int_no"] = int(im.group(1))
                     ev["ah"] = int(im.group(2), 16)
+                    if im.group(3) is not None:
+                        ev["al"] = int(im.group(3), 16)
                 int_events.append(ev)
                 dos_events.append(ev)
                 if len(events) < max_events:
@@ -228,8 +233,12 @@ def attribute_program_window(trace: dict, exec_name: str | None = None,
             cur["file_read_bytes"] += ev.get("bytes", 0)
         elif kind == "int21" and ev.get("int_no") == 21:
             ah = ev.get("ah")
+            al = ev.get("al")
             if ah is not None:
                 cur["int21_ahs"].append(ah)
+            # stub 探针标记: INT 21h AH=30h AL=函数索引 (probe_patcher 注入)
+            if ah == 0x30 and al is not None and al >= 1:
+                cur.setdefault("probe_markers", []).append(al)
             if ah == 0x4C:  # 程序终止 -> 窗口关闭
                 cur["end_ts"] = ev["ts"]
                 windows.append(cur)
