@@ -1,5 +1,9 @@
 # 贪吃蛇样例：原程序 vs 逆向还原程序 对比 matrix
 
+> **更新（2026-12-13）**：本文记录的是 P4 初始版（sim=0.533，失败）。经 P6「静态语义 + 动态规格
+> 合流」改造后已达到 **sim=1.0「行为一致」**（目标 ≥0.9），达标版见
+> [`SNAKE_COMPARISON_MATRIX_P6.md`](SNAKE_COMPARISON_MATRIX_P6.md)。本文保留作失败根因的历史证据。
+
 > 测试时间 2026-12-13 · 样例 `samples/src/snake_demo.c`（自动演示版贪吃蛇）
 > 原程序 `samples/bin/snake.exe` · 逆向还原 `skills/p4_recon_codegen` 生成 C → OpenWatcom 重编译 `recon.exe`
 > 证据：Ghidra 导出 `ghidra_export.json`、`report.json`、DOSBox-X trace、差分回路结果全部落盘。

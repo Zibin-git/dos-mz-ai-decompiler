@@ -204,6 +204,52 @@ def llm_diff_run(orig_exe: str | Path, ghidra_json: str | Path | dict,
     return result
 
 
+def dynamic_diff_run(orig_exe: str | Path, ghidra_json: str | Path | dict,
+                     work_dir: str | Path, trace: dict | None = None,
+                     exec_name: str | None = None) -> dict:
+    """P6 闭环(强化): 动态行为规格 + 静态伪代码语义 -> 行为等价还原 -> 差分.
+
+    与 llm_diff_run 的区别: 后者只吃静态证据 (C runtime 程序会丢 AH=09h),
+    P6 额外从原程序 trace 提取输出段字节数 + 退出码, 与 Ghidra 伪代码里
+    保留的算法常量合流, 重建确定性状态机的逐字节行为.
+
+    trace/exec_name: 可复用已跑过的原程序 trace; None 则现跑一次.
+    返回 diff_run 结果 + {codegen: {mode, meta, code}} + {spec}.
+    """
+    import json as _json
+    sys.path.insert(0, str(ROOT / "skills"))
+    import p6_dynamic_recon as p6  # noqa: E402
+
+    work_dir = Path(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    d = (ghidra_json if isinstance(ghidra_json, dict)
+         else _json.loads(Path(ghidra_json).read_text(encoding="utf-8")))
+
+    if trace is None:
+        orig_run = dosboxx_runner.run_traced(orig_exe, work_dir / "spec_run", timeout=180)
+        trace = tn.merge([tn.normalize(orig_run["log_path"])])
+        exec_name = exec_name or orig_run.get("exec_name")
+    exec_name = exec_name or dosboxx_runner.dos83_safe_name(Path(orig_exe).name)
+    spec = p6.extract_behavior_spec(trace, exec_name)
+    if not spec.get("output_lengths"):
+        return {"verdict": "无法提取动态规格", "similarity": 0.0,
+                "spec": spec, "codegen": {"mode": "no_spec",
+                                          "meta": {"reason": "trace 中无输出段"}}}
+
+    gen = p6.generate(d, spec)
+    if gen["mode"] == "unsupported":
+        return {"verdict": "P6 不支持该程序类型", "similarity": 0.0,
+                "spec": spec, "codegen": gen}
+
+    src = work_dir / "p6_recon.c"
+    src.write_text(gen["code"], encoding="utf-8")
+    result = diff_run(orig_exe, src, work_dir)
+    result["spec"] = spec
+    result["codegen"] = {"mode": gen["mode"], "meta": gen["meta"],
+                         "code_path": str(src), "code": gen["code"]}
+    return result
+
+
 if __name__ == "__main__":
     import argparse
     import json
