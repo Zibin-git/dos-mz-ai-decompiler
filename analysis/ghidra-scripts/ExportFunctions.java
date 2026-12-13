@@ -149,6 +149,141 @@ public class ExportFunctions extends GhidraScript {
      * 字符串 (绕过通用字符串扫描的前导 artifact, 并还原 09h 参数).
      * 返回 {addrHex, ah, funcName, dx(Integer|null), string(String|null)}
      */
+    /**
+     * 多段修复: MZ 程序的 far call/jmp 目标若未被 auto-analysis 建成函数
+     * (重定位语义歧义 / fall-through 吞并, 实测 multiseg 样例 func_b 未被识别),
+     * 补 disassemble + createFunction, 使多段程序的两个段都能进伪代码/探针导出.
+     */
+    private void createMissingFarTargets(FunctionManager fm, Memory mem,
+                                         long imgBase, long imgSize) {
+        ghidra.program.model.listing.InstructionIterator iIt =
+                currentProgram.getListing().getInstructions(true);
+        Set<Address> done = new LinkedHashSet<>();
+        while (iIt.hasNext()) {
+            Instruction ins = iIt.next();
+            String m = ins.getMnemonicString().toUpperCase();
+            if (!m.startsWith("CALL") && !m.startsWith("JMP")) continue;
+            List<Address> targets = new ArrayList<>();
+            // 实模式段化空间: far call 目标是 SegmentedAddress, offset = 装载模块
+            // 相对 flat (0000:0040 -> 0x40); 真实目标 = image_base + flat.
+            // 若 Ghidra 已应用重定位则 flat 本身落在镜像内, 两种候选都收.
+            for (ghidra.program.model.symbol.Reference ref : ins.getReferencesFrom()) {
+                long tv = ref.getToAddress().getOffset();
+                if (tv >= imgBase && tv < imgBase + imgSize) {
+                    targets.add(ref.getToAddress());
+                }
+                long tc = imgBase + tv;
+                if (tv < imgSize && tc >= imgBase && tc < imgBase + imgSize) {
+                    targets.add(currentProgram.getAddressFactory()
+                            .getDefaultAddressSpace().getAddress(tc));
+                }
+            }
+            for (Address tgt : targets) {
+                if (done.contains(tgt)) continue;
+                done.add(tgt);
+                // 地址空间归一化: far call 引用目标可能落在非默认空间 (实测
+                // SegmentedAddress 引用导致 getFunctionContaining 查不到 entry),
+                // 统一折算到默认空间的相同 offset 再操作.
+                AddressSpace defSpace = currentProgram.getAddressFactory()
+                        .getDefaultAddressSpace();
+                if (tgt.getAddressSpace() != defSpace) {
+                    println("ExportFunctions: tgt 空间 " + tgt.getAddressSpace().getName()
+                            + "@" + Long.toHexString(tgt.getOffset())
+                            + " != 默认 " + defSpace.getName() + ", 归一化");
+                    tgt = defSpace.getAddress(tgt.getOffset());
+                }
+                if (fm.getFunctionAt(tgt) != null) {
+                    continue;
+                }
+                // 注意: 不能用 getFunctionContaining 排除 —— 入口函数的 fall-through
+                // 函数体会吞掉零填充延伸到 far 目标 (实测 entry size=202 覆盖 0x10040),
+                // 交给 CreateFunctionCmd 裁决是否可创建
+                try {
+                    // fall-through 吞并修复: 入口函数的 junk 流 (INT 21h 后
+                    // fall-through 误汇编字符串/零填充) 会吞掉 far 目标区域,
+                    // 导致 far 目标无法建函数.
+                    // 修复: 手动找容纳函数 (getFunctionContaining 在实模式分段
+                    // 空间下实测不可靠) -> 清理 -> 收缩 -> 重建.
+                    boolean cleared = false;
+                    Function cf = null;
+                    for (Function g : fm.getFunctions(true)) {
+                        // 吞并型容纳检测: junk 指令边界可能恰好在 tgt 后 1 字节
+                        // (实测 entry range2 从 tgt+1 开始, contains(tgt)=false),
+                        // 检查 [tgt, tgt+15] 窗口命中且函数体延伸越过 tgt.
+                        ghidra.program.model.address.AddressSetView b = g.getBody();
+                        boolean hit = b.contains(tgt);
+                        for (long d = 1; d <= 15 && !hit; d++) {
+                            hit = b.contains(tgt.add(d));
+                        }
+                        if (hit && b.getMaxAddress().getOffset() > tgt.getOffset()
+                                && g.getEntryPoint().getOffset() < tgt.getOffset()) {
+                            if (cf == null || b.getNumAddresses()
+                                    > cf.getBody().getNumAddresses()) {
+                                cf = g;
+                            }
+                        }
+                    }
+                    if (cf != null && tgt.getOffset() > cf.getEntryPoint().getOffset()) {
+                        Address bodyEnd = cf.getBody().getMaxAddress();
+                        // 1) 清 [tgt, cf 体尾] (far 目标之后的 junk/零填充)
+                        ghidra.program.model.address.AddressSetView setTail =
+                                new ghidra.program.model.address.AddressSet(tgt, bodyEnd);
+                        boolean hasOtherFn = false;
+                        for (Function g : fm.getFunctions(true)) {
+                            if (g != cf && g.getBody().intersects(setTail)) {
+                                hasOtherFn = true; break;
+                            }
+                        }
+                        if (!hasOtherFn) {
+                            clearListing(setTail);
+                            cleared = true;
+                        }
+                        // 2) 清 tgt 之前的尾部 junk: 真实代码以 INT/RET 结束,
+                        //    其后的字符串/零填充被误汇编为代码并被 fall-through 吞并.
+                        //    找 tgt 前最后一条 INT/RET, 清其结束处到 tgt-1.
+                        Instruction lastTerm = null;
+                        InstructionIterator back =
+                                currentProgram.getListing().getInstructions(cf.getEntryPoint(), true);
+                        while (back.hasNext()) {
+                            Instruction it = back.next();
+                            if (it.getAddress().compareTo(tgt) >= 0) break;
+                            String mn = it.getMnemonicString().toUpperCase();
+                            if (mn.equals("INT") || mn.startsWith("RET")) lastTerm = it;
+                        }
+                        if (lastTerm != null) {
+                            Address gapStart = lastTerm.getAddress().add(lastTerm.getLength());
+                            if (gapStart.compareTo(tgt) < 0) {
+                                clearListing(new ghidra.program.model.address.AddressSet(
+                                        gapStart, tgt.subtract(1)));
+                            }
+                        }
+                        // 3) 收缩 cf 体到 [入口, tgt-1] (垃圾已清, 体自然变小)
+                        cf.setBody(new ghidra.program.model.address.AddressSet(
+                                cf.getEntryPoint(), tgt.subtract(1)));
+                        println("ExportFunctions: cf=" + cf.getName() + " 收缩至 ["
+                                + Long.toHexString(cf.getBody().getMinAddress().getOffset())
+                                + ", " + Long.toHexString(cf.getBody().getMaxAddress().getOffset())
+                                + "] junk清理=" + cleared);
+                    }
+                    if (currentProgram.getListing().getInstructionAt(tgt) == null) {
+                        new ghidra.app.cmd.disassemble.DisassembleCommand(tgt, null, true)
+                                .applyTo(currentProgram, monitor);
+                    }
+                    ghidra.app.cmd.function.CreateFunctionCmd createCmd =
+                            new ghidra.app.cmd.function.CreateFunctionCmd(tgt);
+                    boolean ok = createCmd.applyTo(currentProgram, monitor);
+                    println("ExportFunctions: 补建 far 目标函数 @0x"
+                            + Long.toHexString(tgt.getOffset())
+                            + (ok ? (cleared ? " (含 fall-through 清理)" : "")
+                            : " 失败: " + createCmd.getStatusMsg()));
+                } catch (Exception e) {
+                    println("ExportFunctions: far 目标补建失败 @0x"
+                            + Long.toHexString(tgt.getOffset()) + ": " + e.getMessage());
+                }
+            }
+        }
+    }
+
     private List<Object[]> scanInt21Calls(FunctionManager fm) {
         List<Object[]> out = new ArrayList<>();
         Memory mem = currentProgram.getMemory();
@@ -399,20 +534,33 @@ public class ExportFunctions extends GhidraScript {
         decomp.openProgram(currentProgram);
 
         // 装载块基址 (MZ 导入时 image_base 可能为 0, 装载镜像在独立块):
-        // 取最大的已初始化块作为装载模块基址, 供静态/动态地址映射
+        // Ghidra MZ loader 会按段边界切分镜像 (实测 multiseg: CODE_0@0x10000
+        // + CODE_1@0x10040), 不能取最大块 —— 取 >=0x10000 的已初始化块最小起点,
+        // 保证函数地址 - load_base = 装载模块内偏移
         Memory mem0 = currentProgram.getMemory();
         long loadBase = currentProgram.getImageBase().getOffset();
-        long bestBlk = 0;
+        long minCode = Long.MAX_VALUE;
         for (MemoryBlock blk : mem0.getBlocks()) {
-            if (blk.isInitialized() && blk.getSize() > bestBlk) {
-                bestBlk = blk.getSize();
-                loadBase = blk.getStart().getOffset();
+            if (blk.isInitialized() && blk.getStart().getOffset() >= 0x10000L
+                    && blk.getStart().getOffset() < minCode) {
+                minCode = blk.getStart().getOffset();
             }
+        }
+        if (minCode != Long.MAX_VALUE) {
+            loadBase = minCode;
         }
 
         FunctionManager fm = currentProgram.getFunctionManager();
         Memory mem = currentProgram.getMemory();
         AddressSpace space = currentProgram.getAddressFactory().getDefaultAddressSpace();
+        // 多段修复: far call/jmp 目标未建函数时补建 (须在函数收集前)
+        long imgSize = 0;
+        for (MemoryBlock blk : mem0.getBlocks()) {
+            if (blk.isInitialized()) {
+                imgSize = Math.max(imgSize, blk.getEnd().getOffset() - loadBase + 1);
+            }
+        }
+        createMissingFarTargets(fm, mem, loadBase, imgSize);
         StringBuilder json = new StringBuilder(1 << 20);
         json.append("{\n  \"program\": {\"name\": \"")
             .append(esc(currentProgram.getName()))
@@ -423,6 +571,19 @@ public class ExportFunctions extends GhidraScript {
             .append("\", \"load_base\": \"0x")
             .append(Long.toHexString(loadBase))
             .append("\"},\n");
+
+        // 内存块 dump (诊断 Ghidra MZ loader 的分段布局)
+        json.append("  \"memory_blocks\": [\n");
+        boolean firstBlk = true;
+        for (MemoryBlock blk : mem0.getBlocks()) {
+            if (!firstBlk) json.append(",\n");
+            firstBlk = false;
+            json.append("    {\"name\": \"").append(esc(blk.getName()))
+                .append("\", \"start\": \"0x").append(Long.toHexString(blk.getStart().getOffset()))
+                .append("\", \"end\": \"0x").append(Long.toHexString(blk.getEnd().getOffset()))
+                .append("\", \"initialized\": ").append(blk.isInitialized()).append("}");
+        }
+        json.append("\n  ],\n");
 
         // 函数 + 伪代码 (先收集, 供仿真断点复用)
         List<String[]> fnJson = new ArrayList<>();

@@ -32,12 +32,57 @@ interface Task {
                                    mode: string; meta?: {reason?: string; model?: string}}>; };
 }
 
+interface Citation {
+  id: string;
+  kind: string;
+  loc: string;
+  text?: string;
+}
+interface QuestionCard {
+  kind: string;
+  loc: string;
+  evidence_id?: string;
+  question: string;
+  mode: string;
+}
+interface AskResult {
+  answer: string;
+  citations: Citation[];
+  mode: string;
+  meta?: { model?: string; reason?: string };
+  ambiguities: { kind: string; loc: string; hint?: string }[];
+  cards: QuestionCard[];
+}
+
 export default function App() {
   const [task, setTask] = useState<Task | null>(null);
   const [selected, setSelected] = useState<FnInfo | null>(null);
   const [dynamic, setDynamic] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [question, setQuestion] = useState("");
+  const [askResult, setAskResult] = useState<AskResult | null>(null);
+  const [asking, setAsking] = useState(false);
+  const [openEvidence, setOpenEvidence] = useState<string | null>(null);
   const pollRef = useRef<number | null>(null);
+
+  const ask = async () => {
+    if (!task || !question.trim() || asking) return;
+    setAsking(true);
+    try {
+      const r = await fetch("/api/ask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ task_id: task.id, question: question.trim() }),
+      });
+      if (!r.ok) throw new Error((await r.json()).detail ?? `HTTP ${r.status}`);
+      setAskResult(await r.json());
+    } catch (e) {
+      setAskResult({ answer: `问答失败: ${e}`, citations: [], mode: "error",
+                     ambiguities: [], cards: [] });
+    } finally {
+      setAsking(false);
+    }
+  };
 
   const poll = useCallback((id: string) => {
     if (pollRef.current) window.clearInterval(pollRef.current);
@@ -165,6 +210,58 @@ export default function App() {
                   : `规则降级 (${task.report.llm.p3_evidence_reasoning.meta?.reason ?? ""})`}
               </span>
               <p>{task.report.llm.p3_evidence_reasoning.conclusion}</p>
+            </div>
+          )}
+        </section>
+      )}
+
+      {task?.status === "done" && (
+        <section className="qa-panel">
+          <h3>RAG 问答 · 证据定位式回答 + 歧义反问卡片</h3>
+          <div className="qa-input">
+            <input value={question} onChange={(e) => setQuestion(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter") void ask(); }}
+              placeholder="例：这个程序显示了哪些字符串？分别在哪个函数？" />
+            <button onClick={() => void ask()} disabled={asking || !question.trim()}>
+              {asking ? "检索中…" : "提问"}
+            </button>
+          </div>
+          {askResult && (
+            <div className="qa-result">
+              <div className="qa-answer">
+                <span className={`mode mode-${askResult.mode}`}>
+                  {askResult.mode === "llm" ? `LLM·${askResult.meta?.model ?? ""}` : askResult.mode}
+                </span>
+                <p>{askResult.answer}</p>
+              </div>
+              {askResult.citations.length > 0 && (
+                <div className="qa-citations">
+                  <b>证据定位</b>
+                  {askResult.citations.map((c) => (
+                    <div key={c.id} className="citation">
+                      <button className="cite-id" onClick={() =>
+                        setOpenEvidence(openEvidence === c.id ? null : c.id)}>
+                        {c.id} · {c.kind} · {c.loc}
+                      </button>
+                      {openEvidence === c.id && c.text && (
+                        <pre className="cite-text">{c.text}</pre>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {askResult.cards.length > 0 && (
+                <div className="qa-cards">
+                  <b>反问卡片（分析发现歧义，请补充线索）</b>
+                  {askResult.cards.map((c, i) => (
+                    <div key={i} className="qcard">
+                      <span className="qcard-kind">{c.kind}</span>
+                      <span className="qcard-loc">{c.loc}</span>
+                      <p>{c.question}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
         </section>

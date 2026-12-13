@@ -108,6 +108,11 @@ def _program_sequence(trace: dict, exe_name: str | None) -> dict:
             ah, al = ev.get("ah"), ev.get("al")
             if ah == MARKER_AH and al and al >= 1:
                 continue      # 探针标记不属于程序语义
+            # C runtime 启动噪声 (wcc/wlink 生成的 MZ 会调用):
+            # AH=4Ah 重新分配内存 / AH=30h AL=0 查询 DOS 版本,
+            # 原版汇编程序没有这些调用 —— 归入运行时脚手架, 不计入程序语义.
+            if ah == 0x4A or (ah == 0x30 and not al):
+                continue
             if ah == 0x4C:
                 seq.append(f"EXIT:{al or 0}")
                 break
@@ -154,6 +159,49 @@ def diff_run(orig_exe: str | Path, recon_src: str | Path, work_dir: str | Path) 
         "output_match": out_match,
         "compile": compile_info,
     }
+
+
+def llm_diff_run(orig_exe: str | Path, ghidra_json: str | Path | dict,
+                 work_dir: str | Path, adapter=None, strict_llm: bool = False) -> dict:
+    """P4 闭环: Ghidra JSON -> LLM 还原 C -> 编译 -> 差分重跑.
+
+    ghidra_json: Ghidra 导出 JSON 的路径或已解析 dict.
+    返回 diff_run 结果 + {codegen: {mode, meta, code_path}}.
+    """
+    import json as _json
+    sys.path.insert(0, str(ROOT / "skills"))
+    import p4_recon_codegen as p4  # noqa: E402
+
+    work_dir = Path(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    d = (ghidra_json if isinstance(ghidra_json, dict)
+         else _json.loads(Path(ghidra_json).read_text(encoding="utf-8")))
+
+    # 编译校验回调: LLM 输出先试编译 (试验版模型首轮常有 C89 语法错误),
+    # 失败把编译器错误反馈给 LLM 重试; 全失败由 p4 降级规则骨架.
+    def _compile_check(code: str):
+        probe_dir = work_dir / "codegen_probe"
+        probe_dir.mkdir(parents=True, exist_ok=True)
+        c = probe_dir / "probe.c"
+        c.write_text(code, encoding="utf-8")
+        try:
+            compile_reconstruction(c, probe_dir / "probe.exe", probe_dir)
+            return True, ""
+        except Exception as e:
+            return False, str(e)
+
+    gen = p4.generate(d, adapter=adapter, strict=strict_llm,
+                      compile_fn=_compile_check, max_retries=2)
+    src = work_dir / "llm_recon.c"
+    src.write_text(gen["code"], encoding="utf-8")
+    result = diff_run(orig_exe, src, work_dir)
+    result["codegen"] = {
+        "mode": gen["mode"],
+        "meta": gen.get("meta", {}),
+        "code_path": str(src),
+        "code": gen["code"],
+    }
+    return result
 
 
 if __name__ == "__main__":

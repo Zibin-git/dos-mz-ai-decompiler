@@ -51,10 +51,10 @@
 | M2 动态 | DOSBox-X 无头插桩 + trace 入库 + 地址对齐 |
 | M3 交叉验证 | 命中比对 + int 21h 参数佐证 |
 | M4 语义桥 | 程序窗口归因（mount.com 误归因修正）+ 输出/INT21 语义桥 ✅ |
-| M4.5 地址级 | stub 探针（INT 21h AH=30h AL=idx 标记）→ 函数地址级确认 ✅ |
+| M4.5 地址级 | stub 探针（INT 21h AH=30h AL=idx 标记）→ 函数地址级确认 ✅；多段 far call 目标 + near/far jmp 自适应 ✅ |
 | M4.5 LLM 层 | P2 trace 摘要 + P3 佐证推理槽（GLM-4-Flash 试验版，规则降级）✅ |
-| M4 问答 | RAG 问答 + 证据定位 + 反问卡片（M4 后续） |
-| M5 差分 | OpenWatcom 重编译对比回路 ✅（diff_loop） |
+| M4 问答 | RAG 问答（BM25-lite 证据检索 + `[E编号]` 定位引用）+ 歧义反问卡片 ✅ |
+| M5 差分 | OpenWatcom 重编译对比回路 ✅（diff_loop）；P4 LLM 伪代码→还原 C 自动闭环 ✅ |
 
 ### M4/M4.5 关键机制
 

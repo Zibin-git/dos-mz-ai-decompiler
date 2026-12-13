@@ -51,7 +51,9 @@ def parse_mz(data: bytes) -> dict:
     reloc_off = e_lfarlc if e_lfarlc else 0x1E
     relocations = []
     for i in range(min(e_crlc, 1024)):
-        seg, off = struct.unpack_from("<2H", data, reloc_off + i * 4)
+        # 标准 MZ 条目字节序: offset(2B) 在前, segment(2B) 在后
+        # (DOSBox-X host_readd 小端后 RealSeg=高16位/RealOff=低16位 实证)
+        off, seg = struct.unpack_from("<2H", data, reloc_off + i * 4)
         relocations.append({"seg": seg, "off": off, "linear": seg * 16 + off})
 
     # 简单加壳启发: 装载模块高熵 且 头大小异常小/入口在极前
