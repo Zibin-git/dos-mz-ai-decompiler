@@ -315,6 +315,62 @@ def _proto(f: dict) -> str:
     return f"extern {f['ret']} {f['name']}({'' if f.get('loose') else f['params']});"
 
 
+def plan_block_chunks(order: list[str], functions: list[dict],
+                      blocks: dict[str, int], budget_lines: int = 2000,
+                      ) -> tuple[list[list[str]], list[str]]:
+    """按**段**分组后再按行数在段内细分 (P12-b/c).
+
+    与 plan_chunks 的本质区别: 分片边界来自二进制的段表 (seg_layout),
+    不是累计行数 —— 同段函数留在一个 TU 里, 跨段调用才变 far。
+    段内超预算时细分, 细分片改用 `<SEG>_b<n>_TEXT` 段名 (仍是独立 64KB 段), 如实记录.
+
+    返回 (groups, seg_names), 两者下标一一对应。
+    """
+    by_name = {f["name"]: f for f in functions}
+    grouped: dict[int, list[str]] = {}
+    for n in order:
+        grouped.setdefault(blocks.get(n, -1), []).append(n)
+
+    groups: list[list[str]] = []
+    seg_names: list[str] = []
+    for bid in sorted(grouped):
+        base = f"B{bid}" if bid >= 0 else "BX"          # BX = 段表未覆盖 (兜底)
+        cur, cur_lines, sub = [], 0, 0
+        for n in grouped[bid]:
+            f = by_name.get(n)
+            lines = len(f["body"].splitlines()) if f else 1
+            if cur and cur_lines + lines > budget_lines:
+                groups.append(cur)
+                seg_names.append(f"{base}_TEXT" if sub == 0 else f"{base}_b{sub + 1}_TEXT")
+                cur, cur_lines = [], 0
+                sub += 1
+            cur.append(n)
+            cur_lines += lines
+        if cur:
+            groups.append(cur)
+            seg_names.append(f"{base}_TEXT" if sub == 0 else f"{base}_b{sub + 1}_TEXT")
+    return groups, seg_names
+
+
+def reachable_from(order: list[str], functions: list[dict],
+                   roots: list[str]) -> set[str]:
+    """从入口/根做可达闭包 (G25/G26 裁剪用). 环安全, 单遍建边后 BFS."""
+    bodies = {f["name"]: f["body"] for f in functions}
+    names = set(bodies)
+    edges: dict[str, set[str]] = {}
+    for n, b in bodies.items():
+        edges[n] = {m.group(1) for m in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", b)} & names
+    seen: set[str] = set()
+    stack = [r for r in roots if r in names]
+    while stack:
+        n = stack.pop()
+        if n in seen:
+            continue
+        seen.add(n)
+        stack.extend(edges.get(n, ()))
+    return seen
+
+
 def plan_chunks(order: list[str], functions: list[dict], target_lines: int = 2000) -> list[list[str]]:
     """按累计函数体行数分片: 保证每片代码段 < 64KB (small 模型硬限制)."""
     by_name = {f["name"]: f for f in functions}
@@ -336,18 +392,26 @@ def emit_parts(functions: list[dict], order: list[str], smap: dict[str, str],
                stubbed: set[str], main_sym: str | None,
                strings: list[str] | None = None,
                globals_extra: list[str] | None = None,
-               target_lines: int = 2000) -> list[str]:
+               target_lines: int = 2000,
+               groups: list[list[str]] | None = None,
+               seg_names: list[str] | None = None) -> list[str]:
     """大程序分片发射: 每个 TU 只定义 chunk 个函数, 其余用 extern 声明.
 
-    原因: small 模型单代码段上限 64KB, edit 20 万行必然 "segment too large" (G24).
+    groups/seg_names 给出时按二级制的段表分组, 每片打 `#pragma code_seg`
+    → 一个功能块 = 一个独立 64KB 段 (P12-b); 否则退回按累计行数分片 (G24 兜底).
     """
     by_name = {f["name"]: f for f in functions}
     gnames = {sym for sym in smap.values() if sym.startswith("g_")}
     gnames |= set(globals_extra or [])
-    chunks = plan_chunks(order, functions, target_lines) or [[]]
-    parts = []
+    chunks = groups if groups is not None else plan_chunks(order, functions, target_lines)
+    chunks = chunks or [[]]
+    parts: list[str] = []
     for idx, names in enumerate(chunks):
-        out = [PRELUDE, f"/* ---- part {idx + 1}/{len(chunks)} ---- */"]
+        out = [PRELUDE]
+        if seg_names and idx < len(seg_names):
+            out.append(f'#pragma code_seg ("{seg_names[idx]}")   /* 段级功能块 */')
+        out.append(f"/* ---- part {idx + 1}/{len(chunks)} ---- */")
+
         for n in order:
             f = by_name.get(n)
             if f:
@@ -409,12 +473,30 @@ def compile_cc(c_path: Path, work: Path, timeout: int = 300, model: str = "-ms")
 UNDEF_RE = re.compile(r"E2028:\s*(\w+)\s+is an undefined reference")
 
 
+def _c_ident(link_sym: str) -> str | None:
+    """链接名 → 可定义的 C 标识符.
+
+    WATCOM 16 位(C 调用约定)把 C 标识符 name 修饰成 `name + "_"` 作为链接名
+    (实测: `LOCK`→`LOCK_`, `_small_code`→`_small_code_`, `f_1_`→`f_1__`)。
+    因此反向去掉恰好一个尾部下划线即可精准补桩; 不以 `_` 结尾的是库内部
+    已修饰符号(如 `__CHP`), 无法用 C 复现, 交由 libpath 解析.
+    """
+    if link_sym.endswith("_"):
+        return link_sym[:-1]
+    return None
+
+
 def link_objs(objs: list[str], out_exe: Path, work: Path, timeout: int = 300,
-              retries: int = 6) -> dict:
-    """链接; 若存在 undefined reference, 自动补桩后重试 (Ghidra 内建助手等)."""
+              retries: int = 12) -> dict:
+    """链接; 若存在 undefined reference, 自动补桩后重试 (Ghidra 内建助手等).
+
+    桩必须**累积**: 每轮只写当轮新出现的未定义符号会「打地鼠」——
+    上一轮已补的桩丢失, 链接又回到同一批错误 (edit 实测 6 轮耗尽仍失败).
+    """
     extra_c = work / "recon_linkstub.c"
     extra_obj = None
     tail = ""
+    known: set[str] = set()
     for _ in range(retries + 1):
         cmd_objs = objs + ([str(extra_obj)] if extra_obj else [])
         res = _link_once(cmd_objs, out_exe, work, timeout)
@@ -422,14 +504,19 @@ def link_objs(objs: list[str], out_exe: Path, work: Path, timeout: int = 300,
         if res["ok"]:
             return {**res, "tail": tail[-800:]}
         undef = sorted(set(UNDEF_RE.findall(tail)))
-        undef = [u for u in undef if not u.startswith("__") or u == "__STK"]
-        if not undef:
+        undef = [u for u in undef if (not u.startswith("__") or u == "__STK")]
+        new = [u for u in undef if u not in known]
+        if not undef or not new:
             return {**res, "tail": tail[-1200:]}
-        body = [PRELUDE, "/* 链接期自动补桩: Ghidra 内建/未导出助手 */"]
-        for u in undef:
+        known |= set(new)
+        idents = sorted({_c_ident(u) for u in known if _c_ident(u)})
+        if not idents:
+            return {**res, "tail": tail[-1200:]}
+        body = [PRELUDE, "/* 链接期自动补桩: Ghidra 内建/未导出助手 (累积, 名字装饰已还原) */"]
+        for u in idents:
             body.append(f"long {u}();")
         body.append("")
-        for u in undef:
+        for u in idents:
             body.append(f"long {u}() {{ return 0; }}")
         extra_c.write_text("\n".join(body) + "\n", encoding="utf-8")
         r = compile_cc(extra_c, work)
@@ -493,7 +580,110 @@ def function_ranges(c_text: str) -> dict[int, str]:
     return ranges
 
 
-def build(ghidra_json: str, out_c: str, max_rounds: int = 10) -> dict:
+def load_layout(path: str | None) -> dict | None:
+    """读 seg_layout.py 产出的 segments.json."""
+    if not path:
+        return None
+    p = Path(path)
+    if not p.exists():
+        return None
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def _block_map_from_blocks(export: dict) -> dict[str, int]:
+    """Ghidra memory_blocks(其 DOS loader 按段切) → {函数名: 块号}."""
+    blocks = export.get("memory_blocks") or []
+    if len(blocks) < 2:
+        return {}
+    load_base = int(str((export.get("program") or {}).get("load_base", "0x0")), 16)
+    ranges = []
+    for b in sorted(blocks, key=lambda x: int(str(x.get("start", "0")), 16)):
+        s = int(str(b.get("start", "0")), 16) - load_base
+        e = int(str(b.get("end", "0")), 16) - load_base
+        ranges.append((s, e, str(b.get("name", ""))))
+    out: dict[str, int] = {}
+    for i, f in enumerate(export.get("functions") or []):
+        try:
+            pos = int(str(f.get("entry", "0")), 16) - load_base
+        except ValueError:
+            continue
+        for idx, (s, e, _name) in enumerate(ranges):
+            if s <= pos < e + 1:
+                out[f.get("name", f"#{i}")] = idx
+                break
+    return out
+
+
+def block_map(export: dict, lay: dict | None) -> dict[str, int]:
+    """函数 → 段号. 优先段表(重定位表真值), 退 Ghidra memory_blocks."""
+    if lay:
+        segs = lay.get("segments") or []
+        load_base = int(str((export.get("program") or {}).get("load_base", "0x0")), 16)
+        out: dict[str, int] = {}
+        for i, f in enumerate(export.get("functions") or []):
+            try:
+                pos = int(str(f.get("entry", "0")), 16) - load_base
+            except ValueError:
+                continue
+            for s in segs:
+                if s["start_linear"] <= pos < s["end_linear"]:
+                    out[f.get("name", f"#{i}")] = int(s["index"])
+                    break
+        if out:
+            return out
+    return _block_map_from_blocks(export)
+
+
+def resolve_entry(export: dict, lay: dict | None, follow_jmp: bool = False) -> dict:
+    """解析真实入口 (G26). 入口是 `jmp` 时跟随, 目标才是启动代码 (edit: EB 35)."""
+    load_base = int(str((export.get("program") or {}).get("load_base", "0x0")), 16)
+    fns = export.get("functions") or []
+    info: dict = {"method": "unknown", "layout": None, "followed_jmp": False}
+    target = None
+    if lay:
+        e = lay.get("entry") or {}
+        cs, ip = int(e.get("cs", 0)), int(e.get("ip", 0))
+        info["layout"] = {"cs": cs, "ip": ip, "kind": e.get("kind"),
+                          "jump": e.get("jump"),
+                          "true_ip": int(e.get("true_ip", ip))}
+        if follow_jmp and e.get("kind", "").startswith("jmp"):
+            target = load_base + cs * 16 + int(e.get("true_ip", ip))
+            info["followed_jmp"] = True
+        else:
+            target = load_base + cs * 16 + ip
+
+    # 导出侧 entry 函数现状 (Ghidra 失败时 size 只有 1-2 字节)
+    entry_fn = next((f for f in fns if f.get("name") == "entry"), None)
+    if entry_fn:
+        info["export_entry_size"] = entry_fn.get("size")
+    if target is None:
+        if entry_fn:
+            info.update(method="export_entry", address=entry_fn.get("entry"))
+        return info
+
+    # 目标地址上是否有函数 (建根用)
+    hit = next((f for f in fns if int(str(f.get("entry", "0")), 16) == target), None)
+    if hit:
+        info.update(method="jmp_target_function" if info["followed_jmp"] else "entry_function",
+                    address=hex(target), function=hit.get("name"))
+    else:
+        inside = next((f for f in fns
+                       if int(str(f.get("entry", "0")), 16) <= target
+                       < int(str(f.get("entry", "0")), 16) + int(f.get("size") or 0)), None)
+        if inside:
+            info.update(method="jmp_target_inside", address=hex(target),
+                        function=inside.get("name"),
+                        note="目标落在已导出函数体内, 被其覆盖")
+        else:
+            info.update(method="unrepaired", address=hex(target),
+                        note="该地址无导出函数: 需在 Ghidra 侧按跳转目标建函数")
+    return info
+
+
+def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
+          seg_layout: str | None = None, entry_from_jmp: bool = False,
+          prune: bool = False, blocks_out: str | None = None,
+          budget_lines: int = 2000, drop_data_funcs: bool = False) -> dict:
     export = json.loads(Path(ghidra_json).read_text(encoding="utf-8"))
     raw = split_functions(export)
     smap = symbol_map(export.get("functions", []))
@@ -523,23 +713,57 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10) -> dict:
     # main 入口: 优先 entry
     main_sym = "entry" if any(f["orig"] == "entry" for f in functions) else None
 
+    # ---- P12-b: 入口逐跳解析 (G26) + 段表分块 + 可达裁剪 (G25) ----
+    lay = load_layout(seg_layout)
+    entry_info = resolve_entry(export, lay, entry_from_jmp)
+    blocks = block_map(export, lay)
+    # 块表按 Ghidra 原名建立; 翻译后统一改名 f_xxxx, 这里重映射 (含入口函数)
+    orig2name = {f["orig"]: f["name"] for f in functions}
+    blocks = {orig2name[k]: v for k, v in blocks.items() if k in orig2name}
+    if entry_info.get("function"):
+        entry_info["function_sym"] = orig2name.get(entry_info["function"])
+    pruned: list[str] = []
+    dropped_data: list[str] = []
+    if drop_data_funcs and lay:
+        # 数据段里的「函数」是 Ghidra 把字符串/表当指令的产物 (edit 实测 328 个, 均 29 B)
+        data_ids = {int(s["index"]) for s in lay.get("segments") or [] if s.get("kind") == "data"}
+        dropped_data = sorted(n for n, b in blocks.items() if b in data_ids and n in orig2name.values())
+        if dropped_data:
+            functions = [f for f in functions if f["name"] not in set(dropped_data)]
+            order = [n for n in order if n not in set(dropped_data)]
+            blocks = {k: v for k, v in blocks.items() if k not in set(dropped_data)}
+    roots = [r for r in (main_sym, entry_info.get("function_sym")) if r]
+    if prune and roots:
+        keep = reachable_from(order, functions, roots)
+        pruned = sorted(f["name"] for f in functions if f["name"] not in keep)
+        if pruned:
+            functions = [f for f in functions if f["name"] in keep]
+            order = [n for n in order if n in keep]
+    main_sym = next((n for n in (entry_info.get("function_sym"), main_sym)
+                     if n and n in {f["name"] for f in functions}), None)
+
     stubbed: set[str] = set()
     out_path = Path(out_c)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     work = out_path.parent / "build"
     history = []
     total_lines = sum(len(f["body"].splitlines()) for f in functions)
-    chunked = total_lines > 40000
+    groups = seg_names = None
+    if blocks:
+        groups, seg_names = plan_block_chunks(order, functions, blocks, budget_lines)
+    chunked = total_lines > 40000 or groups is not None
     parts: list[str] = []
     part_paths: list[Path] = []
     link_info = None
     part_cache: dict[str, tuple[int, str | None, bool]] = {}
     if chunked:
-        n_parts = len(plan_chunks(order, functions))
+        n_parts = len(groups) if groups else len(plan_chunks(order, functions))
         part_paths = [out_path.with_name(f"{out_path.stem}_p{i + 1}.c") for i in range(n_parts)]
         for rnd in range(max_rounds):
             parts = emit_parts(functions, order, smap, stubbed, main_sym,
-                               string_table(export), globals_extra=extra_globals)
+                               string_table(export), globals_extra=extra_globals,
+                               groups=groups, seg_names=seg_names)
+
             if len(part_paths) != len(parts):
                 part_paths = [out_path.with_name(f"{out_path.stem}_p{i + 1}.c")
                               for i in range(len(parts))]
@@ -593,7 +817,23 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10) -> dict:
     # 统计
     stub_lines = sum(len(next(f["body"] for f in functions if f["name"] == s).splitlines())
                      for s in stubbed if any(f["name"] == s for f in functions))
-    live = [f for f in functions if f["name"] not in stubbed]
+    seg_stats = []
+    if groups:
+        for gname, names in zip(seg_names or [], groups):
+            seg_stats.append({"seg": gname, "functions": len(names),
+                              "lines": sum(len(f["body"].splitlines())
+                                           for f in functions if f["name"] in set(names))})
+    if blocks_out and blocks:
+        Path(blocks_out).write_text(json.dumps({
+            "ghidra": str(ghidra_json),
+            "entry": entry_info,
+            "layout": seg_layout,
+            "segments": seg_stats,
+            "blocks": [{"id": k, "functions": sorted(n for n, v in blocks.items() if v == k)}
+                       for k in sorted(set(blocks.values()))],
+            "pruned": {"count": len(pruned), "names": pruned[:200]},
+            "note": "块号 = 段表索引; 段名 B<id>_TEXT 由 --seg-layout 决定, 纯二进制证据",
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
     return {
         "ghidra": str(ghidra_json), "recon_c": str(out_path),
         "functions_total": len(export.get("functions", [])),
@@ -601,6 +841,10 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10) -> dict:
         "compile_ok": r["ok"], "compile_rounds": len(history),
         "chunked": chunked, "parts": len(parts) if chunked else 1,
         "link": link_info,
+        "entry": entry_info,
+        "segments": seg_stats,
+        "pruned_count": len(pruned),
+        "dropped_data_funcs": len(dropped_data),
         "stubbed": sorted(stubbed), "stub_count": len(stubbed),
         "loose_params": sorted(f["name"] for f in functions if f.get("loose")),
         "compiled_body_ratio": round((len(functions) - len(stubbed)) / max(1, len(functions)), 4),
@@ -618,8 +862,19 @@ def main():
     ap.add_argument("--out", required=True, help="输出 recon.c")
     ap.add_argument("--report")
     ap.add_argument("--rounds", type=int, default=10)
+    ap.add_argument("--seg-layout", help="seg_layout.py 产出的 segments.json (段表 → 分块)")
+    ap.add_argument("--entry-from-jmp", action="store_true",
+                    help="入口是 jmp 时跟随到目标 (修 G26: 不从 CS:IP 建根)")
+    ap.add_argument("--prune", action="store_true", help="只保留从入口可达的调用子树 (G25)")
+    ap.add_argument("--blocks-out", help="写出 blocks.json (块表 + 裁决证据)")
+    ap.add_argument("--budget-lines", type=int, default=2000, help="段内单 TU 行数预算")
+    ap.add_argument("--drop-data-funcs", action="store_true",
+                    help="丢弃落在数据段里的假函数 (Ghidra 把字符串当指令, edit 实测 328 个)")
     args = ap.parse_args()
-    rep = build(args.ghidra, args.out, args.rounds)
+    rep = build(args.ghidra, args.out, args.rounds, seg_layout=args.seg_layout,
+                entry_from_jmp=args.entry_from_jmp, prune=args.prune,
+                blocks_out=args.blocks_out, budget_lines=args.budget_lines,
+                drop_data_funcs=args.drop_data_funcs)
     print(json.dumps(rep, ensure_ascii=False, indent=2)[:4000])
     if args.report:
         Path(args.report).write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding="utf-8")
