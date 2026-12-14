@@ -1,0 +1,474 @@
+{
+  "sample": "mem",
+  "category": "S",
+  "capability": "CPU/内存管理信息（BIOS/CMOS/EMS/XMS）",
+  "exe": "samples/oss/mem/bin/mem.exe",
+  "generated_by": "tools/qas_suite.py",
+  "ground_truth": "原程序源码 + 原 exe 受控实证 (绝不含 recon)",
+  "questions": [
+    {
+      "id": "mem-L1-01",
+      "layer": "L1",
+      "prompt": "扩展内存探测（E801/E820）使用哪个 BIOS 中断（十进制）？",
+      "probe": "ints_of",
+      "args": [
+        "e801|e820"
+      ],
+      "expect": [
+        21
+      ],
+      "check": "set",
+      "evidence": "src:mem.c:557",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L1-02",
+      "layer": "L1",
+      "prompt": "EMS 内存探测（INT 67h）使用哪个中断（十进制）？",
+      "probe": "ints_of",
+      "args": [
+        "int 0x67"
+      ],
+      "expect": [
+        103
+      ],
+      "check": "set",
+      "evidence": "src:mem.c:599",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L1-03",
+      "layer": "L1",
+      "prompt": "多路复用器检测使用哪个中断（十进制）？",
+      "probe": "ints_of",
+      "args": [
+        "0x2f|0x4300|multiplex"
+      ],
+      "expect": [
+        47
+      ],
+      "check": "set",
+      "evidence": "src:mem.c:637",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L1-04",
+      "layer": "L1",
+      "prompt": "CMOS 访问使用哪些端口？",
+      "probe": "ports",
+      "args": [],
+      "expect": [
+        112,
+        113
+      ],
+      "check": "set",
+      "evidence": "src:mem.c",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L1-05",
+      "layer": "L1",
+      "prompt": "指定模块不在内存时退出码是多少？",
+      "probe": "exit_after",
+      "args": [
+        "is not currently in memory"
+      ],
+      "expect": 2,
+      "check": "num",
+      "evidence": "src:mem2.c:974",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L1-06",
+      "layer": "L1",
+      "prompt": "出现致命错误时退出码是多少？",
+      "probe": "has",
+      "args": [
+        "exit\\s*\\(\\s*1\\s*\\)"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:mem.c:1033",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L1-07",
+      "layer": "L1",
+      "prompt": "程序存在哪些退出码？",
+      "probe": "exit_codes",
+      "args": [],
+      "expect": [
+        0,
+        1,
+        2
+      ],
+      "check": "set",
+      "evidence": "src:mem.c",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L1-08",
+      "layer": "L1",
+      "prompt": "是否支持 /F 过滤模块名？",
+      "probe": "has",
+      "args": [
+        "/F|filter"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:mem.c",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L2-01",
+      "layer": "L2",
+      "prompt": "输出内存表头使用什么字符串？",
+      "probe": "has_string",
+      "args": [
+        "Memory Type"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:mem.c",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L2-02",
+      "layer": "L2",
+      "prompt": "是否输出 Conventional 段？",
+      "probe": "has_string",
+      "args": [
+        "Conventional"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:mem.c",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L2-03",
+      "layer": "L2",
+      "prompt": "是否输出 Extended (XMS) 段？",
+      "probe": "has_string",
+      "args": [
+        "Extended (XMS)"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:mem.c",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L2-04",
+      "layer": "L2",
+      "prompt": "是否输出 Total memory 汇总行？",
+      "probe": "has_string",
+      "args": [
+        "Total memory"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:mem.c",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L2-05",
+      "layer": "L2",
+      "prompt": "端口 I/O 是否用于 CMOS（0x70/0x71）？",
+      "probe": "ports",
+      "args": [],
+      "expect": [
+        112,
+        113
+      ],
+      "check": "set",
+      "evidence": "src:mem.c",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L2-06",
+      "layer": "L2",
+      "prompt": "程序用到的中断号集合是什么？",
+      "probe": "ints",
+      "args": [],
+      "expect": [
+        21,
+        33,
+        47,
+        103
+      ],
+      "check": "set",
+      "evidence": "src:mem.c",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L2-07",
+      "layer": "L2",
+      "prompt": "CMOS 索引端口方向是什么？",
+      "probe": "port_dir",
+      "args": [
+        112
+      ],
+      "expect": "OUT",
+      "check": "exact",
+      "evidence": "src:mem.c",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L2-08",
+      "layer": "L2",
+      "prompt": "CMOS 数据端口方向是什么？",
+      "probe": "port_dir",
+      "args": [
+        113
+      ],
+      "expect": "IN",
+      "check": "exact",
+      "evidence": "src:mem.c",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L3-01",
+      "layer": "L3",
+      "prompt": "CMOS 索引端口与数据端口是否成对使用？",
+      "probe": "ports",
+      "args": [],
+      "expect": [
+        112,
+        113
+      ],
+      "check": "set",
+      "evidence": "src:mem.c",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L3-02",
+      "layer": "L3",
+      "prompt": "内存探测是否先于结果输出？",
+      "probe": "order",
+      "args": [
+        "int86\\s*\\(\\s*0x15",
+        "Memory Type"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:mem.c",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L3-03",
+      "layer": "L3",
+      "prompt": "程序是否涉及显存访问？",
+      "probe": "vram",
+      "args": [],
+      "expect": "none",
+      "check": "exact",
+      "evidence": "src:mem.c",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L3-04",
+      "layer": "L3",
+      "prompt": "是否同时用 BIOS(0x15) 与 EMS(0x67) 两条路径？",
+      "probe": "ints",
+      "args": [],
+      "expect": [
+        21,
+        33,
+        47,
+        103
+      ],
+      "check": "set",
+      "evidence": "src:mem.c",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L3-05",
+      "layer": "L3",
+      "prompt": "是否用 INT 2Fh 检测 DOS 扩展？",
+      "probe": "ints",
+      "args": [],
+      "expect": [
+        21,
+        33,
+        47,
+        103
+      ],
+      "check": "set",
+      "evidence": "src:mem.c",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L3-06",
+      "layer": "L3",
+      "prompt": "是否按参数过滤输出模块？",
+      "probe": "has",
+      "args": [
+        "argc\\s*==\\s*2|argc\\s*>\\s*2"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:mem2.c",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L3-07",
+      "layer": "L3",
+      "prompt": "是否有错误路径统一 exit(1)？",
+      "probe": "has",
+      "args": [
+        "exit\\s*\\(\\s*1\\s*\\)"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:mem.c:1033",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L3-08",
+      "layer": "L3",
+      "prompt": "是否输出 Upper/Reserved 段？",
+      "probe": "has_string",
+      "args": [
+        "Upper"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:mem.c",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L4-01",
+      "layer": "L4",
+      "prompt": "CMOS 索引端口地址是多少？",
+      "probe": "ports",
+      "args": [],
+      "expect": [
+        112,
+        113
+      ],
+      "check": "set",
+      "evidence": "src:mem.c",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L4-02",
+      "layer": "L4",
+      "prompt": "CMOS 数据端口地址是多少？",
+      "probe": "ports",
+      "args": [],
+      "expect": [
+        112,
+        113
+      ],
+      "check": "set",
+      "evidence": "src:mem.c",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L4-03",
+      "layer": "L4",
+      "prompt": "程序用到的中断号集合是什么？",
+      "probe": "ints",
+      "args": [],
+      "expect": [
+        21,
+        33,
+        47,
+        103
+      ],
+      "check": "set",
+      "evidence": "src:mem.c",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L4-04",
+      "layer": "L4",
+      "prompt": "程序用到的 DOS 功能号集合是什么？",
+      "probe": "int21_ah",
+      "args": [],
+      "expect": [
+        77,
+        82
+      ],
+      "check": "set",
+      "evidence": "src:mem.c",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L4-05",
+      "layer": "L4",
+      "prompt": "程序存在哪些退出码？",
+      "probe": "exit_codes",
+      "args": [],
+      "expect": [
+        0,
+        1,
+        2
+      ],
+      "check": "set",
+      "evidence": "src:mem.c",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L4-06",
+      "layer": "L4",
+      "prompt": "是否输出「Memory Type」表头？",
+      "probe": "has_string",
+      "args": [
+        "Memory Type"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:mem.c",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L4-07",
+      "layer": "L4",
+      "prompt": "是否输出「Extended (XMS)」段？",
+      "probe": "has_string",
+      "args": [
+        "Extended (XMS)"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:mem.c",
+      "source_derived": true
+    },
+    {
+      "id": "mem-L4-08",
+      "layer": "L4",
+      "prompt": "MODULE_NOT_FOUND 的退出码是多少？",
+      "probe": "exit_after",
+      "args": [
+        "is not currently in memory"
+      ],
+      "expect": 2,
+      "check": "num",
+      "evidence": "src:mem2.c:974",
+      "source_derived": true
+    },
+    {
+      "id": "mem-DYN-default",
+      "layer": "DYN",
+      "prompt": "场景「default」下原 exe 的真实退出码是多少？",
+      "probe": "dyn_exit",
+      "args": [
+        "default"
+      ],
+      "expect": 0,
+      "check": "num",
+      "evidence": "exe:mem-default",
+      "source_derived": false,
+      "dynamic_verified": true
+    }
+  ],
+  "build_problems": [],
+  "evidence_runs": {
+    "default": {
+      "exit_code": 0,
+      "out_len": 807
+    }
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "sample": "xcopy",
+  "exe": "samples/oss/xcopy/bin/xcopy.exe",
+  "runs": {
+    "no_args": {
+      "id": "exe:xcopy-noargs",
+      "cmd": "prog.exe > out.txt",
+      "exit_code": 4,
+      "out_len": 2285,
+      "sha256": "cd10bb8de04005af7a7184f9d2fe2d7d5ac34f1082fa61bdcb6ab34207cda187",
+      "first_line": "XCOPY v1.9a - Copyright 2001-2003 by Rene Ableidinger (patches 2005: Eric Auer)",
+      "out_text_head": "XCOPY v1.9a - Copyright 2001-2003 by Rene Ableidinger (patches 2005: Eric Auer)\r\nCopies files and directory trees.\r\n\r\nXCOPY source [destination] [/switches]\r\n\r\n  source       Specifies the directory and/or name of file(s) to copy.\r\n  destination  Specifies the location and/or name of new file(s).\r\n  /A           Copies only files with the archive attribute set and doesn't\r\n               change the attribute.\r\n  /C           Continues copying even if errors occur.\r\n  /D[:date]    Copies only files which have been changed on or after the\r\n               specified date. When no date is specified, only files which are\r\n               newer than existing destination files will be copied.\r\n  /E           Copies any subdirectories, even if empty.\r\n  /F           Display full source and destination name.\r\n  /H           Copies hidden and system files as well as unprotected files.\r\n  /I           If destination does not exist and copying more than one file,\r\n               assume destination is a directory.\r\n  /L           List files without copying them. (simulates copying)\r\n  /M           Copies only files with the archive attribute set and turns off\r\n               the archive attribute of the source files after copying them.\r\n  /N           Suppresses prompting to confirm you want to overwrite an\r\n               existing destination file and skips these files.\r\n  /P           Prompts for confirmation before creating each destination file.\r\n  /Q           Quiet mode, don't show copied filenames.\r\n  /R           Overwrite read-only files as well as unprotected files.\r\n  /S           Copies directories and subdirectories except empty ones.\r\n  /T           Creates directory tree without copying files. Empty directories\r\n               will not be copied. To copy them add switch /E.\r\n  /V           Verifies each new file.\r\n  /W           Waits for a key press before beginning.\r\n  /Y           Suppresses prompting to confirm you want to overwrite an\r\n               existing d"
+    },
+    "missing_dest": {
+      "id": "exe:xcopy-missing",
+      "cmd": "prog.exe SRC.TXT DST.TXT > out.txt",
+      "exit_code": 1,
+      "out_len": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "first_line": "",
+      "out_text_head": ""
+    }
+  }
+}

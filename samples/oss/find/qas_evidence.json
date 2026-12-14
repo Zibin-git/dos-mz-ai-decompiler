@@ -1,0 +1,42 @@
+{
+  "sample": "find",
+  "exe": "samples/oss/find/bin/find.exe",
+  "runs": {
+    "hit": {
+      "id": "exe:find-hit",
+      "cmd": "prog.exe FINDME DATA.TXT > out.txt",
+      "exit_code": 0,
+      "out_len": 57,
+      "sha256": "f0e90f3a771ae087bdf766c801c4104f7b171c1b13d5eb2291b74aa93c0ad5c6",
+      "first_line": "---------------- DATA.TXT",
+      "out_text_head": "---------------- DATA.TXT\r\nFINDME hello\r\r\nFINDME again\r\r\n"
+    },
+    "miss": {
+      "id": "exe:find-miss",
+      "cmd": "prog.exe ABSENT DATA.TXT > out.txt",
+      "exit_code": 1,
+      "out_len": 27,
+      "sha256": "703479c6369d37e05753e8c7710da876ce2b6a35db066fdee990a846c703968f",
+      "first_line": "---------------- DATA.TXT",
+      "out_text_head": "---------------- DATA.TXT\r\n"
+    },
+    "no_args": {
+      "id": "exe:find-noargs",
+      "cmd": "prog.exe > out.txt",
+      "exit_code": 1,
+      "out_len": 390,
+      "sha256": "04cb0f8733609d75322941a298448cc28a6fa8bbd0c10a5622c93b544463dcc7",
+      "first_line": "FreeDOS Find, version 2.9",
+      "out_text_head": "FreeDOS Find, version 2.9\r\nGNU GPL - copyright 1994-2002 Jim Hall <jhall@freedos.org>\r\n          copyright 2003 Eric Auer <eric@coli.uni-sb.de>\r\n\r\nFIND: Prints all lines of a file that contain a string\r\nFIND [ /C ] [ /I ] [ /N ] [ /V ] \"string\" [ file ... ]\r\n  /C  Only count the matching lines\r\n  /I  Ignore case\r\n  /N  Show line numbers\r\n  /V  Print lines that do not contain the string\r\n"
+    },
+    "bad_switch": {
+      "id": "exe:find-badswitch",
+      "cmd": "prog.exe /Z x DATA.TXT > out.txt",
+      "exit_code": 2,
+      "out_len": 390,
+      "sha256": "04cb0f8733609d75322941a298448cc28a6fa8bbd0c10a5622c93b544463dcc7",
+      "first_line": "FreeDOS Find, version 2.9",
+      "out_text_head": "FreeDOS Find, version 2.9\r\nGNU GPL - copyright 1994-2002 Jim Hall <jhall@freedos.org>\r\n          copyright 2003 Eric Auer <eric@coli.uni-sb.de>\r\n\r\nFIND: Prints all lines of a file that contain a string\r\nFIND [ /C ] [ /I ] [ /N ] [ /V ] \"string\" [ file ... ]\r\n  /C  Only count the matching lines\r\n  /I  Ignore case\r\n  /N  Show line numbers\r\n  /V  Print lines that do not contain the string\r\n"
+    }
+  }
+}

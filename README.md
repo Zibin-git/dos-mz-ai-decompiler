@@ -39,7 +39,7 @@
 ├── analysis/           # Ghidra 脚本与静态分析导出器
 ├── emulator/           # DOSBox-X 插桩封装与 trace 归一化器
 ├── skills/             # LLM 技能插槽（提示词模板/Schema/评测）
-├── tools/              # 评估工具：rerun_parity（保底）/ qa_eval（QAS）/ ctrg_extract / hw_trace_forensics / static_struct_eval
+├── tools/              # 评估与还原工具：rerun_parity（保底）/ qa_eval / qas_suite（题目集）/ p9_generate（G13）/ ctrg_extract / hw_trace_forensics / static_struct_eval
 ├── samples/            # 带源码的验证样例（ground truth）+ oss/ 开源语料
 └── scripts/            # 辅助脚本
 ```
@@ -59,6 +59,7 @@
 | M6 行为还原 | P6 静态+动态合流 → 贪吃蛇 sim 1.0 ✅；P7 data 段数组+退出码消歧 → CLRS 排序+查找 sim 1.0 ✅（真算法还原）；阶段评估协议 v1.0 ✅ |
 | P8 开源语料 | D/S 六样本采集（高 fork GPL 仓库，仅评测）+ gap G1–G14：**静态提取保真 91–98%，但 P4 生成空壳 → 1.0 是模式内过拟合** ✅ 已定位 |
 | P10 保底+逻辑 | Rerun Parity 保底验证器（真实输出逐字节+SHA256+退出码）+ QAS 四层逻辑评估 + 反事实一致性 + 类 S 端口/显存取证 + CTRG 抽取 ✅ 实现并验证（详见 `docs/P10_PARITY_QAS_IMPLEMENTATION.md`）|
+| P11 题目集+G13 | 6 样本 × 四层 × 8 题的 QAS 题目集（差分探针 + 原 exe 实证）+ G13 生成器：Ghidra 伪代码 → 可编译 C（编译率 90–96%，0.58–1.58 万行控制流）；parity 仍失败 → 语义还原是下一主线（详见 `docs/P11_QAS_G13_REPORT.md`）|
 
 ### 评估协议
 

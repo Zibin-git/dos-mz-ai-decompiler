@@ -1,0 +1,15 @@
+{
+  "sample": "mem",
+  "exe": "samples/oss/mem/bin/mem.exe",
+  "runs": {
+    "default": {
+      "id": "exe:mem-default",
+      "cmd": "prog.exe > out.txt",
+      "exit_code": 0,
+      "out_len": 807,
+      "sha256": "69857b31f54d080da69a665060368bad64332069846a57ff05f35bf10f2ef5d6",
+      "first_line": "",
+      "out_text_head": "\r\nMemory Type         Total      Used       Free\r\n----------------  --------   --------   --------\r\nConventional          640K        32K       608K\r\nUpper                  80K         0K        80K\r\nReserved              304K       304K         0K\r\nExtended (XMS)     15,360K       448K    14,912K\r\n----------------  --------   --------   --------\r\nTotal memory       16,384K       784K    15,600K\r\n\r\nTotal under 1 MB      720K        32K       688K\r\n\r\nTotal Expanded (EMS)                   15M (15,269,888 bytes)\r\nFree Expanded (EMS)                    15M (15,269,888 bytes)\r\n\r\nLargest executable program size       608K (622,288 bytes)\r\nLargest free upper memory block        80K ( 81,920 bytes)\r\nAvailable space in High Memory Area    34K ( 34,816 bytes)\r\nMS-DOS is resident in the high memory area.\r\n"
+    }
+  }
+}

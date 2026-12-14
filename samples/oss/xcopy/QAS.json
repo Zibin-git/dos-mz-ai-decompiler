@@ -1,0 +1,476 @@
+{
+  "sample": "xcopy",
+  "category": "D",
+  "capability": "文件复制（命令行/开关/退出码）",
+  "exe": "samples/oss/xcopy/bin/xcopy.exe",
+  "generated_by": "tools/qas_suite.py",
+  "ground_truth": "原程序源码 + 原 exe 受控实证 (绝不含 recon)",
+  "questions": [
+    {
+      "id": "xcopy-L1-01",
+      "layer": "L1",
+      "prompt": "文件参数少于 1 个或首个开关为 ? 时退出码是多少？",
+      "probe": "exit_for_guard",
+      "args": [
+        "<",
+        1
+      ],
+      "expect": 4,
+      "check": "num",
+      "evidence": "src:xcopy.c:162",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L1-02",
+      "layer": "L1",
+      "prompt": "文件参数多于 2 个时退出码是多少？",
+      "probe": "exit_for_guard",
+      "args": [
+        ">",
+        2
+      ],
+      "expect": 4,
+      "check": "num",
+      "evidence": "src:xcopy.c:167",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L1-03",
+      "layer": "L1",
+      "prompt": "源文件未找到时退出码是多少？",
+      "probe": "exit_after",
+      "args": [
+        "if\\s*\\(\\s*!file_found\\s*\\)"
+      ],
+      "expect": 1,
+      "check": "num",
+      "evidence": "src:xcopy.c:391",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L1-04",
+      "layer": "L1",
+      "prompt": "源路径过长时退出码是多少？",
+      "probe": "exit_after",
+      "args": [
+        "Source path too long"
+      ],
+      "expect": 4,
+      "check": "num",
+      "evidence": "src:xcopy.c:260",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L1-05",
+      "layer": "L1",
+      "prompt": "目标路径过长时退出码是多少？",
+      "probe": "exit_after",
+      "args": [
+        "Destination path too long"
+      ],
+      "expect": 4,
+      "check": "num",
+      "evidence": "src:xcopy.c:306",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L1-06",
+      "layer": "L1",
+      "prompt": "是否检测循环复制（cyclic copy）？",
+      "probe": "has_string",
+      "args": [
+        "cyclic copy"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:xcopy.c:374",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L1-07",
+      "layer": "L1",
+      "prompt": "程序是否解析命令行开关？",
+      "probe": "has",
+      "args": [
+        "switchargv"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:xcopy.c:158",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L1-08",
+      "layer": "L1",
+      "prompt": "程序存在哪些退出码？",
+      "probe": "exit_codes",
+      "args": [],
+      "expect": [
+        1,
+        4,
+        5,
+        39
+      ],
+      "check": "set",
+      "evidence": "src:xcopy.c:165,394",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L2-01",
+      "layer": "L2",
+      "prompt": "程序输出帮助信息的触发条件是什么？",
+      "probe": "exit_for_guard",
+      "args": [
+        "<",
+        1
+      ],
+      "expect": 4,
+      "check": "num",
+      "evidence": "src:xcopy.c:162",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L2-02",
+      "layer": "L2",
+      "prompt": "打开源文件使用哪个 DOS 功能号（十进制）？",
+      "probe": "count",
+      "args": [
+        "\\.h\\.ah\\s*=\\s*0x3d"
+      ],
+      "expect": 1,
+      "check": "num",
+      "evidence": "src:xcopy.c",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L2-03",
+      "layer": "L2",
+      "prompt": "读取源文件使用哪个 DOS 功能号（十进制）？",
+      "probe": "count",
+      "args": [
+        "\\.h\\.ah\\s*=\\s*0x3f"
+      ],
+      "expect": 1,
+      "check": "num",
+      "evidence": "src:xcopy.c",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L2-04",
+      "layer": "L2",
+      "prompt": "写目标文件使用哪个 DOS 功能号（十进制）？",
+      "probe": "count",
+      "args": [
+        "\\.h\\.ah\\s*=\\s*0x40"
+      ],
+      "expect": 1,
+      "check": "num",
+      "evidence": "src:xcopy.c",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L2-05",
+      "layer": "L2",
+      "prompt": "关闭文件使用哪个 DOS 功能号（十进制）？",
+      "probe": "count",
+      "args": [
+        "\\.h\\.ah\\s*=\\s*0x3e"
+      ],
+      "expect": 1,
+      "check": "num",
+      "evidence": "src:xcopy.c",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L2-06",
+      "layer": "L2",
+      "prompt": "是否在退出时统计并输出复制文件数？",
+      "probe": "has",
+      "args": [
+        "atexit\\s*\\(\\s*exit_fn"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:xcopy.c:176",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L2-07",
+      "layer": "L2",
+      "prompt": "是否有「文件未找到」消息？",
+      "probe": "has_string",
+      "args": [
+        "File not found"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:xcopy.c:392",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L2-08",
+      "layer": "L2",
+      "prompt": "是否按开关 /F 输出完整源/目标名？",
+      "probe": "has",
+      "args": [
+        "switch_full|switch_f"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:xcopy.c",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L3-01",
+      "layer": "L3",
+      "prompt": "参数个数检查是否先于实际复制？",
+      "probe": "order",
+      "args": [
+        "fileargc\\s*<\\s*1",
+        "xcopy_files\\s*\\("
+      ],
+      "expect": false,
+      "check": "bool",
+      "evidence": "src:xcopy.c:160",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L3-02",
+      "layer": "L3",
+      "prompt": "未找到文件与复制成功是否走不同退出码？",
+      "probe": "exit_codes",
+      "args": [],
+      "expect": [
+        1,
+        4,
+        5,
+        39
+      ],
+      "check": "set",
+      "evidence": "src:xcopy.c:394",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L3-03",
+      "layer": "L3",
+      "prompt": "程序是否涉及显存访问？",
+      "probe": "vram",
+      "args": [],
+      "expect": "none",
+      "check": "exact",
+      "evidence": "src:xcopy.c",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L3-04",
+      "layer": "L3",
+      "prompt": "程序是否涉及端口 I/O？",
+      "probe": "ports",
+      "args": [],
+      "expect": [],
+      "check": "set",
+      "evidence": "src:xcopy.c",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L3-05",
+      "layer": "L3",
+      "prompt": "是否支持递归复制子目录（/S 或 /E）？",
+      "probe": "has",
+      "args": [
+        "switch_subdir|switch_tree|switch_emptydir"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:xcopy.c:610",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L3-06",
+      "layer": "L3",
+      "prompt": "是否支持覆盖确认（/Y、COPYCMD）？",
+      "probe": "has",
+      "args": [
+        "COPYCMD|switch_confirm"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:xcopy.c:177",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L3-07",
+      "layer": "L3",
+      "prompt": "复制流程是否按文件逐个进行（findfirst/findnext）？",
+      "probe": "has",
+      "args": [
+        "findfirst"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:xcopy.c:665",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L3-08",
+      "layer": "L3",
+      "prompt": "是否用 atexit 注册退出时统计？",
+      "probe": "has",
+      "args": [
+        "atexit"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:xcopy.c:176",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L4-01",
+      "layer": "L4",
+      "prompt": "无参数运行时的退出码数值是多少？",
+      "probe": "exit_for_guard",
+      "args": [
+        "<",
+        1
+      ],
+      "expect": 4,
+      "check": "num",
+      "evidence": "src:xcopy.c:162",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L4-02",
+      "layer": "L4",
+      "prompt": "参数过多时的退出码数值是多少？",
+      "probe": "exit_for_guard",
+      "args": [
+        ">",
+        2
+      ],
+      "expect": 4,
+      "check": "num",
+      "evidence": "src:xcopy.c:167",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L4-03",
+      "layer": "L4",
+      "prompt": "是否有「文件未找到」消息？",
+      "probe": "has_string",
+      "args": [
+        "File not found"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:xcopy.c:392",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L4-04",
+      "layer": "L4",
+      "prompt": "是否有「参数个数无效」消息？",
+      "probe": "has_string",
+      "args": [
+        "Invalid number of parameters"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:xcopy.c:169",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L4-05",
+      "layer": "L4",
+      "prompt": "程序用到的 DOS 功能号集合是什么？",
+      "probe": "int21_ah",
+      "args": [],
+      "expect": [
+        61,
+        62,
+        63,
+        64
+      ],
+      "check": "set",
+      "evidence": "src:xcopy.c",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L4-06",
+      "layer": "L4",
+      "prompt": "是否使用 Windows 长文件名/短名转换？",
+      "probe": "has",
+      "args": [
+        "MAXFILE|MAXEXT|MAXPATH"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:xcopy.c:139",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L4-07",
+      "layer": "L4",
+      "prompt": "是否定义了日期比较（/D 开关）？",
+      "probe": "has",
+      "args": [
+        "THEDATE|Invalid date"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:xcopy.c:206",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-L4-08",
+      "layer": "L4",
+      "prompt": "程序支持的开关分支有多少个？",
+      "probe": "count",
+      "args": [
+        "strcmp\\s*\\(\\s*tmp_switch"
+      ],
+      "expect": 19,
+      "check": "num",
+      "evidence": "src:xcopy.c",
+      "source_derived": true
+    },
+    {
+      "id": "xcopy-DYN-no_args",
+      "layer": "DYN",
+      "prompt": "场景「no_args」下原 exe 的真实退出码是多少？",
+      "probe": "dyn_exit",
+      "args": [
+        "no_args"
+      ],
+      "expect": 4,
+      "check": "num",
+      "evidence": "exe:xcopy-noargs",
+      "source_derived": false,
+      "dynamic_verified": true
+    },
+    {
+      "id": "xcopy-DYN-missing_dest",
+      "layer": "DYN",
+      "prompt": "场景「missing_dest」下原 exe 的真实退出码是多少？",
+      "probe": "dyn_exit",
+      "args": [
+        "missing_dest"
+      ],
+      "expect": 1,
+      "check": "num",
+      "evidence": "exe:xcopy-missing",
+      "source_derived": false,
+      "dynamic_verified": true
+    }
+  ],
+  "build_problems": [],
+  "evidence_runs": {
+    "no_args": {
+      "exit_code": 4,
+      "out_len": 2285
+    },
+    "missing_dest": {
+      "exit_code": 1,
+      "out_len": 0
+    }
+  }
+}

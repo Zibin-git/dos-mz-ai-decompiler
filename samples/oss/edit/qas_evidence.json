@@ -1,0 +1,6 @@
+{
+  "sample": "edit",
+  "exe": "samples/oss/edit/bin/edit.exe",
+  "runs": {},
+  "unavailable": "全屏 TUI 经 int 16h 直读键盘, 无 stdin 脚本入口, 动态不可观测"
+}

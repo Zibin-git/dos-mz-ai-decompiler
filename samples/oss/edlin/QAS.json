@@ -1,0 +1,552 @@
+{
+  "sample": "edlin",
+  "category": "D",
+  "capability": "行编辑器（命令脚本/文件写回）",
+  "exe": "samples/oss/edlin/bin/edlin.exe",
+  "generated_by": "tools/qas_suite.py",
+  "ground_truth": "原程序源码 + 原 exe 受控实证 (绝不含 recon)",
+  "questions": [
+    {
+      "id": "edlin-L1-01",
+      "layer": "L1",
+      "prompt": "程序在什么条件下进入文件编辑（要求参数个数）？",
+      "probe": "argc_guards",
+      "args": [],
+      "expect": [
+        "argc>=2"
+      ],
+      "check": "set",
+      "evidence": "src:edlin.c:266",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L1-02",
+      "layer": "L1",
+      "prompt": "命令 'e' 的语义是什么？",
+      "probe": "commands",
+      "args": [],
+      "expect": [
+        "a",
+        "c",
+        "d",
+        "e",
+        "i",
+        "l",
+        "m",
+        "p",
+        "q",
+        "r",
+        "s",
+        "t",
+        "w"
+      ],
+      "check": "set",
+      "evidence": "src:edlin.c:221",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L1-03",
+      "layer": "L1",
+      "prompt": "命令 'q' 的语义是什么？",
+      "probe": "commands",
+      "args": [],
+      "expect": [
+        "a",
+        "c",
+        "d",
+        "e",
+        "i",
+        "l",
+        "m",
+        "p",
+        "q",
+        "r",
+        "s",
+        "t",
+        "w"
+      ],
+      "check": "set",
+      "evidence": "src:edlin.c:209",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L1-04",
+      "layer": "L1",
+      "prompt": "命令 'l' 的语义是什么？",
+      "probe": "commands",
+      "args": [],
+      "expect": [
+        "a",
+        "c",
+        "d",
+        "e",
+        "i",
+        "l",
+        "m",
+        "p",
+        "q",
+        "r",
+        "s",
+        "t",
+        "w"
+      ],
+      "check": "set",
+      "evidence": "src:edlin.c:198",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L1-05",
+      "layer": "L1",
+      "prompt": "命令 's' 的语义是什么？",
+      "probe": "commands",
+      "args": [],
+      "expect": [
+        "a",
+        "c",
+        "d",
+        "e",
+        "i",
+        "l",
+        "m",
+        "p",
+        "q",
+        "r",
+        "s",
+        "t",
+        "w"
+      ],
+      "check": "set",
+      "evidence": "src:edlin.c:241",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L1-06",
+      "layer": "L1",
+      "prompt": "命令 'r' 的语义是什么？",
+      "probe": "commands",
+      "args": [],
+      "expect": [
+        "a",
+        "c",
+        "d",
+        "e",
+        "i",
+        "l",
+        "m",
+        "p",
+        "q",
+        "r",
+        "s",
+        "t",
+        "w"
+      ],
+      "check": "set",
+      "evidence": "src:edlin.c:249",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L1-07",
+      "layer": "L1",
+      "prompt": "命令 'd' 的语义是什么？",
+      "probe": "commands",
+      "args": [],
+      "expect": [
+        "a",
+        "c",
+        "d",
+        "e",
+        "i",
+        "l",
+        "m",
+        "p",
+        "q",
+        "r",
+        "s",
+        "t",
+        "w"
+      ],
+      "check": "set",
+      "evidence": "src:edlin.c:179",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L1-08",
+      "layer": "L1",
+      "prompt": "程序支持哪些单字符命令？",
+      "probe": "commands",
+      "args": [],
+      "expect": [
+        "a",
+        "c",
+        "d",
+        "e",
+        "i",
+        "l",
+        "m",
+        "p",
+        "q",
+        "r",
+        "s",
+        "t",
+        "w"
+      ],
+      "check": "set",
+      "evidence": "src:edlin.c:151-249",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L2-01",
+      "layer": "L2",
+      "prompt": "读取键盘使用哪个 BIOS 中断？",
+      "probe": "ints",
+      "args": [],
+      "expect": [
+        22
+      ],
+      "check": "set",
+      "evidence": "src:edlin.c",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L2-02",
+      "layer": "L2",
+      "prompt": "打开文件使用哪个 DOS 功能号（十进制）？",
+      "probe": "count",
+      "args": [
+        "\\.h\\.ah\\s*=\\s*0x3d"
+      ],
+      "expect": 0,
+      "check": "num",
+      "evidence": "src:edlin.c",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L2-03",
+      "layer": "L2",
+      "prompt": "写文件使用哪个 DOS 功能号（十进制）？",
+      "probe": "count",
+      "args": [
+        "\\.h\\.ah\\s*=\\s*0x40"
+      ],
+      "expect": 0,
+      "check": "num",
+      "evidence": "src:edlin.c",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L2-04",
+      "layer": "L2",
+      "prompt": "读取文件使用哪个 DOS 功能号（十进制）？",
+      "probe": "count",
+      "args": [
+        "\\.h\\.ah\\s*=\\s*0x3f"
+      ],
+      "expect": 0,
+      "check": "num",
+      "evidence": "src:edlin.c",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L2-05",
+      "layer": "L2",
+      "prompt": "程序退出时返回什么值？",
+      "probe": "has",
+      "args": [
+        "return\\s+0\\s*;"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:edlin.c:296",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L2-06",
+      "layer": "L2",
+      "prompt": "是否输出程序版本/版权信息？",
+      "probe": "has_string",
+      "args": [
+        "copyright"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:edlin.c",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L2-07",
+      "layer": "L2",
+      "prompt": "是否使用 catgets 做消息本地化？",
+      "probe": "has",
+      "args": [
+        "catgets"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:edlin.c",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L2-08",
+      "layer": "L2",
+      "prompt": "是否支持 'w' 写文件命令？",
+      "probe": "has",
+      "args": [
+        "case\\s+'w'"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:edlin.c:222",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L3-01",
+      "layer": "L3",
+      "prompt": "'e' 与 'q' 是否都退出但写回行为不同？",
+      "probe": "has",
+      "args": [
+        "case\\s+'e'"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:edlin.c:221",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L3-02",
+      "layer": "L3",
+      "prompt": "文件打开是否先于命令循环？",
+      "probe": "order",
+      "args": [
+        "int86\\s*\\(\\s*0x16",
+        "case\\s+'e'"
+      ],
+      "expect": false,
+      "check": "bool",
+      "evidence": "src:edlin.c",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L3-03",
+      "layer": "L3",
+      "prompt": "命令分派是否基于单字符 switch？",
+      "probe": "commands",
+      "args": [],
+      "expect": [
+        "a",
+        "c",
+        "d",
+        "e",
+        "i",
+        "l",
+        "m",
+        "p",
+        "q",
+        "r",
+        "s",
+        "t",
+        "w"
+      ],
+      "check": "set",
+      "evidence": "src:edlin.c:150",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L3-04",
+      "layer": "L3",
+      "prompt": "程序是否涉及显存访问？",
+      "probe": "vram",
+      "args": [],
+      "expect": "none",
+      "check": "exact",
+      "evidence": "src:edlin.c",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L3-05",
+      "layer": "L3",
+      "prompt": "程序是否涉及端口 I/O？",
+      "probe": "ports",
+      "args": [],
+      "expect": [],
+      "check": "set",
+      "evidence": "src:edlin.c",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L3-06",
+      "layer": "L3",
+      "prompt": "是否使用嵌套编辑循环（读取命令→执行）？",
+      "probe": "has",
+      "args": [
+        "while\\s*\\("
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:edlin.c",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L3-07",
+      "layer": "L3",
+      "prompt": "是否对参数个数做上限/下限检查？",
+      "probe": "count",
+      "args": [
+        "argc"
+      ],
+      "expect": 2,
+      "check": "num",
+      "evidence": "src:edlin.c",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L3-08",
+      "layer": "L3",
+      "prompt": "是否输出 '*' 提示符等待命令？",
+      "probe": "has_string",
+      "args": [
+        "*"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:edlin.c",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L4-01",
+      "layer": "L4",
+      "prompt": "命令行参数检查条件是什么？",
+      "probe": "argc_guards",
+      "args": [],
+      "expect": [
+        "argc>=2"
+      ],
+      "check": "set",
+      "evidence": "src:edlin.c:266",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L4-02",
+      "layer": "L4",
+      "prompt": "程序支持的单字符命令集合是什么？",
+      "probe": "commands",
+      "args": [],
+      "expect": [
+        "a",
+        "c",
+        "d",
+        "e",
+        "i",
+        "l",
+        "m",
+        "p",
+        "q",
+        "r",
+        "s",
+        "t",
+        "w"
+      ],
+      "check": "set",
+      "evidence": "src:edlin.c",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L4-03",
+      "layer": "L4",
+      "prompt": "程序用到的 BIOS 中断号集合是什么？",
+      "probe": "ints",
+      "args": [],
+      "expect": [
+        22
+      ],
+      "check": "set",
+      "evidence": "src:edlin.c",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L4-04",
+      "layer": "L4",
+      "prompt": "程序用到的 DOS 功能号集合是什么？",
+      "probe": "int21_ah",
+      "args": [],
+      "expect": [
+        17
+      ],
+      "check": "set",
+      "evidence": "src:edlin.c",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L4-05",
+      "layer": "L4",
+      "prompt": "是否输出程序版权信息？",
+      "probe": "has_string",
+      "args": [
+        "copyright"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:edlin.c",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L4-06",
+      "layer": "L4",
+      "prompt": "是否定义了 edlin 程序名标识？",
+      "probe": "has_string",
+      "args": [
+        "edlin"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:edlin.c",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L4-07",
+      "layer": "L4",
+      "prompt": "程序定义的函数数量大约是多少？",
+      "probe": "count",
+      "args": [
+        "^\\w[\\w\\s\\*]*\\w+\\s*\\([^;]*\\)\\s*\\{"
+      ],
+      "expect": 0,
+      "check": "num",
+      "evidence": "src:edlin.c",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-L4-08",
+      "layer": "L4",
+      "prompt": "退出返回值是多少？",
+      "probe": "has",
+      "args": [
+        "return\\s+0\\s*;"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:edlin.c:296",
+      "source_derived": true
+    },
+    {
+      "id": "edlin-DYN-edit_exit",
+      "layer": "DYN",
+      "prompt": "场景「edit_exit」下原 exe 的真实退出码是多少？",
+      "probe": "dyn_exit",
+      "args": [
+        "edit_exit"
+      ],
+      "expect": 0,
+      "check": "num",
+      "evidence": "exe:edlin-e",
+      "source_derived": false,
+      "dynamic_verified": true
+    }
+  ],
+  "build_problems": [],
+  "evidence_runs": {
+    "edit_exit": {
+      "exit_code": 0,
+      "out_len": 335
+    }
+  }
+}

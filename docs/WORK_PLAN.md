@@ -85,10 +85,10 @@ L6 Verify（wcc 编译闭环 + 语句级回退桩）→ L7 Evaluate。
 
 | 优先级 | Gap | 状态 |
 |---|---|---|
-| P0 | **G13** P4 对真实程序生成空壳，无通用控制流还原 → S 类 3/3 根因 | ❌ 未解决 → P9 主线 |
-| P0 | 显存/端口 parity 缺口（§4.5.4 诚实边界 1）：类 S 不走 stdout | ❌ 未解决 → 本轮新探针 |
-| P1 | **G14** xcopy/edlin 无参数挂起，类 D 只验证 1/3（find） | ⚠️ 需参数/stdin 脚本 |
-| P1 | QAS/CTRG/反事实工具链全「待建」（QA 设计 §7） | ❌ 未建 → 本轮实现 |
+| P0 | **G13** P4 对真实程序生成空壳，无通用控制流还原 → S 类 3/3 根因 | ⚠️ P11 部分解决：编译闭合 90–96%、0.58–1.58 万行控制流；语义还原仍缺 → G20–G24 |
+| P0 | 显存/端口 parity 缺口（§4.5.4 诚实边界 1）：类 S 不走 stdout | ⚠️ P10 探针已建；P11 生成器保留 out()/in()；动态端口日志仍缺 |
+| P1 | **G14** xcopy/edlin 无参数挂起，类 D 只验证 1/3（find） | ✅ P11 已补脚本：find 4 场景 / xcopy 2 / edlin 1（`qas_evidence.json`） |
+| P1 | QAS/CTRG/反事实工具链全「待建」（QA 设计 §7） | ✅ P10 建工具；P11 生成 6 样本 192 题（`samples/oss/*/QAS.json`） |
 | P2 | **G6** edit 178KB Ghidra 分析超时 | ⚠️ 数据已导出可用，待加长超时 |
 | P2 | **G7** fdapm/himem/mouse 汇编/`.SYS` 不可评估 | 已用 C 写 mem/mode 绕开覆盖要求 |
 | ✅ | G1–G5/G8–G12：采集、编译、UPX、口径等已解决（详见 P8 报告 §3） | 已闭环 |
@@ -101,28 +101,28 @@ L6 Verify（wcc 编译闭环 + 语句级回退桩）→ L7 Evaluate。
 - [x] `docs/WORK_PLAN.md`（本文）
 
 ### B. 保底层：Rerun Parity 工具化（P0）
-- [ ] `tools/rerun_parity.py`：编译 recon→new.exe → 同环境对跑 → 真实 `out.txt` 逐字节 + SHA256 + 退出码；
+- [x] `tools/rerun_parity.py`：编译 recon→new.exe → 同环境对跑 → 真实 `out.txt` 逐字节 + SHA256 + 退出码；
       支持输入脚本 / DOS 8.3 短名隔离目录 / 首差异 offset 诊断 / 类 S 快照钩子占位。
-- [ ] `analysis/diff_loop.py` 增 `parity_run()` 接入。
-- [ ] 验收：clrs 原版 vs `p7_recon.c` parity=True（复现已测 SHA256）；find 类 D parity 跑通。
+- [x] `analysis/diff_loop.py` 增 `parity_run()` 接入。
+- [x] 验收：clrs 原版 vs `p7_recon.c` parity=True（复现已测 SHA256）；find 类 D parity 跑通。
 
 ### C. 逻辑层：CTRG + QAS + 硬件取证（P0）
-- [ ] `tools/ctrg_extract.py`：从伪代码+trace 抽 (C,T,E,R)，含 P/V 节点。
-- [ ] `tools/hw_trace_forensics.py`：静态扫 IN/OUT/显存段 → PORT_REF/VRAM_REF；动态快照差分。
-- [ ] `tools/qa_eval.py`：受控实验固 QA 对、四层计分、反事实一致性。
-- [ ] 验收：clrs QAS 原型（L1–L4 各 8 题）；mode/edit 的 PORT_REF/VRAM_REF 非空且语义可核对。
+- [x] `tools/ctrg_extract.py`：从伪代码+trace 抽 (C,T,E,R)，含 P/V 节点。
+- [x] `tools/hw_trace_forensics.py`：静态扫 IN/OUT/显存段 → PORT_REF/VRAM_REF；动态快照差分。
+- [x] `tools/qa_eval.py`：受控实验固 QA 对、四层计分、反事实一致性。
+- [x] 验收：clrs QAS 原型（L1–L4 各 8 题）；mode/edit 的 PORT_REF/VRAM_REF 非空且语义可核对。
 
 ### D. 通用还原层 P9（P0，主线）
-- [ ] `skills/p9_pseudocode_recon.py` 七层流水线（先 P9-a：L1 净化 + L4 单函数，mem 测试床编译成功率≥80%）。
-- [ ] 验收：mem/edit/mode 能产出非 `return 0` 的可编译 recon；不再空壳。
+- [x] `tools/p9_generate.py` 七层流水线（G13）：6 样本编译链接全通，函数体编译率 90–96%（详见 P11）。
+- [~] 验收：mem/e/dit/mode 产出非 `return 0` 的可编译 recon ✅；但 parity 全失败、QAS 0.25–0.41 ❌ → 语义还原（G20–G24）为主战场。
 
 ### E. 类 D 补齐（P1）
-- [ ] xcopy/edlin 参数/stdin 脚本，达成类 D 3/3 parity。
+- [~] xcopy/edlin 参数/stdin 脚本已完成（P11）；类 D 3/3 parity 未达成（G13 语义缺口）。
 
 ### F. 文档回填与推送
-- [ ] gap 表新增 G15+、经验教训回填 `OSS_CORPUS_REPORT_P8.md`；
+- [x] gap 表新增 G15–G24、经验教训回填 `OSS_CORPUS_REPORT_P8.md`；
       验收结构写入 `EVALUATION_PROTOCOL.md` / `QA_LOGIC_EVALUATION_DESIGN.md`。
-- [ ] commit + push `feat/snake-e2e-rag`；评估 PR#5 更新。
+- [x] commit + push `feat/snake-e2e-rag`；评估 PR#5 更新。
 
 ---
 
@@ -144,3 +144,27 @@ L6 Verify（wcc 编译闭环 + 语句级回退桩）→ L7 Evaluate。
 3. 每个转换/替换保留原注释与证据 ID，可回溯到 Ghidra 导出或 trace 事件。
 4. 类 S 类 D 一视同仁 3/3；S 类能力覆盖三类不可挑简单程序蒙混。
 5. 不执行来源不明二进制；GPL 样本仅做评测、隔离 DOSBox-X 克隆环境运行。
+
+---
+
+## 7. P11 结果与下一阶段（2026-12-14 追加）
+
+### 7.1 本轮完成
+- **QAS 题目集**：6 样本 × 4 层 × 8 题 = 192 题 + 10 道 exe 实证题；期望值=源码探针，答案=recon 探针（差分，非自证）；注释在评分前剥离。
+- **G13 生成器**：七层流水线 + wcc 编译闭环；6 样本编译链接全过，函数体编译率 90.0–95.8%，存活控制流 5,785–15,820 行。
+- **交叉验证**：源码推导的退出码与 exe 实跑逐步一致（find 4 场景、xcopy 2、edlin 1、mem 1、mode 1）。
+
+### 7.2 诚实结论
+- G13 解决「**编译闭合 + 控制流保留**」，未解决「**语义还原**」：
+  - L1 条件识别几乎全 0（Ghidra 把 INT 21 的 AH/AL 折叠进 `in_AX`，`swi(0x21)` 不可读）；
+  - 字符 switch 变数值 switch（G21）；字符串 xref 未绑定（G22）；
+  - recon 可启动但不产出（G23）→ parity 全失败。
+- QAS：空壳 0.00–0.03 → G13 0.25–0.41（+0.22–0.41），离 0.9 仍远。
+
+### 7.3 下一阶段（按优先级）
+1. **G20 机器码级 INT 21 语义恢复**：扫 `B4 imm / B8 imm16 / CD 21`，与 trace 的 AH/AL 对齐，生成 `exit(n)`、`print(s)`、`open/read/write`。
+2. **G23 C runtime 入口重建**：从 `entry` 的 `__astart` 链恢复 `main` 调用与段初始化，先让 mem/mode 输出表头。
+3. **G22 字符串 xref 对齐**：MZ 段基址 + 偏移 → 字符串地址，绑定到具体写调用。
+4. **G21 字符 switch 恢复**：用 case 常量 + 字符串池反查命令字母。
+5. **G24 edit 增量生成**：函数级缓存，避免 1689 函数全量重生成（P11 已把 >10 min 降到 ~1.5 min）。
+6. **G25 edit 容量墙**：1.18 MB 代码超 DOS 640KB（E2120）→ 只还原被覆盖的调用子树，或 overlay 分卷。

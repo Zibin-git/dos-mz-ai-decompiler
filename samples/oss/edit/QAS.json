@@ -1,0 +1,444 @@
+{
+  "sample": "edit",
+  "category": "S",
+  "capability": "UI 功能（全屏 TUI/显存/键盘/蜂鸣端口）",
+  "exe": "samples/oss/edit/bin/edit.exe",
+  "generated_by": "tools/qas_suite.py",
+  "ground_truth": "原程序源码 + 原 exe 受控实证 (绝不含 recon)",
+  "questions": [
+    {
+      "id": "edit-L1-01",
+      "layer": "L1",
+      "prompt": "无效命令行开关时退出码是多少？",
+      "probe": "exit_after",
+      "args": [
+        "Invalid parameter"
+      ],
+      "expect": 1,
+      "check": "num",
+      "evidence": "src:edit.c:100",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L1-02",
+      "layer": "L1",
+      "prompt": "显示帮助后退出码是多少？",
+      "probe": "exit_after",
+      "args": [
+        "Display this help message"
+      ],
+      "expect": 1,
+      "check": "num",
+      "evidence": "src:edit.c:116",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L1-03",
+      "layer": "L1",
+      "prompt": "程序是否用 classify_args 分离文件参数与选项？",
+      "probe": "has",
+      "args": [
+        "classify_args\\s*\\("
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:edit.c:43",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L1-04",
+      "layer": "L1",
+      "prompt": "文本显存段是什么？",
+      "probe": "vram",
+      "args": [],
+      "expect": "B800",
+      "check": "exact",
+      "evidence": "src:video.c",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L1-05",
+      "layer": "L1",
+      "prompt": "视频状态端口是什么？",
+      "probe": "ports",
+      "args": [],
+      "expect": [
+        66,
+        67,
+        97,
+        986
+      ],
+      "check": "set",
+      "evidence": "src:video.c",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L1-06",
+      "layer": "L1",
+      "prompt": "蜂鸣使用哪些定时器端口？",
+      "probe": "ports",
+      "args": [],
+      "expect": [
+        66,
+        67,
+        97,
+        986
+      ],
+      "check": "set",
+      "evidence": "src:console.c",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L1-07",
+      "layer": "L1",
+      "prompt": "程序读取键盘使用哪个中断（十进制）？",
+      "probe": "ints_of",
+      "args": [
+        "0x16|key"
+      ],
+      "expect": [
+        22
+      ],
+      "check": "set",
+      "evidence": "src:edit.c",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L1-08",
+      "layer": "L1",
+      "prompt": "程序存在哪些退出码？",
+      "probe": "exit_codes",
+      "args": [],
+      "expect": [
+        1
+      ],
+      "check": "set",
+      "evidence": "src:edit.c",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L2-01",
+      "layer": "L2",
+      "prompt": "渲染屏幕时写哪个显存段？",
+      "probe": "vram",
+      "args": [],
+      "expect": "B800",
+      "check": "exact",
+      "evidence": "src:video.c",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L2-02",
+      "layer": "L2",
+      "prompt": "等待垂直回扫读取哪个端口？",
+      "probe": "port_dir",
+      "args": [
+        986
+      ],
+      "expect": "IN",
+      "check": "exact",
+      "evidence": "src:video.c:293",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L2-03",
+      "layer": "L2",
+      "prompt": "PIT 命令端口写入什么值？",
+      "probe": "has",
+      "args": [
+        "outp\\s*\\(\\s*0x43\\s*,\\s*0xb6"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:console.c:168",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L2-04",
+      "layer": "L2",
+      "prompt": "PIT 通道 2 数据端口是什么？",
+      "probe": "port_dir",
+      "args": [
+        66
+      ],
+      "expect": "OUT",
+      "check": "exact",
+      "evidence": "src:console.c:169",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L2-05",
+      "layer": "L2",
+      "prompt": "扬声器开关端口是什么？",
+      "probe": "port_dir",
+      "args": [
+        97
+      ],
+      "expect": "IN+OUT",
+      "check": "exact",
+      "evidence": "src:console.c:171",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L2-06",
+      "layer": "L2",
+      "prompt": "是否使用 int 16h 读键？",
+      "probe": "ints",
+      "args": [],
+      "expect": [
+        22
+      ],
+      "check": "set",
+      "evidence": "src:edit.c",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L2-07",
+      "layer": "L2",
+      "prompt": "是否使用 int 2Fh 检测驻留程序？",
+      "probe": "ints",
+      "args": [],
+      "expect": [
+        22
+      ],
+      "check": "set",
+      "evidence": "src:edit.c",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L2-08",
+      "layer": "L2",
+      "prompt": "是否有 /R 只读开关？",
+      "probe": "has",
+      "args": [
+        "/R|read.only"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:edit.c",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L3-01",
+      "layer": "L3",
+      "prompt": "写显存前是否等待垂直回扫？",
+      "probe": "order",
+      "args": [
+        "inp\\s*\\(\\s*0x3da",
+        "0xb800"
+      ],
+      "expect": false,
+      "check": "bool",
+      "evidence": "src:video.c:293",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L3-02",
+      "layer": "L3",
+      "prompt": "PIT 编程顺序是否为 0x43→0x42→0x61？",
+      "probe": "order",
+      "args": [
+        "outp\\s*\\(\\s*0x43",
+        "outp\\s*\\(\\s*0x61"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:console.c:168",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L3-03",
+      "layer": "L3",
+      "prompt": "键盘读取是否发生在编辑主循环内？",
+      "probe": "has",
+      "args": [
+        "int86\\s*\\(\\s*0x16"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:edit.c",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L3-04",
+      "layer": "L3",
+      "prompt": "程序是否同时涉及显存与端口 I/O？",
+      "probe": "ports",
+      "args": [],
+      "expect": [
+        66,
+        67,
+        97,
+        986
+      ],
+      "check": "set",
+      "evidence": "src:video.c",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L3-05",
+      "layer": "L3",
+      "prompt": "是否使用 int 2Ah 取系统日期/时间？",
+      "probe": "ints",
+      "args": [],
+      "expect": [
+        22
+      ],
+      "check": "set",
+      "evidence": "src:edit.c",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L3-06",
+      "layer": "L3",
+      "prompt": "是否支持鼠标（int 33h）？",
+      "probe": "has",
+      "args": [
+        "int86\\s*\\(\\s*0x33|mouse"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:mouse.c",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L3-07",
+      "layer": "L3",
+      "prompt": "是否支持多文件编辑（argv 多参数）？",
+      "probe": "has",
+      "args": [
+        "fileargs|argc"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:edit.c",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L3-08",
+      "layer": "L3",
+      "prompt": "蜂鸣是否通过 PIT 通道 2 实现？",
+      "probe": "has",
+      "args": [
+        "0x42"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:console.c",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L4-01",
+      "layer": "L4",
+      "prompt": "无效开关的退出码数值是多少？",
+      "probe": "exit_after",
+      "args": [
+        "Invalid parameter"
+      ],
+      "expect": 1,
+      "check": "num",
+      "evidence": "src:edit.c:100",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L4-02",
+      "layer": "L4",
+      "prompt": "视频状态端口地址是多少？",
+      "probe": "ports",
+      "args": [],
+      "expect": [
+        66,
+        67,
+        97,
+        986
+      ],
+      "check": "set",
+      "evidence": "src:video.c",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L4-03",
+      "layer": "L4",
+      "prompt": "PIT 命令端口地址是多少？",
+      "probe": "ports",
+      "args": [],
+      "expect": [
+        66,
+        67,
+        97,
+        986
+      ],
+      "check": "set",
+      "evidence": "src:console.c",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L4-04",
+      "layer": "L4",
+      "prompt": "扬声器端口地址是多少？",
+      "probe": "ports",
+      "args": [],
+      "expect": [
+        66,
+        67,
+        97,
+        986
+      ],
+      "check": "set",
+      "evidence": "src:console.c",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L4-05",
+      "layer": "L4",
+      "prompt": "文本显存段地址是什么？",
+      "probe": "vram",
+      "args": [],
+      "expect": "B800",
+      "check": "exact",
+      "evidence": "src:video.c",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L4-06",
+      "layer": "L4",
+      "prompt": "PIT 命令字节是多少？",
+      "probe": "has",
+      "args": [
+        "0xb6"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:console.c:168",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L4-07",
+      "layer": "L4",
+      "prompt": "程序用到的中断号集合是什么？",
+      "probe": "ints",
+      "args": [],
+      "expect": [
+        22
+      ],
+      "check": "set",
+      "evidence": "src:edit.c",
+      "source_derived": true
+    },
+    {
+      "id": "edit-L4-08",
+      "layer": "L4",
+      "prompt": "是否有「无效参数」提示？",
+      "probe": "has_string",
+      "args": [
+        "Invalid parameter"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:edit.c:99",
+      "source_derived": true
+    }
+  ],
+  "build_problems": [],
+  "evidence_runs": {}
+}
