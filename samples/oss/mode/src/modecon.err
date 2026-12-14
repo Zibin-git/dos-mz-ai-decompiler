@@ -1,0 +1,28 @@
+modecon.c(274): Warning! W124: Comparison result always 0
+modecon.c(279): Warning! W124: Comparison result always 0
+modecon.c(476): Warning! W131: No prototype found for function 'outp'
+modecon.c(476): Warning! W131: No prototype found for function 'inp'
+modecon.c(476): Warning! W308: The function 'inp' without prototyped parameters called
+modecon.c(476): Note! I2002: 'inp' defined in: modecon.c(476)
+modecon.c(476): Warning! W308: The function 'outp' without prototyped parameters called
+modecon.c(476): Note! I2002: 'outp' defined in: modecon.c(476)
+modecon.c(477): Warning! W308: The function 'outp' without prototyped parameters called
+modecon.c(477): Note! I2002: 'outp' defined in: modecon.c(476)
+modecon.c(478): Warning! W308: The function 'outp' without prototyped parameters called
+modecon.c(478): Note! I2002: 'outp' defined in: modecon.c(476)
+modecon.c(479): Warning! W308: The function 'inp' without prototyped parameters called
+modecon.c(479): Note! I2002: 'inp' defined in: modecon.c(476)
+modecon.c(479): Warning! W308: The function 'outp' without prototyped parameters called
+modecon.c(479): Note! I2002: 'outp' defined in: modecon.c(476)
+modecon.c(497): Warning! W308: The function 'inp' without prototyped parameters called
+modecon.c(497): Note! I2002: 'inp' defined in: modecon.c(476)
+modecon.c(497): Warning! W308: The function 'outp' without prototyped parameters called
+modecon.c(497): Note! I2002: 'outp' defined in: modecon.c(476)
+modecon.c(498): Warning! W308: The function 'outp' without prototyped parameters called
+modecon.c(498): Note! I2002: 'outp' defined in: modecon.c(476)
+modecon.c(499): Warning! W308: The function 'outp' without prototyped parameters called
+modecon.c(499): Note! I2002: 'outp' defined in: modecon.c(476)
+modecon.c(500): Warning! W308: The function 'inp' without prototyped parameters called
+modecon.c(500): Note! I2002: 'inp' defined in: modecon.c(476)
+modecon.c(500): Warning! W308: The function 'outp' without prototyped parameters called
+modecon.c(500): Note! I2002: 'outp' defined in: modecon.c(476)

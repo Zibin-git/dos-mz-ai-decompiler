@@ -1,0 +1,15 @@
+{
+  "category": "D",
+  "capability": "文本搜索（stdin 脚本）",
+  "upstream": "FDOS/find",
+  "fork": 4,
+  "commit": "a6e245d",
+  "lang": "C",
+  "exe": "bin/find.exe",
+  "licensed": "GPL-2",
+  "build": "wcc -0 -ms + submodule kitten/tnyprntf",
+  "exe_sha256": "9ab4f51ba4d8d8aeb9ee3580d724b29fae2ef0b53ea40854dec70217ebfb2e5b",
+  "exe_size": 12084,
+  "reloc": 4,
+  "packed": false
+}

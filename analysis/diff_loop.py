@@ -204,6 +204,53 @@ def llm_diff_run(orig_exe: str | Path, ghidra_json: str | Path | dict,
     return result
 
 
+def array_diff_run(orig_exe: str | Path, ghidra_json: str | Path | dict,
+                   work_dir: str | Path, trace: dict | None = None,
+                   exec_name: str | None = None) -> dict:
+    """P7 闭环(ARRAY_ALGORITHM): 静态 data 段数组 + 字符串模板 + 动态规格 -> 真算法还原.
+
+    与 P6 区别: P6 面向网格状态机(字面量帧), P7 面向数组算法(真插入排序+二分查找).
+    数组常量从 Ghidra 带地址字符串映射到 exe 文件偏移读取, 目标值从 'FIND n' 解析,
+    退出码由动态 spec 交叉验证 (排序后 target 下标必须 == exit_code, 否则 unsupported).
+
+    返回 diff_run 结果 + {codegen} + {spec} + {array_info}.
+    """
+    import json as _json
+    sys.path.insert(0, str(ROOT / "skills"))
+    import p7_array_recon as p7  # noqa: E402
+
+    work_dir = Path(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    d = (ghidra_json if isinstance(ghidra_json, dict)
+         else _json.loads(Path(ghidra_json).read_text(encoding="utf-8")))
+
+    if trace is None:
+        orig_run = dosboxx_runner.run_traced(orig_exe, work_dir / "spec_run", timeout=180)
+        trace = tn.merge([tn.normalize(orig_run["log_path"])])
+        exec_name = exec_name or orig_run.get("exec_name")
+    exec_name = exec_name or dosboxx_runner.dos83_safe_name(Path(orig_exe).name)
+    import p6_dynamic_recon as _p6  # noqa: E402
+    spec = _p6.extract_behavior_spec(trace, exec_name)
+    if not spec.get("output_lengths"):
+        return {"verdict": "无法提取动态规格", "similarity": 0.0,
+                "spec": spec, "codegen": {"mode": "no_spec",
+                                          "meta": {"reason": "trace 中无输出段"}}}
+
+    gen = p7.generate(d, spec, orig_exe)
+    if gen["mode"] == "unsupported":
+        return {"verdict": "P7 不支持该程序类型", "similarity": 0.0,
+                "spec": spec, "codegen": gen}
+
+    src = work_dir / "p7_recon.c"
+    src.write_text(gen["code"], encoding="utf-8")
+    result = diff_run(orig_exe, src, work_dir)
+    result["spec"] = spec
+    result["array_info"] = gen["meta"].get("info")
+    result["codegen"] = {"mode": gen["mode"], "meta": gen["meta"],
+                         "code_path": str(src), "code": gen["code"]}
+    return result
+
+
 def dynamic_diff_run(orig_exe: str | Path, ghidra_json: str | Path | dict,
                      work_dir: str | Path, trace: dict | None = None,
                      exec_name: str | None = None) -> dict:
@@ -248,6 +295,18 @@ def dynamic_diff_run(orig_exe: str | Path, ghidra_json: str | Path | dict,
     result["codegen"] = {"mode": gen["mode"], "meta": gen["meta"],
                          "code_path": str(src), "code": gen["code"]}
     return result
+
+
+def parity_run(orig_exe: str | Path, recon_src: str | Path, work_dir: str | Path,
+               cmdline: str = "prog.exe > out.txt", **kwargs) -> dict:
+    """保底验证接入 (QA 设计 §4.5): recon 重编译 → 同环境对跑 → 逐字节+SHA256+退出码.
+
+    与 diff_run 的区别: diff_run 只比抽象 int21 事件序列 (sim), parity_run 比**真实输出内容**,
+    是用户拍板的布尔保底. 实现在同目录 tools/rerun_parity.py.
+    """
+    sys.path.insert(0, str(ROOT / "tools"))
+    import rerun_parity as rp  # noqa: E402
+    return rp.parity_run(orig_exe, recon_src, work_dir, cmdline, **kwargs)
 
 
 if __name__ == "__main__":

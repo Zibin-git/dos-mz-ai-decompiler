@@ -1,0 +1,5 @@
+edit\src\source\system.h(8): Error! E1055: Unable to open 'dir.h'
+edit\src\source\applicat.c(65): Warning! W131: No prototype found for function 'peekb'
+edit\src\source\applicat.c(66): Warning! W131: No prototype found for function 'getcwd'
+edit\src\source\applicat.c(331): Warning! W131: No prototype found for function 'setdisk'
+edit\src\source\applicat.c(332): Warning! W131: No prototype found for function 'chdir'

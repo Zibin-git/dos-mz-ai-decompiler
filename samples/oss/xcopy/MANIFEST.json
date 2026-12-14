@@ -1,0 +1,15 @@
+{
+  "category": "D",
+  "capability": "文件复制（命令行+退出码）",
+  "upstream": "FDOS/xcopy",
+  "fork": 10,
+  "commit": "0c11376",
+  "lang": "C",
+  "exe": "bin/xcopy.exe",
+  "licensed": "GPL-2",
+  "build": "wcc -0 -ms + kitten.c/prf.c",
+  "exe_sha256": "f8cec27fdfb6acf395eedca091f41614989644a9631af0deab614f88ec3b4ff7",
+  "exe_size": 33536,
+  "reloc": 4,
+  "packed": false
+}

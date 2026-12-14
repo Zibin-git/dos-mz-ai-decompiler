@@ -1,0 +1,2 @@
+catgets.c(427): Warning! W303: Parameter 'oflag' has been defined, but not referenced
+catgets.c(647): Warning! W138: No newline at end of file

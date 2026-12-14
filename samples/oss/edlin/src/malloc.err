@@ -1,0 +1,2 @@
+malloc.c(37): Warning! W308: The function 'malloc' without prototyped parameters called
+malloc.c(37): Note! I2002: 'malloc' defined in: malloc.c(27)

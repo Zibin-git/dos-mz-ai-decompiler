@@ -1,0 +1,17 @@
+{
+  "category": "S",
+  "capability": "硬件 I/O（串口/并口/视频模式端口读写）",
+  "upstream": "FDOS/mode",
+  "fork": 3,
+  "commit": "见 git HEAD",
+  "lang": "C",
+  "exe": "bin/mode.exe",
+  "licensed": "GPL-2",
+  "build": "本地 wcc -0 -ms 重建 + Turbo C 兼容头 + cpx2cpi C 桩；非官方 TASM 产物",
+  "static_functions": 265,
+  "static_strings": 213,
+  "static_int21": 23,
+  "exe_sha256": "690d7df3ac0d549fbf3396e57d29838bf280305323d5d2387e9c854dac724eee",
+  "exe_size": 28452,
+  "reloc": 4
+}

@@ -1,0 +1,30 @@
+find.c(220): Warning! E1178: Type qualifier mismatch
+find.c(220): Note! I2003: source conversion type is 'char const *'
+find.c(220): Note! I2004: target conversion type is 'char *'
+find.c(234): Warning! E1178: Type qualifier mismatch
+find.c(234): Note! I2003: source conversion type is 'char const *'
+find.c(234): Note! I2004: target conversion type is 'char *'
+find.c(249): Warning! E1178: Type qualifier mismatch
+find.c(249): Note! I2003: source conversion type is 'char const *'
+find.c(249): Note! I2004: target conversion type is 'char *'
+find.c(295): Warning! E1178: Type qualifier mismatch
+find.c(295): Note! I2003: source conversion type is 'char const *'
+find.c(295): Note! I2004: target conversion type is 'char *'
+find.c(298): Warning! E1178: Type qualifier mismatch
+find.c(298): Note! I2003: source conversion type is 'char const *'
+find.c(298): Note! I2004: target conversion type is 'char *'
+find.c(299): Warning! E1178: Type qualifier mismatch
+find.c(299): Note! I2003: source conversion type is 'char const *'
+find.c(299): Note! I2004: target conversion type is 'char *'
+find.c(302): Warning! E1178: Type qualifier mismatch
+find.c(302): Note! I2003: source conversion type is 'char const *'
+find.c(302): Note! I2004: target conversion type is 'char *'
+find.c(305): Warning! E1178: Type qualifier mismatch
+find.c(305): Note! I2003: source conversion type is 'char const *'
+find.c(305): Note! I2004: target conversion type is 'char *'
+find.c(308): Warning! E1178: Type qualifier mismatch
+find.c(308): Note! I2003: source conversion type is 'char const *'
+find.c(308): Note! I2004: target conversion type is 'char *'
+find.c(311): Warning! E1178: Type qualifier mismatch
+find.c(311): Note! I2003: source conversion type is 'char const *'
+find.c(311): Note! I2004: target conversion type is 'char *'

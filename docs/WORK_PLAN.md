@@ -1,0 +1,146 @@
+# DOS 16 位 MZ AI 反编译平台 — 工作计划 v1.0
+
+> 日期：2026-12-14。状态：**执行中**（本文是把历次讨论固化的行动基线）。
+> 来源：P1–P9 迭代、开源语料 P8 报告、QAS 逻辑评价设计、用户拍板决策。
+> 仓库分支：`feat/snake-e2e-rag`；远端：`Zibin-git/dos-mz-ai-decompiler`。
+
+---
+
+## 0. 一句话目标
+
+把平台从「自建样例模式内过拟合（sim=1.0）」推进到「**真实开源程序上逻辑可问答 + 重编译对跑保底**」，
+D 类 3/3、S 类 3/3 达标，最终验收用 **Rerun Parity（保底）+ QAS≥0.9 与反事实一致性（上限）**，
+sim 只作进度参考、不再当达标印章。
+
+---
+
+## 1. 已立目标（清晰、不再讨论）
+
+| # | 目标 | 出处 |
+|---|---|---|
+| T1 | D 类 3 样本（xcopy/find/edlin）+ S 类 3 样本（edit/mem/mode）各 **3/3 成功** | 用户「D 类 S 类通过测试都应该是 3/3 成功」 |
+| T2 | S 类覆盖 **CPU/内存优化管理（mem）+ UI（edit）+ 硬件 I/O（mode）** 三类能力 | 用户「S 类所选软件应包含 CPU 内存优化管理、UI、硬件接口 I/O」 |
+| T3 | 达标线 sim 满分 1.0、阈值 **≥0.9**；S 类同样 ≥0.9 | 用户「sim 也是满分 1.0 的话，达标也是 0.9 或以上」 |
+| T4 | 不要求 90% 语句 matched，只要 recon 能回答**条件、条件关系、触发参数、结果** | 用户「说的是整体的逻辑对，并不要求 90% 语句都 matched」 |
+| T5 | **Rerun Parity 作保底**：new.exe 与 original.exe 同环境对跑一致，取代 sim 保底 | 用户「如果答案是 Yes，我们用这个验证作为保底，而不是用 sim value」 |
+| T6 | 语料**只做评测报告**，GPL 可安全使用；遵守 No AI Policy | 用户「只做评测报告（GPL 可安全用）」 |
+| T7 | 优先 GitHub **高 fork** 仓库；找 gap 后**自主迭代改进**并记录经验教训 | 用户「提示搜寻 github 分叉比较多的仓库」「自主进行改进」 |
+
+---
+
+## 2. 有用的方法点（已验证或已论证，纳入基线）
+
+### 2.1 评价刻度（三层分离，职责不同）
+
+- **保底（必要条件）`Rerun Parity`**：recon 重编译 new.exe → 同 DOSBox-X 版本/conf/输入/挂载目录 →
+  输出**真实内容**逐字节 + SHA256 + 退出码全等。已从 clrs 实测：
+  `out.txt` 81 bytes、`sha256=34603cf0b31a69ae…`，原版与 recon 版逐字节相等。
+  - **关键坑**：DOSBox-X trace 只记 `Writing N bytes to CON`（字节数无内容），
+    必须用 DOS shell 重定向 `prog.exe > out.txt` 读真实字节，否则内容错但长度同会漏判。
+- **上限（充分条件）`QAS ≥ 0.9` + 反事实一致性**：CTRG 图上四层问答
+  （L1 条件识别 / L2 触发识别 / L3 关系推理 / L4 参数推断，各 8 题）。反事实：用未在取证中出现的
+  条件组合让 recon 推断、再让原 exe 实跑验证——防 P6/P7 那种模式内背答案。
+- **进度指标（不达标印章）`sim_D` / `sim_S`**：`sim_D = SequenceMatcher(LOAD + N×CALL:09h + EXIT)`；
+  `sim_S = (stringF1 + funcRatio + dataSim + constF1)/4`（协议 v1.1）。**只作迭代参考**。
+
+### 2.2 形式化：CTRG（条件-触发-结果图）
+
+`CTRG = (C, T, E, R)`：C 条件 / T 触发 / E 结果 / R 关系边
+（`cause` 条件→触发、`guard` 条件组合 AND/OR/XOR/SEQ/PRECEDENCE、`produce` 触发→结果、`bind` 参数取值）。
+P8 实测扩展：T 增 **P（端口读写）/ V（显存写）** 节点，R 增 `bind(索引端口→数据端口)`、
+`produce(计算结果→显存字符)`、`guard(条件→端口写)`。用户要的「条件关系/触发参数/结果」即这张图。
+
+### 2.3 类 S 显存与端口取证（最新讨论，待落地）
+
+- **静态**：扫 I/O 指令机器码 `E4/E5/E6/E7/EC/ED/EE/EF`（IN/OUT 的 imm8 与 DX 形式），
+  做 `mov dx,imm` 常量传播得 `PORT_REF`；找 `mov ax,0B800h/0A000h` + `mov es,ax` 得 `VRAM_REF`。
+  - 端口语义样例：`3D4/3D5` CRT 索引/数据、`3C8/3C9` DAC、`40–43` PIT、`21` PIC、`60/64` 键盘、`3F8` 串口。
+  - 显存布局：文本 80×25 = B800:0000 起 4000 字节；图形 = A000 段 64KB bank。
+- **动态**：端口事件日志 `{指令地址, 端口, 方向, 宽度, 值}`；VRAM 在稳定态快照做差分
+  `{变化地址, before, after, 触发函数}`。DOSBox-X 端口日志有限，必要时 Bochs / QEMU。
+- **两坑**：① BIOS 代理（`int 10h` 改模式，程序无 OUT 指令）需把 int21/int10 参数与 BIOS 端口写关联；
+  ② 显存异步重绘噪声 → 稳定态采样。
+- **Parity 升级为四元组**：stdout 哈希 + **端口事件序列摘要 + VRAM 稳定态哈希** + 退出码。
+
+### 2.4 P9 通用还原生成器（补 P8 唯一真差距）
+
+Ghidra 伪代码 → C 七层流水线：L1 Normalize（净化 `unaff_*`/`in_*`/`CONCAT22`）→ L2 SymbolMap →
+L3 CallGraph（拓扑序）→ L4 Translate（控制流原样保留 + goto 标签化）→ L5 Emit →
+L6 Verify（wcc 编译闭环 + 语句级回退桩）→ L7 Evaluate。
+**关键判断**：Ghidra 已做完最难语义（`if`/`while`/函数骨架完好），P9 只做净化+翻译+校验；
+输出「可编译近似 C」即可——parity + QAS 取代语句匹配率后，不要求漂亮的 C。
+
+### 2.5 采集与口径（P8 经验教训，固化）
+
+1. **UPX 压缩是静态还原头号杀手**：edit.exe 压缩版导出 1 函数、解压版 1689 函数；评估前必查 `packed_hint`。
+2. **GitHub `git clone` 在代理下不可靠，API tarball 稳定**；submodule/config.h 是盲区需单补。
+3. **Windows 工具链路径方言**：wlink/upx 不认 `/d/...`，须 `D:/...`。
+4. **口径不对称会系统性低估**：常量排除链接器地址（≥0x1000）、字符串溯源率单列（exe 串可溯源 91–98%）。
+5. **静态保真度 ≠ 还原能力**：P4 对真实程序只产 `return 0` 空壳，不可用静态 0.44–0.55 冒充达标。
+6. **泛化是真瓶颈**：P4/P6/P7 各为预设模式定制，真实通用控制流全崩——1.0 是过拟合。
+
+---
+
+## 3. 当前 Gap（P8 gap 表 G1–G14，按证据链分层）
+
+| 优先级 | Gap | 状态 |
+|---|---|---|
+| P0 | **G13** P4 对真实程序生成空壳，无通用控制流还原 → S 类 3/3 根因 | ❌ 未解决 → P9 主线 |
+| P0 | 显存/端口 parity 缺口（§4.5.4 诚实边界 1）：类 S 不走 stdout | ❌ 未解决 → 本轮新探针 |
+| P1 | **G14** xcopy/edlin 无参数挂起，类 D 只验证 1/3（find） | ⚠️ 需参数/stdin 脚本 |
+| P1 | QAS/CTRG/反事实工具链全「待建」（QA 设计 §7） | ❌ 未建 → 本轮实现 |
+| P2 | **G6** edit 178KB Ghidra 分析超时 | ⚠️ 数据已导出可用，待加长超时 |
+| P2 | **G7** fdapm/himem/mouse 汇编/`.SYS` 不可评估 | 已用 C 写 mem/mode 绕开覆盖要求 |
+| ✅ | G1–G5/G8–G12：采集、编译、UPX、口径等已解决（详见 P8 报告 §3） | 已闭环 |
+
+---
+
+## 4. 本轮实施计划（按依赖顺序，每步可独立验收）
+
+### A. 工作计划固化（本次已完成）
+- [x] `docs/WORK_PLAN.md`（本文）
+
+### B. 保底层：Rerun Parity 工具化（P0）
+- [ ] `tools/rerun_parity.py`：编译 recon→new.exe → 同环境对跑 → 真实 `out.txt` 逐字节 + SHA256 + 退出码；
+      支持输入脚本 / DOS 8.3 短名隔离目录 / 首差异 offset 诊断 / 类 S 快照钩子占位。
+- [ ] `analysis/diff_loop.py` 增 `parity_run()` 接入。
+- [ ] 验收：clrs 原版 vs `p7_recon.c` parity=True（复现已测 SHA256）；find 类 D parity 跑通。
+
+### C. 逻辑层：CTRG + QAS + 硬件取证（P0）
+- [ ] `tools/ctrg_extract.py`：从伪代码+trace 抽 (C,T,E,R)，含 P/V 节点。
+- [ ] `tools/hw_trace_forensics.py`：静态扫 IN/OUT/显存段 → PORT_REF/VRAM_REF；动态快照差分。
+- [ ] `tools/qa_eval.py`：受控实验固 QA 对、四层计分、反事实一致性。
+- [ ] 验收：clrs QAS 原型（L1–L4 各 8 题）；mode/edit 的 PORT_REF/VRAM_REF 非空且语义可核对。
+
+### D. 通用还原层 P9（P0，主线）
+- [ ] `skills/p9_pseudocode_recon.py` 七层流水线（先 P9-a：L1 净化 + L4 单函数，mem 测试床编译成功率≥80%）。
+- [ ] 验收：mem/edit/mode 能产出非 `return 0` 的可编译 recon；不再空壳。
+
+### E. 类 D 补齐（P1）
+- [ ] xcopy/edlin 参数/stdin 脚本，达成类 D 3/3 parity。
+
+### F. 文档回填与推送
+- [ ] gap 表新增 G15+、经验教训回填 `OSS_CORPUS_REPORT_P8.md`；
+      验收结构写入 `EVALUATION_PROTOCOL.md` / `QA_LOGIC_EVALUATION_DESIGN.md`。
+- [ ] commit + push `feat/snake-e2e-rag`；评估 PR#5 更新。
+
+---
+
+## 5. 最终验收结构（不可再降）
+
+```
+保底（必要条件）：Rerun Parity = True（类 S 含端口/显存四元组）
+上限（充分条件）：QAS ≥ 0.9 + 反事实一致性
+进度指标（不盖章）：sim_D / sim_S（v1.1）
+诚实边界：只覆盖测过的输入；parity 通过 ≠ 逻辑正确；类 S 弱可观测题单列不计分母
+```
+
+---
+
+## 6. 自主迭代规则（用户指定，全程遵守）
+
+1. 每阶段先找 gap → 实施 → 再评估 → 回填，步步逼近；不靠调口径凑分。
+2. 静态保真度不得冒充还原能力；空壳 recon 如实报告为 0。
+3. 每个转换/替换保留原注释与证据 ID，可回溯到 Ghidra 导出或 trace 事件。
+4. 类 S 类 D 一视同仁 3/3；S 类能力覆盖三类不可挑简单程序蒙混。
+5. 不执行来源不明二进制；GPL 样本仅做评测、隔离 DOSBox-X 克隆环境运行。
