@@ -196,14 +196,24 @@ L6 Verify（wcc 编译闭环 + 语句级回退桩）→ L7 Evaluate。
 
 - ✅ **P12-a(根选择)**：`--entry-from-jmp` 按 `jmp` 目标建根，edit 的根精确指到
   `FUN_29c4_0135`（IP=0x0135）。
-- ❌ **P12-a(函数体)**：该 startup 自身反编译失败于指令重叠 `0x29ff9/0x29ffa`（**G29**，
-  属反汇编层，需在 Ghidra 侧重清该区域后重建），故 entry 链仍未通，recon 起来即退出。
+- ✅ **P12-a(函数体) / G29 已攻破**：诊断证明 listing 无静态重叠
+  （`overlap pairs=0`，`0x29ffa` 无引用），是 decompiler 对 C runtime startup 链的
+  内部状态 bug，三种修法（清 listing / 前移入口 / 重开项目）均无效。改为从二进制
+  调用图找 main：`tools/main_entry.py` 用 WATCOM CRT 字节签名
+  `56 31 f6 56 0e e8 94 ff 5e cb` @ `0x2a2eb` 锁定 main thunk（无调用者），
+  main 主体 `FUN_29c4_0647 @ 0x2a287` 已成功反编译并固化到
+  `data/analysis_out/edit_p12/main_body.json`（5 函数 / 231 行）。
+  注：entry 链本身仍未反编译成功，但**用户 main 函数体已拿到**，不再是 blocker。
 - ✅ **P12-b/c/d**：`--seg-layout` 按段表分块 + `#pragma code_seg`，edit 链接通过，
   `236,918 B`（原版 1.33×），63 个 CODE 段、最大 14,741 B，DOSBox-X 装载运行不崩溃。
 - ✅ **B1**：`tools/seg_layout.py` 重定位表 → `segments.json`；clrs 与 Ghidra 块逐字节一致。
 - 新 gap：**G27** 数据段假函数（edit 280 个，Ghidra 把字符串当指令）→ 已用
   `--drop-data-funcs` 过滤；**G28** 补桩覆盖 + 名字装饰（已修）；**G29** 入口函数反汇编重叠。
 
-**下一步（按优先级）**：G29 修通 → 用 `--prune` 做可达裁剪并复测体积 → P12-e 段表比对评测。
+**下一步（按优先级）**：用已拿到的 main 作 `--prune` 根做可达裁剪并复测体积 →
+补 C runtime 初始化（G23，让 recon 不空转）→ P12-e 段表比对评测。
+
+**2026-12-15 G29 落地**：`tools/main_entry.py`（CRT 签名 + 二进制调用图，clrs 无假阳性）、
+`tests/test_p12_main_entry.py`（11 条）、诊断脚本 `DiagOverlap.java`。全量 51 条测试通过。
 
 

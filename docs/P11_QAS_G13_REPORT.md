@@ -315,6 +315,60 @@ Instruction at (ram,0x00029ffa) overlaps instruction at (ram,0x00029ff9)
 
 ---
 
+## 5.5 G29 攻破：main 函数体已拿到（2026-12-15）
+
+**结论**：G29 的「指令重叠」不是 Ghidra listing 里真有两条重叠指令——诊断脚本
+`analysis/ghidra-scripts/DiagOverlap.java` 在重开项目里实测
+`overlap listing pairs=0`，`0x29ffa` 落在 `0x29ff9` 的 `mov ax,ax`（2 字节）内部，
+且**无任何引用**指向它。也就是说报错是 decompiler 的**内部解码状态**，不是静态重叠。
+三个修复实验都无效（清 `0x29ff9`/`0x2a0b8` 的 listing、把函数入口前移、重开项目），
+证明 C runtime startup 链（`entry`/`0135`/`0236`/`02af`/`02cc`）稳定触发该 decompiler bug。
+
+### 换判据：从二进制调用图找 main，不依赖 Ghidra 对 startup 的结果
+
+`tools/main_entry.py` 用两条**纯二进制证据**锁定 main：
+
+1. **CRT 字节签名**（WATCOM 16 位 main thunk）：
+   ```
+   0x2a2eb: 56 31 f6 56 0e e8 94 ff 5e cb
+            push si; xor si,si(argc=0); push si(argv=NULL); push cs;
+            call 0x2a287; pop si; retf
+   ```
+   该函数 `FUN_29c4_06ab` **无 E8 调用者** → 由 runtime 直接跳入 → 就是 main 入口。
+2. **反编译状态**：main 主体 `FUN_29c4_0647 @ 0x2a287`（38 B）在 Ghidra 导出里
+   `decomp=OK`；命令行解析 `0445`、编辑主循环 `0555` 也全部成功。
+
+从 clrs 对照验证签名无假阳性（`crt_main_signature` 返回 `None`）。
+
+### main 函数体（已固化到 `data/analysis_out/edit_p12/main_body.json`）
+
+```c
+undefined4 __stdcall16far FUN_29c4_0647(undefined2 param_1) {
+  int iVar1; int in_CX; undefined4 uVar2; undefined2 local_c;
+  iVar1 = FUN_29c4_0445();            // 解析命令行 -w/-r/-a/+/-n
+  if (iVar1 == 0) {
+    uVar2 = 0;
+  } else {
+    iVar1 = FUN_29c4_376e();          // 环境/配置初始化
+    if ((in_CX != 0) || (uVar2 = 0, iVar1 != 0)) {
+      uVar2 = FUN_29c4_0555(local_c, param_1, iVar1, in_CX);  // 编辑主循环
+    }
+  }
+  return uVar2;
+}
+```
+
+调用链（8 层，全部 `decompiled=true`）：
+`0647 → 0445(参数解析) → 0555(主循环) → 1a9c/22c8/3673/3692 → …`
+
+`main_body.json` 共 5 个函数 / 231 行：`0647`(main) / `0445` / `0555` / `376e` / `06ab`(CRT thunk)。
+
+**诚实边界**：main 函数体已拿到且可问答，但它的**参数语义仍是 Ghidra 的**
+`in_AX/in_CX` 伪寄存器（G20 未解），因此 QAS 的 L4 参数题仍不能据此拿满分；
+parity 也未因拿到 main 而自动通过（recon 的 C runtime 初始化仍缺失，G23）。
+
+---
+
 ## 6. 交付物
 
 | 文件 | 说明 |
