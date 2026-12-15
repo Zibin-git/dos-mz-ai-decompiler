@@ -55,7 +55,10 @@ typedef unsigned int   uint;
 typedef signed char    sbyte;
 typedef unsigned long  ulong;
 typedef double         longdouble;
-typedef void (*code)();
+/* Ghidra 的间接调用对象: code 指针指向 "返回 long 的函数" —— 若声明为 void(*)(),
+ * 形如 cVar = (*pcVar)() 的取值会报 E1052 (Expression has void type), 令整段函数
+ * (含 entry / INT 21 包装函数) 被降级为桩 → recon 启动即空转 (P13/G23b). */
+typedef long (*code)();
 #define true 1
 #define false 0
 #define CONCAT22(hi, lo) ((unsigned long)(unsigned short)(hi) << 16 | (unsigned short)(lo))
@@ -77,7 +80,7 @@ typedef void (*code)();
 #define out(port, val) outp((port), (val))
 #define in(port) inp((port))
 /* Ghidra 软中断内建: 仅保留可编译性, 真实中断号/寄存器语义未还原 (P9-L4 待补) */
-static int swi() { return 0; }
+static long swi() { return 0; }
 """
 
 
@@ -94,7 +97,45 @@ def normalize(pc: str) -> str:
     # undefined 系列
     pc = re.sub(r"\bundefined([124]?)\b", lambda m: {"" : "undefined", "1": "undefined1",
                                                      "2": "undefined2", "4": "undefined4"}[m.group(1)], pc)
+    # Ghidra 的字节字段写入: local_8._0_1_ = expr;  → 按字节偏移写回 (WATCOM 不支持 ._0_1_ 语法)
+    pc = BYTE_FIELD_RE.sub(_byte_field_assign, pc)
     return pc
+
+
+BYTE_FIELD_RE = re.compile(r"(\b[A-Za-z_]\w*)\._(\d+)_(\d+)_\s*=\s*([^;]+);")
+
+
+def _byte_field_assign(m: "re.Match") -> str:
+    """Ghidra `x._<off>_<width>_ = expr;` → 等价的字节偏移写入.
+
+    WATCOM C89 没有结构字段式字节访问; 这类语句出现在 INT 21 包装函数里
+    (如 find 的 f_09c5: local_8._0_1_ = ...), 若不转换, 整个函数 E1032 被桩化.
+    """
+    var, off, width, expr = m.group(1), int(m.group(2)), int(m.group(3)), m.group(4).strip()
+    if width not in (1, 2, 4):
+        return m.group(0)
+    w = f"undefined{width}"
+    return f"*({w} *)((char *)&{var} + {off}) = {expr};"
+
+
+def fix_stack_alias(body: str) -> str:
+    """Ghidra 对栈参数常「声明 puStack_10, 正文写 _puStack_10」(前导下划线别名).
+
+    若函数声明了局部名 X 且正文出现 `_X`, 统一成 X, 避免 E1011/E1029 把函数桩化.
+    判据只用函数自身的声明集合, 不针对具体名字.
+    """
+    declared: set[str] = set()
+    for line in body.splitlines():
+        if ";" not in line or "=" in line or "(" in line:
+            continue
+        m = re.match(r"^\s+[A-Za-z_][\w \t\*\[\]]*\b([A-Za-z_]\w*)\s*;\s*$", line)
+        if m and not line.lstrip().startswith(("return", "goto")):
+            declared.add(m.group(1))
+    for name in declared:
+        alt = "_" + name
+        if alt in body:
+            body = re.sub(r"\b" + re.escape(alt) + r"\b", name, body)
+    return body
 
 
 # ---------------------------------------------------------------- L2 符号
@@ -182,6 +223,7 @@ def translate_function(name: str, pc: str, smap: dict[str, str]) -> dict | None:
     params = normalize(m.group("params")).strip()
     body = pc[m.end() - 1:]                       # 含开头 '{'
     body = apply_symbols(normalize(body), smap)
+    body = fix_stack_alias(body)
     # 局部变量声明里若出现 code *x 已由 typedef 支持
     fname = smap.get(name, name)
     # 统一 long 返回: Ghidra 的 void/指针返回常被其自身用在表达式里 (E1052),
@@ -765,7 +807,10 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
     allbody = "\n".join(f["body"] for f in functions)
     ram_globals = set(re.findall(r"\biRam[0-9a-fA-F]+\b", allbody))
     unk_globals = set(re.findall(r"\bu_[0-9a-fA-F]{3,}\b", allbody))
-    extra_globals = sorted(set(extra_globals) | ram_globals | unk_globals)
+    # P13/G23b: Ghidra 的栈指针伪符号 register0x00000010 出现在地址算术里
+    # (如 (int)register0x00000010 + -6), 未声明会 E1011 桩化整个函数.
+    reg_globals = set(re.findall(r"\bregister0x[0-9a-fA-F]+\b", allbody))
+    extra_globals = sorted(set(extra_globals) | ram_globals | unk_globals | reg_globals)
 
     order = call_graph({f["name"]: f["body"] for f in functions})
     # main 入口: 优先 entry
