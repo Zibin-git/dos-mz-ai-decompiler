@@ -44,6 +44,26 @@
 └── scripts/            # 辅助脚本
 ```
 
+## 环境准备（外部工具）
+
+本仓库**不收录、不随包分发** Ghidra / DOSBox-X / Open Watcom，也不自动下载。克隆或 fork 后需自行安装（或复用本机已有安装）并按下表设置路径。三个工具**按需安装**：只做静态分析可只装 Ghidra；要跑动态 trace / rerun parity 需 DOSBox-X；要重编 recon C 或重编样例才需 Open Watcom。运行时平台均以**独立子进程**调用它们（命令行 + 配置文件），无代码链接。
+
+| 工具 | 用途 | 推荐版本 | 获取来源（官方发布页） | 路径与环境变量（括号内为默认） |
+|---|---|---|---|---|
+| **Ghidra** | 静态反编译：headless 驱动 `analysis/ghidra-scripts/ExportFunctions.java`，导出 `ghidra_export.json` | Ghidra 12.2（需 JDK 21+，实测 JDK 25） | https://github.com/NationalSecurityAgency/ghidra/releases | `GHIDRA_HOME`（`D:/tools/ghidra_12.2_PUBLIC`），须含 `support/analyzeHeadless(.bat)`；JDK 用 `JAVA_HOME`（或 `JAVA_HOME_CANDIDATES`，分号分隔多个候选路径） |
+| **DOSBox-X** | 动态验证：无头运行被测 exe，以 `-silent -log-int21` 输出 INT 21h / 文件 I/O debug trace，供 trace 归一化与 rerun parity 使用 | DOSBox-X（实测 2026.12.01 构建；需支持 `-silent` 与 `-log-int21` 的 debug 日志构建；逐指令 heavydebug 仅 vsbuild 可用） | https://github.com/joncampbell123/dosbox-x/releases | `DOSBOXX_HOME`（`D:/tools/dosbox-x`），目录下递归查找 `dosbox-x.exe`（可位于任意子目录，如 `bin/x64/Release/`） |
+| **Open Watcom 2.x** | 16 位重编译：`wcc -0 -ms/-ml`、`wlink format dos`、`wasm`，用于编译 recon C 与重编样例（差分回路） | Open Watcom 2.x（须用 NT 宿主目录 `binnt`；`binw` 是 16 位宿主，x64 Windows 无法运行） | https://github.com/open-watcom/open-watcom-v2/releases | `WATCOM_HOME`（`D:/WATCOM`），须含 `binnt/wcc.exe`、`binnt/wlink.exe`、`h/`、`lib286/` |
+
+PowerShell 示例（按实际安装位置替换）：
+
+```powershell
+$env:GHIDRA_HOME = 'D:\tools\ghidra_12.2_PUBLIC'
+$env:DOSBOXX_HOME = 'D:\tools\dosbox-x-vs64\bin\x64\Release'
+$env:WATCOM_HOME = 'D:\WATCOM'
+```
+
+**许可声明**：这些工具受各自许可证管辖——Ghidra 为 Apache License 2.0，DOSBox-X 为 GPL-2.0，Open Watcom 为 Sybase Open Watcom Public License。本仓库不收录、不再分发这些工具本身，仅以独立进程方式调用；完整第三方声明见 [`NOTICE`](NOTICE)。
+
 ## 里程碑
 
 | 阶段 | 交付物 |

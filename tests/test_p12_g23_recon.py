@@ -63,5 +63,25 @@ class TestRealEditCoreChainLive(unittest.TestCase):
         self.assertLessEqual(self.rep["stub_count"], 9)
 
 
+class WatcomPathTest(unittest.TestCase):
+    """WATCOM_HOME 环境变量应覆盖默认 D:/WATCOM (fork 用户自装工具路径)."""
+
+    def test_watcom_home_override(self):
+        import os
+        import p9_generate as pg
+        old = os.environ.get("WATCOM_HOME")
+        try:
+            os.environ.pop("WATCOM_HOME", None)
+            self.assertEqual(pg.watcom_root(), Path("D:/WATCOM"))
+            os.environ["WATCOM_HOME"] = "E:/ow2"
+            self.assertEqual(pg.watcom_root(), Path("E:/ow2"))
+            self.assertTrue(pg.wcc_env()["PATH"].startswith(str(Path("E:/ow2") / "binnt")))
+        finally:
+            if old is None:
+                os.environ.pop("WATCOM_HOME", None)
+            else:
+                os.environ["WATCOM_HOME"] = old
+
+
 if __name__ == "__main__":
     unittest.main()
