@@ -1,0 +1,42 @@
+modeser.c(98): Warning! W124: Comparison result always 0
+modeser.c(106): Warning! W124: Comparison result always 0
+modeser.c(247): Warning! W131: No prototype found for function 'inp'
+modeser.c(248): Warning! W131: No prototype found for function 'outp'
+modeser.c(291): Warning! W131: No prototype found for function 'inpw'
+modeser.c(325): Warning! W131: No prototype found for function 'outpw'
+modeser.c(247): Warning! W308: The function 'inp' without prototyped parameters called
+modeser.c(247): Note! I2002: 'inp' defined in: modeser.c(247)
+modeser.c(248): Warning! W308: The function 'outp' without prototyped parameters called
+modeser.c(248): Note! I2002: 'outp' defined in: modeser.c(248)
+modeser.c(250): Warning! W308: The function 'inp' without prototyped parameters called
+modeser.c(250): Note! I2002: 'inp' defined in: modeser.c(247)
+modeser.c(257): Warning! W308: The function 'outp' without prototyped parameters called
+modeser.c(257): Note! I2002: 'outp' defined in: modeser.c(248)
+modeser.c(275): Warning! W308: The function 'inp' without prototyped parameters called
+modeser.c(275): Note! I2002: 'inp' defined in: modeser.c(247)
+modeser.c(289): Warning! W308: The function 'inp' without prototyped parameters called
+modeser.c(289): Note! I2002: 'inp' defined in: modeser.c(247)
+modeser.c(289): Warning! W308: The function 'outp' without prototyped parameters called
+modeser.c(289): Note! I2002: 'outp' defined in: modeser.c(248)
+modeser.c(291): Warning! W308: The function 'inpw' without prototyped parameters called
+modeser.c(291): Note! I2002: 'inpw' defined in: modeser.c(291)
+modeser.c(297): Warning! W308: The function 'inp' without prototyped parameters called
+modeser.c(297): Note! I2002: 'inp' defined in: modeser.c(247)
+modeser.c(297): Warning! W308: The function 'outp' without prototyped parameters called
+modeser.c(297): Note! I2002: 'outp' defined in: modeser.c(248)
+modeser.c(307): Warning! W308: The function 'inp' without prototyped parameters called
+modeser.c(307): Note! I2002: 'inp' defined in: modeser.c(247)
+modeser.c(323): Warning! W308: The function 'inp' without prototyped parameters called
+modeser.c(323): Note! I2002: 'inp' defined in: modeser.c(247)
+modeser.c(323): Warning! W308: The function 'outp' without prototyped parameters called
+modeser.c(323): Note! I2002: 'outp' defined in: modeser.c(248)
+modeser.c(325): Warning! W308: The function 'outpw' without prototyped parameters called
+modeser.c(325): Note! I2002: 'outpw' defined in: modeser.c(325)
+modeser.c(330): Warning! W308: The function 'inp' without prototyped parameters called
+modeser.c(330): Note! I2002: 'inp' defined in: modeser.c(247)
+modeser.c(330): Warning! W308: The function 'outp' without prototyped parameters called
+modeser.c(330): Note! I2002: 'outp' defined in: modeser.c(248)
+modeser.c(337): Warning! W308: The function 'inp' without prototyped parameters called
+modeser.c(337): Note! I2002: 'inp' defined in: modeser.c(247)
+modeser.c(337): Warning! W308: The function 'outp' without prototyped parameters called
+modeser.c(337): Note! I2002: 'outp' defined in: modeser.c(248)

@@ -50,6 +50,11 @@ class AnalyzeReq(BaseModel):
     dynamic: bool = True
 
 
+class AskReq(BaseModel):
+    task_id: str
+    question: str
+
+
 def _pipeline(task_id: str, dynamic: bool):
     try:
         t = TASKS[task_id]
@@ -64,19 +69,27 @@ def _pipeline(task_id: str, dynamic: bool):
 
         # ---- stub 探针补丁 (M4.5 地址级命中) ----
         # 失败不致命: 探针未应用时动态阶段退回行为证据链
+        # 限制: C runtime 程序 (函数数 > 12) 的函数含大量栈尾声
+        # (MOV SP,BP; POP DI; POP SI; POP BP), stub 搬移会破坏栈平衡挂死程序
+        # (实测 snake.exe 30+ 函数). 此类程序诚实跳过探针, 只走行为证据链.
         _set(task_id, progress="stub 探针补丁中")
         probe_map = None
         dyn_exe = exe
-        try:
-            probe_map = probe_patcher.apply_probe(exe, out_dir / "probe.exe",
-                                                  t["static"], t["mz"])
-            if probe_map.get("probe_applied"):
-                dyn_exe = out_dir / "probe.exe"
-                _set(task_id, probe_map=probe_map)
-            else:
-                probe_map = None
-        except Exception as pe:  # noqa: BLE001
-            _set(task_id, probe_warning=f"探针补丁失败: {pe}")
+        nfunc = len(t["static"].get("functions", []))
+        if nfunc > 12:
+            _set(task_id, probe_warning=
+                 f"函数数 {nfunc} > 12 (C runtime 程序), 探针跳过以避免栈尾声破坏")
+        else:
+            try:
+                probe_map = probe_patcher.apply_probe(exe, out_dir / "probe.exe",
+                                                      t["static"], t["mz"])
+                if probe_map.get("probe_applied"):
+                    dyn_exe = out_dir / "probe.exe"
+                    _set(task_id, probe_map=probe_map)
+                else:
+                    probe_map = None
+            except Exception as pe:  # noqa: BLE001
+                _set(task_id, probe_warning=f"探针补丁失败: {pe}")
 
         if dynamic:
             # ---- 动态 ----
@@ -123,7 +136,9 @@ def _pipeline(task_id: str, dynamic: bool):
 
         (out_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2),
                                              encoding="utf-8")
-        _set(task_id, status="done", progress="完成", report=report)
+        # P5 问答/RAG 证据源: static/trace/report 留在 task 内供 /api/ask 检索
+        _set(task_id, trace=trace if dynamic else None, status="done",
+             progress="完成", report=report)
     except Exception as e:  # noqa: BLE001
         _set(task_id, status="error", progress="", error=str(e))
 
@@ -160,6 +175,21 @@ def get_task(task_id: str):
     if task_id not in TASKS:
         raise HTTPException(404, "task 不存在")
     return TASKS[task_id]
+
+
+@app.post("/api/ask")
+def ask(req: AskReq):
+    """P5 RAG 问答: 只检索该任务的证据, 回答附证据定位 + 歧义反问卡."""
+    t = TASKS.get(req.task_id)
+    if not t:
+        raise HTTPException(404, "task 不存在")
+    if t.get("status") != "done":
+        raise HTTPException(409, "任务未完成, 无分析证据可问")
+    if not t.get("static"):
+        raise HTTPException(400, "任务无静态分析证据")
+    import p5_qa_rag
+    return p5_qa_rag.answer(req.question, t["static"],
+                            t.get("report"), t.get("trace"))
 
 
 @app.get("/api/env")

@@ -1,0 +1,15 @@
+{
+  "sample": "edlin",
+  "exe": "samples/oss/edlin/bin/edlin.exe",
+  "runs": {
+    "edit_exit": {
+      "id": "exe:edlin-e",
+      "cmd": "prog.exe T.TXT < CMDS.TXT > out.txt",
+      "exit_code": 0,
+      "out_len": 335,
+      "sha256": "cd84c6c9ea29c79abd5779ff10c8a5abbfbd7685ba71e41547a56519a84737b8",
+      "first_line": "edlin 2.10c, copyright (c) 2003 Gregory Pietsch",
+      "out_text_head": "edlin 2.10c, copyright (c) 2003 Gregory Pietsch\r\nThis program comes with ABSOLUTELY NO WARRANTY.\r\nIt is free software, and you are welcome to redistribute it\r\nunder the terms of the GNU General Public License -- either\r\nversion 2 of the license, or, at your option, any later\r\nversion.\r\n\r\nT.TXT: 2 lines read\r\n*T.TXT: 2 lines written\r\n"
+    }
+  }
+}

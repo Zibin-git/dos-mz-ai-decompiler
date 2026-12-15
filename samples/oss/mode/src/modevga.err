@@ -1,0 +1,18 @@
+modevga.c(308): Warning! W131: No prototype found for function 'outp'
+modevga.c(309): Warning! W131: No prototype found for function 'inp'
+modevga.c(308): Warning! W308: The function 'outp' without prototyped parameters called
+modevga.c(308): Note! I2002: 'outp' defined in: modevga.c(308)
+modevga.c(309): Warning! W308: The function 'inp' without prototyped parameters called
+modevga.c(309): Note! I2002: 'inp' defined in: modevga.c(309)
+modevga.c(310): Warning! W308: The function 'outp' without prototyped parameters called
+modevga.c(310): Note! I2002: 'outp' defined in: modevga.c(308)
+modevga.c(312): Warning! W308: The function 'outp' without prototyped parameters called
+modevga.c(312): Note! I2002: 'outp' defined in: modevga.c(308)
+modevga.c(313): Warning! W308: The function 'outp' without prototyped parameters called
+modevga.c(313): Note! I2002: 'outp' defined in: modevga.c(308)
+modevga.c(314): Warning! W308: The function 'inp' without prototyped parameters called
+modevga.c(314): Note! I2002: 'inp' defined in: modevga.c(309)
+modevga.c(315): Warning! W308: The function 'outp' without prototyped parameters called
+modevga.c(315): Note! I2002: 'outp' defined in: modevga.c(308)
+modevga.c(316): Warning! W308: The function 'outp' without prototyped parameters called
+modevga.c(316): Note! I2002: 'outp' defined in: modevga.c(308)

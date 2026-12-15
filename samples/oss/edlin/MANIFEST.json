@@ -1,0 +1,15 @@
+{
+  "category": "D",
+  "capability": "行编辑器（stdin 命令脚本）",
+  "upstream": "FDOS/edlin",
+  "fork": 3,
+  "commit": "c036c43",
+  "lang": "C",
+  "exe": "bin/edlin.exe",
+  "licensed": "GPL-2",
+  "build": "wcc -0 -ms + config-h.ow",
+  "exe_sha256": "326265cda8888c07c589f4ef185831b34fac5ef9dab7557f52be394e1846a7ef",
+  "exe_size": 31414,
+  "reloc": 4,
+  "packed": false
+}

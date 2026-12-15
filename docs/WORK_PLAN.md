@@ -1,0 +1,259 @@
+# DOS 16 位 MZ AI 反编译平台 — 工作计划 v1.0
+
+> 日期：2026-12-14。状态：**执行中**（本文是把历次讨论固化的行动基线）。
+> 来源：P1–P9 迭代、开源语料 P8 报告、QAS 逻辑评价设计、用户拍板决策。
+> 仓库分支：`feat/snake-e2e-rag`；远端：`Zibin-git/dos-mz-ai-decompiler`。
+
+---
+
+## 0. 一句话目标
+
+把平台从「自建样例模式内过拟合（sim=1.0）」推进到「**真实开源程序上逻辑可问答 + 重编译对跑保底**」，
+D 类 3/3、S 类 3/3 达标，最终验收用 **Rerun Parity（保底）+ QAS≥0.9 与反事实一致性（上限）**，
+sim 只作进度参考、不再当达标印章。
+
+---
+
+## 1. 已立目标（清晰、不再讨论）
+
+| # | 目标 | 出处 |
+|---|---|---|
+| T1 | D 类 3 样本（xcopy/find/edlin）+ S 类 3 样本（edit/mem/mode）各 **3/3 成功** | 用户「D 类 S 类通过测试都应该是 3/3 成功」 |
+| T2 | S 类覆盖 **CPU/内存优化管理（mem）+ UI（edit）+ 硬件 I/O（mode）** 三类能力 | 用户「S 类所选软件应包含 CPU 内存优化管理、UI、硬件接口 I/O」 |
+| T3 | 达标线 sim 满分 1.0、阈值 **≥0.9**；S 类同样 ≥0.9 | 用户「sim 也是满分 1.0 的话，达标也是 0.9 或以上」 |
+| T4 | 不要求 90% 语句 matched，只要 recon 能回答**条件、条件关系、触发参数、结果** | 用户「说的是整体的逻辑对，并不要求 90% 语句都 matched」 |
+| T5 | **Rerun Parity 作保底**：new.exe 与 original.exe 同环境对跑一致，取代 sim 保底 | 用户「如果答案是 Yes，我们用这个验证作为保底，而不是用 sim value」 |
+| T6 | 语料**只做评测报告**，GPL 可安全使用；遵守 No AI Policy | 用户「只做评测报告（GPL 可安全用）」 |
+| T7 | 优先 GitHub **高 fork** 仓库；找 gap 后**自主迭代改进**并记录经验教训 | 用户「提示搜寻 github 分叉比较多的仓库」「自主进行改进」 |
+
+---
+
+## 2. 有用的方法点（已验证或已论证，纳入基线）
+
+### 2.1 评价刻度（三层分离，职责不同）
+
+- **保底（必要条件）`Rerun Parity`**：recon 重编译 new.exe → 同 DOSBox-X 版本/conf/输入/挂载目录 →
+  输出**真实内容**逐字节 + SHA256 + 退出码全等。已从 clrs 实测：
+  `out.txt` 81 bytes、`sha256=34603cf0b31a69ae…`，原版与 recon 版逐字节相等。
+  - **关键坑**：DOSBox-X trace 只记 `Writing N bytes to CON`（字节数无内容），
+    必须用 DOS shell 重定向 `prog.exe > out.txt` 读真实字节，否则内容错但长度同会漏判。
+- **上限（充分条件）`QAS ≥ 0.9` + 反事实一致性**：CTRG 图上四层问答
+  （L1 条件识别 / L2 触发识别 / L3 关系推理 / L4 参数推断，各 8 题）。反事实：用未在取证中出现的
+  条件组合让 recon 推断、再让原 exe 实跑验证——防 P6/P7 那种模式内背答案。
+- **进度指标（不达标印章）`sim_D` / `sim_S`**：`sim_D = SequenceMatcher(LOAD + N×CALL:09h + EXIT)`；
+  `sim_S = (stringF1 + funcRatio + dataSim + constF1)/4`（协议 v1.1）。**只作迭代参考**。
+
+### 2.2 形式化：CTRG（条件-触发-结果图）
+
+`CTRG = (C, T, E, R)`：C 条件 / T 触发 / E 结果 / R 关系边
+（`cause` 条件→触发、`guard` 条件组合 AND/OR/XOR/SEQ/PRECEDENCE、`produce` 触发→结果、`bind` 参数取值）。
+P8 实测扩展：T 增 **P（端口读写）/ V（显存写）** 节点，R 增 `bind(索引端口→数据端口)`、
+`produce(计算结果→显存字符)`、`guard(条件→端口写)`。用户要的「条件关系/触发参数/结果」即这张图。
+
+### 2.3 类 S 显存与端口取证（最新讨论，待落地）
+
+- **静态**：扫 I/O 指令机器码 `E4/E5/E6/E7/EC/ED/EE/EF`（IN/OUT 的 imm8 与 DX 形式），
+  做 `mov dx,imm` 常量传播得 `PORT_REF`；找 `mov ax,0B800h/0A000h` + `mov es,ax` 得 `VRAM_REF`。
+  - 端口语义样例：`3D4/3D5` CRT 索引/数据、`3C8/3C9` DAC、`40–43` PIT、`21` PIC、`60/64` 键盘、`3F8` 串口。
+  - 显存布局：文本 80×25 = B800:0000 起 4000 字节；图形 = A000 段 64KB bank。
+- **动态**：端口事件日志 `{指令地址, 端口, 方向, 宽度, 值}`；VRAM 在稳定态快照做差分
+  `{变化地址, before, after, 触发函数}`。DOSBox-X 端口日志有限，必要时 Bochs / QEMU。
+- **两坑**：① BIOS 代理（`int 10h` 改模式，程序无 OUT 指令）需把 int21/int10 参数与 BIOS 端口写关联；
+  ② 显存异步重绘噪声 → 稳定态采样。
+- **Parity 升级为四元组**：stdout 哈希 + **端口事件序列摘要 + VRAM 稳定态哈希** + 退出码。
+
+### 2.4 P9 通用还原生成器（补 P8 唯一真差距）
+
+Ghidra 伪代码 → C 七层流水线：L1 Normalize（净化 `unaff_*`/`in_*`/`CONCAT22`）→ L2 SymbolMap →
+L3 CallGraph（拓扑序）→ L4 Translate（控制流原样保留 + goto 标签化）→ L5 Emit →
+L6 Verify（wcc 编译闭环 + 语句级回退桩）→ L7 Evaluate。
+**关键判断**：Ghidra 已做完最难语义（`if`/`while`/函数骨架完好），P9 只做净化+翻译+校验；
+输出「可编译近似 C」即可——parity + QAS 取代语句匹配率后，不要求漂亮的 C。
+
+### 2.5 采集与口径（P8 经验教训，固化）
+
+1. **UPX 压缩是静态还原头号杀手**：edit.exe 压缩版导出 1 函数、解压版 1689 函数；评估前必查 `packed_hint`。
+2. **GitHub `git clone` 在代理下不可靠，API tarball 稳定**；submodule/config.h 是盲区需单补。
+3. **Windows 工具链路径方言**：wlink/upx 不认 `/d/...`，须 `D:/...`。
+4. **口径不对称会系统性低估**：常量排除链接器地址（≥0x1000）、字符串溯源率单列（exe 串可溯源 91–98%）。
+5. **静态保真度 ≠ 还原能力**：P4 对真实程序只产 `return 0` 空壳，不可用静态 0.44–0.55 冒充达标。
+6. **泛化是真瓶颈**：P4/P6/P7 各为预设模式定制，真实通用控制流全崩——1.0 是过拟合。
+
+---
+
+## 3. 当前 Gap（P8 gap 表 G1–G14，按证据链分层）
+
+| 优先级 | Gap | 状态 |
+|---|---|---|
+| P0 | **G13** P4 对真实程序生成空壳，无通用控制流还原 → S 类 3/3 根因 | ⚠️ P11 部分解决：编译闭合 90–96%、0.58–1.58 万行控制流；语义还原仍缺 → G20–G24 |
+| P0 | 显存/端口 parity 缺口（§4.5.4 诚实边界 1）：类 S 不走 stdout | ⚠️ P10 探针已建；P11 生成器保留 out()/in()；动态端口日志仍缺 |
+| P1 | **G14** xcopy/edlin 无参数挂起，类 D 只验证 1/3（find） | ✅ P11 已补脚本：find 4 场景 / xcopy 2 / edlin 1（`qas_evidence.json`） |
+| P1 | QAS/CTRG/反事实工具链全「待建」（QA 设计 §7） | ✅ P10 建工具；P11 生成 6 样本 192 题（`samples/oss/*/QAS.json`） |
+| P2 | **G6** edit 178KB Ghidra 分析超时 | ⚠️ 数据已导出可用，待加长超时 |
+| P2 | **G7** fdapm/himem/mouse 汇编/`.SYS` 不可评估 | 已用 C 写 mem/mode 绕开覆盖要求 |
+| ✅ | G1–G5/G8–G12：采集、编译、UPX、口径等已解决（详见 P8 报告 §3） | 已闭环 |
+
+---
+
+## 4. 本轮实施计划（按依赖顺序，每步可独立验收）
+
+### A. 工作计划固化（本次已完成）
+- [x] `docs/WORK_PLAN.md`（本文）
+
+### B. 保底层：Rerun Parity 工具化（P0）
+- [x] `tools/rerun_parity.py`：编译 recon→new.exe → 同环境对跑 → 真实 `out.txt` 逐字节 + SHA256 + 退出码；
+      支持输入脚本 / DOS 8.3 短名隔离目录 / 首差异 offset 诊断 / 类 S 快照钩子占位。
+- [x] `analysis/diff_loop.py` 增 `parity_run()` 接入。
+- [x] 验收：clrs 原版 vs `p7_recon.c` parity=True（复现已测 SHA256）；find 类 D parity 跑通。
+
+### C. 逻辑层：CTRG + QAS + 硬件取证（P0）
+- [x] `tools/ctrg_extract.py`：从伪代码+trace 抽 (C,T,E,R)，含 P/V 节点。
+- [x] `tools/hw_trace_forensics.py`：静态扫 IN/OUT/显存段 → PORT_REF/VRAM_REF；动态快照差分。
+- [x] `tools/qa_eval.py`：受控实验固 QA 对、四层计分、反事实一致性。
+- [x] 验收：clrs QAS 原型（L1–L4 各 8 题）；mode/edit 的 PORT_REF/VRAM_REF 非空且语义可核对。
+
+### D. 通用还原层 P9（P0，主线）
+- [x] `tools/p9_generate.py` 七层流水线（G13）：6 样本编译链接全通，函数体编译率 90–96%（详见 P11）。
+- [~] 验收：mem/e/dit/mode 产出非 `return 0` 的可编译 recon ✅；但 parity 全失败、QAS 0.25–0.41 ❌ → 语义还原（G20–G24）为主战场。
+
+### E. 类 D 补齐（P1）
+- [~] xcopy/edlin 参数/stdin 脚本已完成（P11）；类 D 3/3 parity 未达成（G13 语义缺口）。
+
+### F. 文档回填与推送
+- [x] gap 表新增 G15–G24、经验教训回填 `OSS_CORPUS_REPORT_P8.md`；
+      验收结构写入 `EVALUATION_PROTOCOL.md` / `QA_LOGIC_EVALUATION_DESIGN.md`。
+- [x] commit + push `feat/snake-e2e-rag`；评估 PR#5 更新。
+
+---
+
+## 5. 最终验收结构（不可再降）
+
+```
+保底（必要条件）：Rerun Parity = True（类 S 含端口/显存四元组）
+上限（充分条件）：QAS ≥ 0.9 + 反事实一致性
+进度指标（不盖章）：sim_D / sim_S（v1.1）
+诚实边界：只覆盖测过的输入；parity 通过 ≠ 逻辑正确；类 S 弱可观测题单列不计分母
+```
+
+---
+
+## 6. 自主迭代规则（用户指定，全程遵守）
+
+1. 每阶段先找 gap → 实施 → 再评估 → 回填，步步逼近；不靠调口径凑分。
+2. 静态保真度不得冒充还原能力；空壳 recon 如实报告为 0。
+3. 每个转换/替换保留原注释与证据 ID，可回溯到 Ghidra 导出或 trace 事件。
+4. 类 S 类 D 一视同仁 3/3；S 类能力覆盖三类不可挑简单程序蒙混。
+5. 不执行来源不明二进制；GPL 样本仅做评测、隔离 DOSBox-X 克隆环境运行。
+
+---
+
+## 7. P11 结果与下一阶段（2026-12-14 追加）
+
+### 7.1 本轮完成
+- **QAS 题目集**：6 样本 × 4 层 × 8 题 = 192 题 + 10 道 exe 实证题；期望值=源码探针，答案=recon 探针（差分，非自证）；注释在评分前剥离。
+- **G13 生成器**：七层流水线 + wcc 编译闭环；6 样本编译链接全过，函数体编译率 90.0–95.8%，存活控制流 5,785–15,820 行。
+- **交叉验证**：源码推导的退出码与 exe 实跑逐步一致（find 4 场景、xcopy 2、edlin 1、mem 1、mode 1）。
+
+### 7.2 诚实结论
+- G13 解决「**编译闭合 + 控制流保留**」，未解决「**语义还原**」：
+  - L1 条件识别几乎全 0（Ghidra 把 INT 21 的 AH/AL 折叠进 `in_AX`，`swi(0x21)` 不可读）；
+  - 字符 switch 变数值 switch（G21）；字符串 xref 未绑定（G22）；
+  - recon 可启动但不产出（G23）→ parity 全失败。
+- QAS：空壳 0.00–0.03 → G13 0.25–0.41（+0.22–0.41），离 0.9 仍远。
+
+### 7.3 下一阶段（按优先级）
+1. **G20 机器码级 INT 21 语义恢复**：扫 `B4 imm / B8 imm16 / CD 21`，与 trace 的 AH/AL 对齐，生成 `exit(n)`、`print(s)`、`open/read/write`。
+2. **G23 C runtime 入口重建**：从 `entry` 的 `__astart` 链恢复 `main` 调用与段初始化，先让 mem/mode 输出表头。
+3. **G22 字符串 xref 对齐**：MZ 段基址 + 偏移 → 字符串地址，绑定到具体写调用。
+4. **G21 字符 switch 恢复**：用 case 常量 + 字符串池反查命令字母。
+5. **G24 edit 增量生成**：函数级缓存，避免 1689 函数全量重生成（P11 已把 >10 min 降到 ~1.5 min）。
+6. **G25 edit 容量墙**：1.18 MB 代码超 DOS 640KB（E2120）→ 只还原被覆盖的调用子树，或 overlay 分卷。
+
+### 7.4 决策：按功能块重组 vs 按行分片（2026-12-14 追加，实测后定）
+
+**结论：做功能块重组，但它治的是质量，不治体积。**
+
+实测（详见 `P11_QAS_G13_REPORT.md` §3.4，E1–E5）：
+
+- `-ml` 下**每 .c 即一个独立 CODE 段**，所以「116 片」早就是 116 段；
+  E2120 的成因是**装载总量**（655 KB 镜像实测 `errcode=8`），不是段数或寻址。
+- 跨段 far 调用实测正确（exit=34），分块在 ABI 上无风险。
+- 块内 near 化只省 ≈1 B/调用 → edit 量级约 30–60 KB，对 1.18 MB 无决定性作用。
+
+因此 P12 的定位与顺序：
+
+| 步 | 内容 | 判据 |
+|---|---|---|
+| P12-a | **先修 G26**（entry 反编译失败）→ 从入口做可达裁剪 | 全量代码 1.18 MB → ≤500 KB 且能装载 |
+| P12-b | **块划分**：调用图社区 + INT 簇 + 字符串 xref 簇 + 数据共享，块内 ≤56 KB | 跨块边数 / 总边数 最小；每块可单独编译 |
+| P12-c | **块级 ABI**：`recon/recon.h` 声明 + `blocks.json` 块表 + 段名 `P_<BLOCK>_TEXT` | 块间调用与参数个数一致，无 loose 降级 |
+| P12-d | **重组**：`wlink` 按块表固定段序，输出 map 校验每段 ≤64 KB | 链接 0 错 + DOSBox-X 装载成功 |
+| P12-e | **评测**：oracle 用**段表**（重定位表 → 4 个目标段，二进制可得），不看源码 | 我们切出的段数与边界可逐项比对 |
+
+硬前提：P12-a 不成立时，P12-b～d 只是把 1.18 MB 均匀切得更漂亮，仍然装不进 640 KB。
+
+**2026-12-15 落地（P12-a 部分 / B1 完成）**
+
+- ✅ **P12-a(根选择)**：`--entry-from-jmp` 按 `jmp` 目标建根，edit 的根精确指到
+  `FUN_29c4_0135`（IP=0x0135）。
+- ✅ **P12-a(函数体) / G29 已攻破**：诊断证明 listing 无静态重叠
+  （`overlap pairs=0`，`0x29ffa` 无引用），是 decompiler 对 C runtime startup 链的
+  内部状态 bug，三种修法（清 listing / 前移入口 / 重开项目）均无效。改为从二进制
+  调用图找 main：`tools/main_entry.py` 用 WATCOM CRT 字节签名
+  `56 31 f6 56 0e e8 94 ff 5e cb` @ `0x2a2eb` 锁定 main thunk（无调用者），
+  main 主体 `FUN_29c4_0647 @ 0x2a287` 已成功反编译并固化到
+  `data/analysis_out/edit_p12/main_body.json`（5 函数 / 231 行）。
+  注：entry 链本身仍未反编译成功，但**用户 main 函数体已拿到**，不再是 blocker。
+- ✅ **P12-b/c/d**：`--seg-layout` 按段表分块 + `#pragma code_seg`，edit 链接通过，
+  `236,918 B`（原版 1.33×），63 个 CODE 段、最大 14,741 B，DOSBox-X 装载运行不崩溃。
+- ✅ **B1**：`tools/seg_layout.py` 重定位表 → `segments.json`；clrs 与 Ghidra 块逐字节一致。
+- 新 gap：**G27** 数据段假函数（edit 280 个，Ghidra 把字符串当指令）→ 已用
+  `--drop-data-funcs` 过滤；**G28** 补桩覆盖 + 名字装饰（已修）；**G29** 入口函数反汇编重叠。
+
+**下一步（按优先级）**：用已拿到的 main 作 `--prune` 根做可达裁剪并复测体积 →
+补 C runtime 初始化（G23，让 recon 不空转）→ P12-e 段表比对评测。
+
+**2026-12-15 G29 落地**：`tools/main_entry.py`（CRT 签名 + 二进制调用图，clrs 无假阳性）、
+`tests/test_p12_main_entry.py`（11 条）、诊断脚本 `DiagOverlap.java`。全量 51 条测试通过。
+
+---
+
+## 8. P12 收官：main 根裁剪 + G23 存活 + P12-e 段比对（2026-12-15 晚）
+
+### 8.1 P12-a 收尾 —— user main 作裁剪根（此前裁剪形同虚设）
+- **发现**：`--prune` 原根是 jmp 目标 `FUN_29c4_0135`，但它自身反编译失败、**根本没被翻译**
+  → 不在 `functions` 里 → 可达闭包只有它自己 → 裁剪无效（实测 1625 函数一个没裁）。
+- **修复**：`p9_generate.py --main-entry main_entry.json` 读 G29 CRT 签名锁定的 user main
+  (`FUN_29c4_0647`)，其 `0445/0555/376e` 调用链完整 → 可达闭包 **132/1625（8%）** 真正生效。
+- **副带 bug**：把 user main 设为入口后，`main()` 写死无参调用 `f_0647()` 与 1 形参冲突
+  （E1151）→ `_main_invocation()` 按形参个数补零实参（对应 CRT 的 `FUN_29c4_0647(0)`）。
+- **结果**：edit 全量 236,918 B → 裁剪后 **24,662 B**（原版的 0.14×）；compile/link 均 OK，
+  4 片（BX + B0/B1/B2），DOSBox-X 装载 exit=0。
+
+### 8.2 G23 实质进展 —— 关键函数从桩恢复为存活
+- **根因（比"CRT 初始化缺失"更精确）**：main 空转不是入口问题，而是 **关键函数被降级成桩**：
+  `f_0445`(命令行解析)、`f_376e`(环境初始化) 在 stubbed 名单里 → `f_0445()` 返回 0 → main 直接返回。
+- **根因细分（两类 Ghidra 全局符号未声明 → 编译 E1011/E1045）**：
+  1. 无名 RAM 引用 `iRam00039ca8`（5 个）与 `UNK_` 映射的 `u_771a` 等（10 个）→ 补 `extra_globals`。
+  2. 指针型 DAT 全局 `g_8ba0` 被统一声明 `unsigned char`，但代码里 `g_8ba0[3]` / `*g_8ba0`
+     → E1045/E1029；新增 `detect_pointer_globals()` 按**用法证据**（下标/解引用/指针赋值）
+     识别并声明为 `unsigned short *`，可推广、非地址特化。
+- **结果**：stub_count **14 → 7**；存活行数 3607 → 4008；核心链
+  `f_0647→f_0445/f_376e→f_0555→f_1a9c` **全部 LIVE**。
+- **DOSBox 实跑**：CON 写入 **1 → 344 次**（进入编辑器 UI 输出路径）；但 stdout 重定向
+  `> out.txt` 捕到 **0 字节**——edit 的 UI 写 CON/显存直通，不走重定向，属类 S 弱可观测边界
+  （§5 已声明），**parity 仍不能据此判过**。诚实边界保留。
+
+### 8.3 P12-e —— 用段表作 oracle 的段比对评测
+- 新工具 `tools/seg_eval.py`：两路独立证据比对，6 维 D1–D6：
+  代码段数 / 段号覆盖 / 入口段归属 / 数据段假函数过滤 / 单段体积<64KB / 编译链接闭合。
+- D5 用 wlink `option map` 的**真实段字节**（B1=10,573 B，远小于 64KB）；无 map 时退回行数代理。
+- **结果：PASS 6/6**。独立信号 D3（入口段归属 oracle=2 recon=2）与 D4（drop 280 假函数）均通过。
+- 诚实边界：段表既作 oracle 又作分块输入，D1/D2 是声明-落地一致性，非独立发现能力。
+
+### 8.4 测试与交付
+- 新增 `tests/test_p12_seg_eval.py`、`tests/test_p12_g23_recon.py`；全量 **68 条测试通过**。
+- 产物：`data/analysis_out/edit_p12_pruned/`（recon / report / blocks / seg_eval / map / trace）。
+- 未闭合边界：G20 参数伪寄存器（L4 不可满分）、G23 的 CRT 段初始化与显存 parity（类 S 弱可观测）。
+
+

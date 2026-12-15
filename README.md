@@ -39,7 +39,8 @@
 ├── analysis/           # Ghidra 脚本与静态分析导出器
 ├── emulator/           # DOSBox-X 插桩封装与 trace 归一化器
 ├── skills/             # LLM 技能插槽（提示词模板/Schema/评测）
-├── samples/            # 带源码的验证样例（ground truth）
+├── tools/              # 评估与还原工具：rerun_parity（保底）/ qa_eval / qas_suite（题目集）/ p9_generate（G13, --main-entry 根裁剪 + G23 全局补声明）/ seg_layout（MZ 段表恢复）/ main_entry（G29: 二进制调用图定位 main）/ seg_eval（P12-e: 段表 oracle 比对）/ ctrg_extract / hw_trace_forensics / static_struct_eval
+├── samples/            # 带源码的验证样例（ground truth）+ oss/ 开源语料
 └── scripts/            # 辅助脚本
 ```
 
@@ -51,10 +52,20 @@
 | M2 动态 | DOSBox-X 无头插桩 + trace 入库 + 地址对齐 |
 | M3 交叉验证 | 命中比对 + int 21h 参数佐证 |
 | M4 语义桥 | 程序窗口归因（mount.com 误归因修正）+ 输出/INT21 语义桥 ✅ |
-| M4.5 地址级 | stub 探针（INT 21h AH=30h AL=idx 标记）→ 函数地址级确认 ✅ |
+| M4.5 地址级 | stub 探针（INT 21h AH=30h AL=idx 标记）→ 函数地址级确认 ✅；多段 far call 目标 + near/far jmp 自适应 ✅ |
 | M4.5 LLM 层 | P2 trace 摘要 + P3 佐证推理槽（GLM-4-Flash 试验版，规则降级）✅ |
-| M4 问答 | RAG 问答 + 证据定位 + 反问卡片（M4 后续） |
-| M5 差分 | OpenWatcom 重编译对比回路 ✅（diff_loop） |
+| M4 问答 | RAG 问答（BM25-lite 证据检索 + `[E编号]` 定位引用）+ 歧义反问卡片 ✅ |
+| M5 差分 | OpenWatcom 重编译对比回路 ✅（diff_loop）；P4 LLM 伪代码→还原 C 自动闭环 ✅ |
+| M6 行为还原 | P6 静态+动态合流 → 贪吃蛇 sim 1.0 ✅；P7 data 段数组+退出码消歧 → CLRS 排序+查找 sim 1.0 ✅（真算法还原）；阶段评估协议 v1.0 ✅ |
+| P8 开源语料 | D/S 六样本采集（高 fork GPL 仓库，仅评测）+ gap G1–G14：**静态提取保真 91–98%，但 P4 生成空壳 → 1.0 是模式内过拟合** ✅ 已定位 |
+| P10 保底+逻辑 | Rerun Parity 保底验证器（真实输出逐字节+SHA256+退出码）+ QAS 四层逻辑评估 + 反事实一致性 + 类 S 端口/显存取证 + CTRG 抽取 ✅ 实现并验证（详见 `docs/P10_PARITY_QAS_IMPLEMENTATION.md`）|
+| P11 题目集+G13 | 6 样本 × 四层 × 8 题的 QAS 题目集（差分探针 + 原 exe 实证）+ G13 生成器：Ghidra 伪代码 → 可编译 C（编译率 90–96%，0.58–1.58 万行控制流）；parity 仍失败 → 语义还原是下一主线（详见 `docs/P11_QAS_G13_REPORT.md`）|
+
+### 评估协议
+
+- **阶段评估 v1.0**：`docs/EVALUATION_PROTOCOL.md` —— 样例选取标准 + 14 维矩阵 + 黑盒行为判定 +
+  证据链断裂点定位 + 诚实边界。首份报告 `docs/CLRS_ALGO_EVALUATION.md`（CLRS 插入排序+二分查找联合）：
+  协议成功区分出与贪吃蛇不同的失败模式——静态证据充分但卡在生成层，据此实施 P7（数组算法还原）后 CLRS sim 0.5→1.0，并在变体样例上验证通用性。
 
 ### M4/M4.5 关键机制
 

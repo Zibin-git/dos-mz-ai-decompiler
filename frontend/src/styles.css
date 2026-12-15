@@ -54,3 +54,29 @@ h1 .sub { font-size: 12px; color: var(--muted); font-weight: 400; margin-left: 8
 .llm-block .mode-rule, .llm-block .mode-error { background: rgba(216,163,83,.15);
   color: #d8a353; }
 .llm-block p { margin: 6px 0 0; font-size: 13px; line-height: 1.6; white-space: pre-wrap; }
+
+.qa-panel { margin-top: 16px; background: var(--card); border: 1px solid var(--border);
+  border-radius: 12px; padding: 10px 14px; }
+.qa-panel h3 { font-size: 13px; font-weight: 500; color: var(--muted); margin: 4px 0 10px; }
+.qa-input { display: flex; gap: 8px; }
+.qa-input input { flex: 1; background: var(--bg); color: var(--fg); border: 1px solid var(--border);
+  border-radius: 8px; padding: 8px 10px; font-size: 13px; }
+.qa-input button { background: #2f6fed; color: #fff; border: 0; border-radius: 8px;
+  padding: 8px 16px; font-size: 13px; cursor: pointer; }
+.qa-input button:disabled { opacity: .45; cursor: default; }
+.qa-result { margin-top: 12px; }
+.qa-answer p { font-size: 13px; line-height: 1.7; white-space: pre-wrap; }
+.qa-answer .mode, .qa-result .mode { font-size: 11px; border-radius: 6px; padding: 1px 6px;
+  background: rgba(63,185,111,.15); color: var(--ok); }
+.qa-citations, .qa-cards { margin-top: 10px; border-top: 1px solid var(--border); padding-top: 8px; }
+.qa-citations b, .qa-cards b { font-size: 12px; color: var(--muted); }
+.citation { margin-top: 4px; }
+.cite-id { background: none; border: none; color: #58a6ff; font-size: 12px; cursor: pointer;
+  text-align: left; padding: 2px 0; }
+.cite-text { margin: 4px 0 8px; padding: 8px; background: var(--bg); border: 1px solid var(--border);
+  border-radius: 6px; font-size: 11px; white-space: pre-wrap; color: var(--muted); }
+.qcard { margin-top: 6px; padding: 8px 10px; background: var(--bg); border: 1px solid var(--border);
+  border-radius: 8px; font-size: 12px; }
+.qcard .qcard-kind { color: #d29922; margin-right: 8px; }
+.qcard .qcard-loc { color: var(--muted); font-size: 11px; }
+.qcard p { margin: 4px 0 0; line-height: 1.6; }

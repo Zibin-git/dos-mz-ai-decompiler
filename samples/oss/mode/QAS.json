@@ -1,0 +1,477 @@
+{
+  "sample": "mode",
+  "category": "S",
+  "capability": "硬件 I/O（视频/串口/并口端口与 BIOS）",
+  "exe": "samples/oss/mode/bin/mode.exe",
+  "generated_by": "tools/qas_suite.py",
+  "ground_truth": "原程序源码 + 原 exe 受控实证 (绝不含 recon)",
+  "questions": [
+    {
+      "id": "mode-L1-01",
+      "layer": "L1",
+      "prompt": "无参数或 /STA 时程序做什么？",
+      "probe": "has",
+      "args": [
+        "/STA"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:mode.c:40",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L1-02",
+      "layer": "L1",
+      "prompt": "无效打印机端口号退出码是多少？",
+      "probe": "exit_after",
+      "args": [
+        "Invalid printer port number"
+      ],
+      "expect": 1,
+      "check": "num",
+      "evidence": "src:mode.c:84",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L1-03",
+      "layer": "L1",
+      "prompt": "LPT 端口号合法范围是多少（1-4）？",
+      "probe": "has",
+      "args": [
+        "args\\[0\\]\\s*<\\s*'1'"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:mode.c:81",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L1-04",
+      "layer": "L1",
+      "prompt": "程序使用的 BIOS 中断集合是什么？",
+      "probe": "ints",
+      "args": [],
+      "expect": [
+        16,
+        20,
+        22,
+        23,
+        33,
+        47
+      ],
+      "check": "set",
+      "evidence": "src:modecon.c",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L1-05",
+      "layer": "L1",
+      "prompt": "视频模式切换使用哪个 BIOS 中断（十进制）？",
+      "probe": "ints_of",
+      "args": [
+        "0x10|setmode|video"
+      ],
+      "expect": [
+        16
+      ],
+      "check": "set",
+      "evidence": "src:modecon.c:179",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L1-06",
+      "layer": "L1",
+      "prompt": "串口配置使用哪个 BIOS 中断（十进制）？",
+      "probe": "ints_of",
+      "args": [
+        "0x14|serial"
+      ],
+      "expect": [
+        20
+      ],
+      "check": "set",
+      "evidence": "src:modeser.c",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L1-07",
+      "layer": "L1",
+      "prompt": "CRTC 探测用什么端口基址？",
+      "probe": "has",
+      "args": [
+        "testCRTC\\s*\\(\\s*0x3b4|testCRTC\\s*\\(\\s*0x3d4"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:modecon.c:392",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L1-08",
+      "layer": "L1",
+      "prompt": "程序存在哪些退出码？",
+      "probe": "exit_codes",
+      "args": [],
+      "expect": [
+        1
+      ],
+      "check": "set",
+      "evidence": "src:mode.c",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L2-01",
+      "layer": "L2",
+      "prompt": "输出串口状态标题使用什么字符串？",
+      "probe": "has_string",
+      "args": [
+        "*** SERIAL PORT"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:modeser.c",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L2-02",
+      "layer": "L2",
+      "prompt": "无效语法时输出什么提示？",
+      "probe": "has_string",
+      "args": [
+        "Unknown device or syntax error"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:mode.c:145",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L2-03",
+      "layer": "L2",
+      "prompt": "是否输出内部错误码？",
+      "probe": "has_string",
+      "args": [
+        "Internal error"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:mode.c:138",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L2-04",
+      "layer": "L2",
+      "prompt": "是否支持 LPT 重定向到 COM？",
+      "probe": "has",
+      "args": [
+        "lpt1:=com1:|redirect"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:mode.c",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L2-05",
+      "layer": "L2",
+      "prompt": "程序是否写视频显存？",
+      "probe": "vram",
+      "args": [],
+      "expect": "A000",
+      "check": "exact",
+      "evidence": "src:modevga.c",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L2-06",
+      "layer": "L2",
+      "prompt": "视频模式设置走 int 10h 的哪个功能？",
+      "probe": "has",
+      "args": [
+        "ah\\s*=\\s*0x00|0x0f"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:modecon.c",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L2-07",
+      "layer": "L2",
+      "prompt": "程序是否读取键盘中断（0x16）？",
+      "probe": "ints",
+      "args": [],
+      "expect": [
+        16,
+        20,
+        22,
+        23,
+        33,
+        47
+      ],
+      "check": "set",
+      "evidence": "src:modecon.c",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L2-08",
+      "layer": "L2",
+      "prompt": "无效参数是否统一 exit(1)？",
+      "probe": "has",
+      "args": [
+        "exit\\s*\\(\\s*1\\s*\\)"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:mode.c",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L3-01",
+      "layer": "L3",
+      "prompt": "是否先探测 CRTC 再设置模式？",
+      "probe": "order",
+      "args": [
+        "testCRTC",
+        "int86\\s*\\(\\s*0x10"
+      ],
+      "expect": false,
+      "check": "bool",
+      "evidence": "src:modecon.c:392",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L3-02",
+      "layer": "L3",
+      "prompt": "串口状态查询与设置是否走同一 int 14h 路径？",
+      "probe": "has",
+      "args": [
+        "int86\\s*\\(\\s*0x14"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:modeser.c",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L3-03",
+      "layer": "L3",
+      "prompt": "打印机状态查询是否用 int 17h？",
+      "probe": "ints",
+      "args": [],
+      "expect": [
+        16,
+        20,
+        22,
+        23,
+        33,
+        47
+      ],
+      "check": "set",
+      "evidence": "src:modepar.c",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L3-04",
+      "layer": "L3",
+      "prompt": "程序是否同时操作视频与串口/并口？",
+      "probe": "ints",
+      "args": [],
+      "expect": [
+        16,
+        20,
+        22,
+        23,
+        33,
+        47
+      ],
+      "check": "set",
+      "evidence": "src:mode.c",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L3-05",
+      "layer": "L3",
+      "prompt": "是否为 CON 模式设置颜色/行列（BW/CO）？",
+      "probe": "has",
+      "args": [
+        "BW40|CO40|BW80|CO80"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:mode.c:17",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L3-06",
+      "layer": "L3",
+      "prompt": "是否处理代码页设置（CP PREP）？",
+      "probe": "has",
+      "args": [
+        "CP\\s*PREP|codepage"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:modecp.c",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L3-07",
+      "layer": "L3",
+      "prompt": "是否检测两块活动 CRTC（单色+彩色）？",
+      "probe": "has",
+      "args": [
+        "testCRTC\\s*\\(\\s*0x3b4\\)\\s*&&\\s*testCRTC\\s*\\(\\s*0x3d4\\)"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:modecon.c:392",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L3-08",
+      "layer": "L3",
+      "prompt": "程序是否涉及显存 A000 段？",
+      "probe": "vram",
+      "args": [],
+      "expect": "A000",
+      "check": "exact",
+      "evidence": "src:modevga.c",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L4-01",
+      "layer": "L4",
+      "prompt": "无效打印机端口的退出码是多少？",
+      "probe": "exit_after",
+      "args": [
+        "Invalid printer port number"
+      ],
+      "expect": 1,
+      "check": "num",
+      "evidence": "src:mode.c:84",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L4-02",
+      "layer": "L4",
+      "prompt": "程序用到的中断号集合是什么？",
+      "probe": "ints",
+      "args": [],
+      "expect": [
+        16,
+        20,
+        22,
+        23,
+        33,
+        47
+      ],
+      "check": "set",
+      "evidence": "src:mode.c",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L4-03",
+      "layer": "L4",
+      "prompt": "程序用到的 DOS 功能号集合是什么？",
+      "probe": "int21_ah",
+      "args": [],
+      "expect": [
+        0,
+        2,
+        15,
+        18,
+        63
+      ],
+      "check": "set",
+      "evidence": "src:mode.c",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L4-04",
+      "layer": "L4",
+      "prompt": "程序存在哪些退出码？",
+      "probe": "exit_codes",
+      "args": [],
+      "expect": [
+        1
+      ],
+      "check": "set",
+      "evidence": "src:mode.c",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L4-05",
+      "layer": "L4",
+      "prompt": "是否输出串口状态标题？",
+      "probe": "has_string",
+      "args": [
+        "SERIAL PORT"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:modeser.c:42",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L4-06",
+      "layer": "L4",
+      "prompt": "是否有「未知设备/语法错误」提示？",
+      "probe": "has_string",
+      "args": [
+        "Unknown device"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:mode.c:145",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L4-07",
+      "layer": "L4",
+      "prompt": "是否使用 0x3B4/0x3D4 两个 CRTC 基址？",
+      "probe": "has",
+      "args": [
+        "0x3b4"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:modecon.c",
+      "source_derived": true
+    },
+    {
+      "id": "mode-L4-08",
+      "layer": "L4",
+      "prompt": "CON 模式支持哪些行列/颜色关键字？",
+      "probe": "has",
+      "args": [
+        "BW40"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:mode.c:17",
+      "source_derived": true
+    },
+    {
+      "id": "mode-DYN-default",
+      "layer": "DYN",
+      "prompt": "场景「default」下原 exe 的真实退出码是多少？",
+      "probe": "dyn_exit",
+      "args": [
+        "default"
+      ],
+      "expect": 0,
+      "check": "num",
+      "evidence": "exe:mode-status",
+      "source_derived": false,
+      "dynamic_verified": true
+    }
+  ],
+  "build_problems": [],
+  "evidence_runs": {
+    "default": {
+      "exit_code": 0,
+      "out_len": 757
+    }
+  }
+}

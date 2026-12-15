@@ -1,0 +1,19 @@
+{
+  "category": "S",
+  "capability": "UI功能（全屏TUI/菜单/鼠标/显存）",
+  "upstream": "boeckmann/edit(官方0.9c release)",
+  "fork": null,
+  "commit": "v0.9c",
+  "lang": "C",
+  "exe": "bin/edit.exe",
+  "licensed": "GPL-2",
+  "build": "官方 Borland 二进制，UPX 压缩(packed_hint)",
+  "exe_sha256": "e972ca9f5b25e97e2959057809a1f640123649c3da76971ec829ced6cbbe1ced",
+  "exe_size": 93721,
+  "reloc": 1,
+  "packed": true,
+  "static_functions": 1689,
+  "static_strings": 245,
+  "static_int21": 41,
+  "unpacked_from_upx": true
+}

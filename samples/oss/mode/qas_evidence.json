@@ -1,0 +1,15 @@
+{
+  "sample": "mode",
+  "exe": "samples/oss/mode/bin/mode.exe",
+  "runs": {
+    "default": {
+      "id": "exe:mode-status",
+      "cmd": "prog.exe > out.txt",
+      "exit_code": 0,
+      "out_len": 757,
+      "sha256": "18e44ef5c6218098ffedbd965706b47270e93701f39dc155320d0483d8d84f9a",
+      "first_line": "*** SERIAL PORT 1 STATUS ***\r",
+      "out_text_head": "*** SERIAL PORT 1 STATUS ***\r\r\nPort status: [ xmit-shift-empty xmit-hold-empty delta-CD RI-trail delta-DSR delta-CTS ]\r\r\n*** SERIAL PORT 2 STATUS ***\r\r\nPort status: [ xmit-shift-empty xmit-hold-empty delta-CD RI-trail delta-DSR delta-CTS ]\r\r\n*** PRINTER PORT 1 STATUS ***\r\r\nPort status: [  ]\r\r\n*** VIRTUAL PRINTER PORT 2 INFORMATION ***\r\r\nFree for redirection to serial ports.\r\r\n*** VIRTUAL PRINTER PORT 3 INFORMATION ***\r\r\nFree for redirection to serial ports.\r\r\n*** VIRTUAL PRINTER PORT 4 INFORMATION ***\r\r\nFree for redirection to serial ports.\r\r\n*** CONSOLE STATUS ***\r\r\nScreen size: 80 columns, 25 rows, mode 3, font height 16.\r\r\nSwitchar is '/'. Numlock is off. Scrolllock is off. Capslock is off.\r\r\nCON codepage support (FreeDOS DISPLAY) not loaded.\r\n"
+    }
+  }
+}

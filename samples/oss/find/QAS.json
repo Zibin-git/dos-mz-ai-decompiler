@@ -1,0 +1,578 @@
+{
+  "sample": "find",
+  "category": "D",
+  "capability": "文本搜索（stdin/文件，退出码语义）",
+  "exe": "samples/oss/find/bin/find.exe",
+  "generated_by": "tools/qas_suite.py",
+  "ground_truth": "原程序源码 + 原 exe 受控实证 (绝不含 recon)",
+  "questions": [
+    {
+      "id": "find-L1-01",
+      "layer": "L1",
+      "prompt": "未知开关导致语法错误时程序退出码是多少？",
+      "probe": "exit_after",
+      "args": [
+        "default:\\s*usage\\s*\\(cat\\)"
+      ],
+      "expect": 2,
+      "check": "num",
+      "evidence": "src:find.c:130",
+      "source_derived": true
+    },
+    {
+      "id": "find-L1-02",
+      "layer": "L1",
+      "prompt": "缺少搜索字符串时退出码是多少？",
+      "probe": "exit_after",
+      "args": [
+        "c\\s*>=\\s*argc"
+      ],
+      "expect": 1,
+      "check": "num",
+      "evidence": "src:find.c:145",
+      "source_derived": true
+    },
+    {
+      "id": "find-L1-03",
+      "layer": "L1",
+      "prompt": "是否支持忽略大小写开关 /I？",
+      "probe": "commands",
+      "args": [],
+      "expect": [
+        "a",
+        "b",
+        "c",
+        "d",
+        "f",
+        "i",
+        "n",
+        "o",
+        "p",
+        "r",
+        "s",
+        "t",
+        "u",
+        "v",
+        "x"
+      ],
+      "check": "set",
+      "evidence": "src:find.c:100",
+      "source_derived": true
+    },
+    {
+      "id": "find-L1-04",
+      "layer": "L1",
+      "prompt": "是否支持只计数的 /C 开关？",
+      "probe": "commands",
+      "args": [],
+      "expect": [
+        "a",
+        "b",
+        "c",
+        "d",
+        "f",
+        "i",
+        "n",
+        "o",
+        "p",
+        "r",
+        "s",
+        "t",
+        "u",
+        "v",
+        "x"
+      ],
+      "check": "set",
+      "evidence": "src:find.c:90",
+      "source_derived": true
+    },
+    {
+      "id": "find-L1-05",
+      "layer": "L1",
+      "prompt": "是否支持显示行号的 /N 开关？",
+      "probe": "commands",
+      "args": [],
+      "expect": [
+        "a",
+        "b",
+        "c",
+        "d",
+        "f",
+        "i",
+        "n",
+        "o",
+        "p",
+        "r",
+        "s",
+        "t",
+        "u",
+        "v",
+        "x"
+      ],
+      "check": "set",
+      "evidence": "src:find.c:113",
+      "source_derived": true
+    },
+    {
+      "id": "find-L1-06",
+      "layer": "L1",
+      "prompt": "是否支持反向匹配的 /V 开关？",
+      "probe": "commands",
+      "args": [],
+      "expect": [
+        "a",
+        "b",
+        "c",
+        "d",
+        "f",
+        "i",
+        "n",
+        "o",
+        "p",
+        "r",
+        "s",
+        "t",
+        "u",
+        "v",
+        "x"
+      ],
+      "check": "set",
+      "evidence": "src:find.c:122",
+      "source_derived": true
+    },
+    {
+      "id": "find-L1-07",
+      "layer": "L1",
+      "prompt": "程序对命令行参数个数的检查有几处？",
+      "probe": "argc_guards",
+      "args": [],
+      "expect": [
+        "(argc-c",
+        "c>=argc"
+      ],
+      "check": "set",
+      "evidence": "src:find.c:105",
+      "source_derived": true
+    },
+    {
+      "id": "find-L1-08",
+      "layer": "L1",
+      "prompt": "程序存在哪些退出码？",
+      "probe": "exit_codes",
+      "args": [],
+      "expect": [
+        1,
+        2
+      ],
+      "check": "set",
+      "evidence": "src:find.c:130,145,277",
+      "source_derived": true
+    },
+    {
+      "id": "find-L2-01",
+      "layer": "L2",
+      "prompt": "打开文件使用哪个 DOS 功能号（十进制）？",
+      "probe": "count",
+      "args": [
+        "\\.h\\.ah\\s*=\\s*0x3d"
+      ],
+      "expect": 1,
+      "check": "num",
+      "evidence": "src:find_str.c",
+      "source_derived": true
+    },
+    {
+      "id": "find-L2-02",
+      "layer": "L2",
+      "prompt": "读取文件使用哪个 DOS 功能号（十进制）？",
+      "probe": "count",
+      "args": [
+        "\\.h\\.ah\\s*=\\s*0x3f"
+      ],
+      "expect": 1,
+      "check": "num",
+      "evidence": "src:find_str.c",
+      "source_derived": true
+    },
+    {
+      "id": "find-L2-03",
+      "layer": "L2",
+      "prompt": "关闭文件使用哪个 DOS 功能号（十进制）？",
+      "probe": "count",
+      "args": [
+        "\\.h\\.ah\\s*=\\s*0x3e"
+      ],
+      "expect": 1,
+      "check": "num",
+      "evidence": "src:find_str.c",
+      "source_derived": true
+    },
+    {
+      "id": "find-L2-04",
+      "layer": "L2",
+      "prompt": "写输出使用哪个 DOS 功能号（十进制）？",
+      "probe": "count",
+      "args": [
+        "\\.h\\.ah\\s*=\\s*0x40"
+      ],
+      "expect": 1,
+      "check": "num",
+      "evidence": "src:find_str.c",
+      "source_derived": true
+    },
+    {
+      "id": "find-L2-05",
+      "layer": "L2",
+      "prompt": "程序通过哪些 DOS 功能号完成文件/设备 I/O？",
+      "probe": "int21_ah",
+      "args": [],
+      "expect": [
+        2,
+        61,
+        62,
+        63,
+        64
+      ],
+      "check": "set",
+      "evidence": "src:find_str.c",
+      "source_derived": true
+    },
+    {
+      "id": "find-L2-06",
+      "layer": "L2",
+      "prompt": "是否定义了「无此文件」错误消息？",
+      "probe": "has_string",
+      "args": [
+        "No such file"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:find.c",
+      "source_derived": true
+    },
+    {
+      "id": "find-L2-07",
+      "layer": "L2",
+      "prompt": "是否定义了「无法打开文件」错误消息？",
+      "probe": "has_string",
+      "args": [
+        "Cannot open file"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:find.c",
+      "source_derived": true
+    },
+    {
+      "id": "find-L2-08",
+      "layer": "L2",
+      "prompt": "输出分隔行/文件名头是否来自程序字符串常量？",
+      "probe": "has_string",
+      "args": [
+        "----------------"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:find.c",
+      "source_derived": true
+    },
+    {
+      "id": "find-L3-01",
+      "layer": "L3",
+      "prompt": "开关解析是否发生在文件访问之前？",
+      "probe": "order",
+      "args": [
+        "case\\s+'[A-Za-z]'",
+        "\\.h\\.ah\\s*=\\s*0x3d"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:find.c:80",
+      "source_derived": true
+    },
+    {
+      "id": "find-L3-02",
+      "layer": "L3",
+      "prompt": "命中与未命中是否对应不同退出码？",
+      "probe": "exit_codes",
+      "args": [],
+      "expect": [
+        1,
+        2
+      ],
+      "check": "set",
+      "evidence": "src:find.c:277",
+      "source_derived": true
+    },
+    {
+      "id": "find-L3-03",
+      "layer": "L3",
+      "prompt": "程序是否涉及显存访问？",
+      "probe": "vram",
+      "args": [],
+      "expect": "none",
+      "check": "exact",
+      "evidence": "src:find.c",
+      "source_derived": true
+    },
+    {
+      "id": "find-L3-04",
+      "layer": "L3",
+      "prompt": "程序是否涉及端口 I/O？",
+      "probe": "ports",
+      "args": [],
+      "expect": [],
+      "check": "set",
+      "evidence": "src:find.c",
+      "source_derived": true
+    },
+    {
+      "id": "find-L3-05",
+      "layer": "L3",
+      "prompt": "是否用 int86 直接调 BIOS/DOS？",
+      "probe": "ints",
+      "args": [],
+      "expect": [],
+      "check": "set",
+      "evidence": "src:find.c",
+      "source_derived": true
+    },
+    {
+      "id": "find-L3-06",
+      "layer": "L3",
+      "prompt": "程序是否处理多文件（逐文件输出头）？",
+      "probe": "has_string",
+      "args": [
+        "----------------"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:find.c:240",
+      "source_derived": true
+    },
+    {
+      "id": "find-L3-07",
+      "layer": "L3",
+      "prompt": "是否支持 /I 与 /V 的组合（各自独立开关位）？",
+      "probe": "count",
+      "args": [
+        "ignore_case|invert_search"
+      ],
+      "expect": 14,
+      "check": "num",
+      "evidence": "src:find.c",
+      "source_derived": true
+    },
+    {
+      "id": "find-L3-08",
+      "layer": "L3",
+      "prompt": "搜索字符串是否来自 argv 而非内置常量？",
+      "probe": "has",
+      "args": [
+        "needle\\s*=\\s*argv"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:find.c:152",
+      "source_derived": true
+    },
+    {
+      "id": "find-L4-01",
+      "layer": "L4",
+      "prompt": "语法错误的退出码数值是多少？",
+      "probe": "exit_after",
+      "args": [
+        "default:\\s*usage\\s*\\(cat\\)"
+      ],
+      "expect": 2,
+      "check": "num",
+      "evidence": "src:find.c:130",
+      "source_derived": true
+    },
+    {
+      "id": "find-L4-02",
+      "layer": "L4",
+      "prompt": "缺少搜索串的退出码数值是多少？",
+      "probe": "exit_after",
+      "args": [
+        "c\\s*>=\\s*argc"
+      ],
+      "expect": 1,
+      "check": "num",
+      "evidence": "src:find.c:145",
+      "source_derived": true
+    },
+    {
+      "id": "find-L4-03",
+      "layer": "L4",
+      "prompt": "是否定义了「无此文件」错误消息？",
+      "probe": "has_string",
+      "args": [
+        "No such file"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:find.c",
+      "source_derived": true
+    },
+    {
+      "id": "find-L4-04",
+      "layer": "L4",
+      "prompt": "是否定义了「无法打开文件」错误消息？",
+      "probe": "has_string",
+      "args": [
+        "Cannot open file"
+      ],
+      "expect": true,
+      "check": "bool",
+      "evidence": "src:find.c",
+      "source_derived": true
+    },
+    {
+      "id": "find-L4-05",
+      "layer": "L4",
+      "prompt": "命令行参数检查条件有几条？",
+      "probe": "argc_guards",
+      "args": [],
+      "expect": [
+        "(argc-c",
+        "c>=argc"
+      ],
+      "check": "set",
+      "evidence": "src:find.c",
+      "source_derived": true
+    },
+    {
+      "id": "find-L4-06",
+      "layer": "L4",
+      "prompt": "程序中有多少个单字符开关分支？",
+      "probe": "commands",
+      "args": [],
+      "expect": [
+        "a",
+        "b",
+        "c",
+        "d",
+        "f",
+        "i",
+        "n",
+        "o",
+        "p",
+        "r",
+        "s",
+        "t",
+        "u",
+        "v",
+        "x"
+      ],
+      "check": "set",
+      "evidence": "src:find.c",
+      "source_derived": true
+    },
+    {
+      "id": "find-L4-07",
+      "layer": "L4",
+      "prompt": "文件 I/O 用到的 DOS 功能号集合是什么？",
+      "probe": "int21_ah",
+      "args": [],
+      "expect": [
+        2,
+        61,
+        62,
+        63,
+        64
+      ],
+      "check": "set",
+      "evidence": "src:find_str.c",
+      "source_derived": true
+    },
+    {
+      "id": "find-L4-08",
+      "layer": "L4",
+      "prompt": "程序共有多少处参数个数判断？",
+      "probe": "count",
+      "args": [
+        "argc"
+      ],
+      "expect": 5,
+      "check": "num",
+      "evidence": "src:find.c",
+      "source_derived": true
+    },
+    {
+      "id": "find-DYN-hit",
+      "layer": "DYN",
+      "prompt": "场景「hit」下原 exe 的真实退出码是多少？",
+      "probe": "dyn_exit",
+      "args": [
+        "hit"
+      ],
+      "expect": 0,
+      "check": "num",
+      "evidence": "exe:find-hit",
+      "source_derived": false,
+      "dynamic_verified": true
+    },
+    {
+      "id": "find-DYN-miss",
+      "layer": "DYN",
+      "prompt": "场景「miss」下原 exe 的真实退出码是多少？",
+      "probe": "dyn_exit",
+      "args": [
+        "miss"
+      ],
+      "expect": 1,
+      "check": "num",
+      "evidence": "exe:find-miss",
+      "source_derived": false,
+      "dynamic_verified": true
+    },
+    {
+      "id": "find-DYN-no_args",
+      "layer": "DYN",
+      "prompt": "场景「no_args」下原 exe 的真实退出码是多少？",
+      "probe": "dyn_exit",
+      "args": [
+        "no_args"
+      ],
+      "expect": 1,
+      "check": "num",
+      "evidence": "exe:find-noargs",
+      "source_derived": false,
+      "dynamic_verified": true
+    },
+    {
+      "id": "find-DYN-bad_switch",
+      "layer": "DYN",
+      "prompt": "场景「bad_switch」下原 exe 的真实退出码是多少？",
+      "probe": "dyn_exit",
+      "args": [
+        "bad_switch"
+      ],
+      "expect": 2,
+      "check": "num",
+      "evidence": "exe:find-badswitch",
+      "source_derived": false,
+      "dynamic_verified": true
+    }
+  ],
+  "build_problems": [],
+  "evidence_runs": {
+    "hit": {
+      "exit_code": 0,
+      "out_len": 57
+    },
+    "miss": {
+      "exit_code": 1,
+      "out_len": 27
+    },
+    "no_args": {
+      "exit_code": 1,
+      "out_len": 390
+    },
+    "bad_switch": {
+      "exit_code": 2,
+      "out_len": 390
+    }
+  }
+}

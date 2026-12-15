@@ -1,0 +1,34 @@
+mode\src\modevga.c(58): Warning! W131: No prototype found for function 'peek'
+mode\src\modevga.c(178): Warning! W131: No prototype found for function 'peekb'
+mode\src\modevga.c(307): Warning! W131: No prototype found for function 'disable'
+mode\src\modevga.c(308): Warning! W131: No prototype found for function 'outportb'
+mode\src\modevga.c(309): Warning! W131: No prototype found for function 'inportb'
+mode\src\modevga.c(317): Warning! W131: No prototype found for function 'enable'
+mode\src\modevga.c(57): Warning! W308: The function 'peek' without prototyped parameters called
+mode\src\modevga.c(57): Note! I2002: 'peek' defined in: mode\src\modevga.c(58)
+mode\src\modevga.c(57): Warning! W308: The function 'peek' without prototyped parameters called
+mode\src\modevga.c(57): Note! I2002: 'peek' defined in: mode\src\modevga.c(58)
+mode\src\modevga.c(78): Warning! W308: The function 'peek' without prototyped parameters called
+mode\src\modevga.c(78): Note! I2002: 'peek' defined in: mode\src\modevga.c(58)
+mode\src\modevga.c(78): Warning! W308: The function 'peek' without prototyped parameters called
+mode\src\modevga.c(78): Note! I2002: 'peek' defined in: mode\src\modevga.c(58)
+mode\src\modevga.c(178): Warning! W308: The function 'peekb' without prototyped parameters called
+mode\src\modevga.c(178): Note! I2002: 'peekb' defined in: mode\src\modevga.c(178)
+mode\src\modevga.c(285): Warning! W308: The function 'peekb' without prototyped parameters called
+mode\src\modevga.c(285): Note! I2002: 'peekb' defined in: mode\src\modevga.c(178)
+mode\src\modevga.c(308): Warning! W308: The function 'outportb' without prototyped parameters called
+mode\src\modevga.c(308): Note! I2002: 'outportb' defined in: mode\src\modevga.c(308)
+mode\src\modevga.c(309): Warning! W308: The function 'inportb' without prototyped parameters called
+mode\src\modevga.c(309): Note! I2002: 'inportb' defined in: mode\src\modevga.c(309)
+mode\src\modevga.c(310): Warning! W308: The function 'outportb' without prototyped parameters called
+mode\src\modevga.c(310): Note! I2002: 'outportb' defined in: mode\src\modevga.c(308)
+mode\src\modevga.c(312): Warning! W308: The function 'outportb' without prototyped parameters called
+mode\src\modevga.c(312): Note! I2002: 'outportb' defined in: mode\src\modevga.c(308)
+mode\src\modevga.c(313): Warning! W308: The function 'outportb' without prototyped parameters called
+mode\src\modevga.c(313): Note! I2002: 'outportb' defined in: mode\src\modevga.c(308)
+mode\src\modevga.c(314): Warning! W308: The function 'inportb' without prototyped parameters called
+mode\src\modevga.c(314): Note! I2002: 'inportb' defined in: mode\src\modevga.c(309)
+mode\src\modevga.c(315): Warning! W308: The function 'outportb' without prototyped parameters called
+mode\src\modevga.c(315): Note! I2002: 'outportb' defined in: mode\src\modevga.c(308)
+mode\src\modevga.c(316): Warning! W308: The function 'outportb' without prototyped parameters called
+mode\src\modevga.c(316): Note! I2002: 'outportb' defined in: mode\src\modevga.c(308)

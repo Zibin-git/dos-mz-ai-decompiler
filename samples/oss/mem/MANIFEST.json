@@ -1,0 +1,17 @@
+{
+  "category": "S",
+  "capability": "内存管理信息（BIOS/CMOS/EMS/XMS 探测）",
+  "upstream": "FDOS/mem",
+  "fork": 7,
+  "commit": "2b2c833",
+  "lang": "C",
+  "exe": "bin/mem.exe",
+  "licensed": "GPL-2",
+  "build": "本地 wcc -0 -ms 重建（mem.c+prf.c+kitten.c），非官方 UPX 产物",
+  "static_functions": 286,
+  "static_strings": 154,
+  "static_int21": 24,
+  "exe_sha256": "248b36b9e1faaae39c2b9d33d827558fc18456fa0dca8c7b80aeebe4a5c30812",
+  "exe_size": 22482,
+  "reloc": 4
+}
