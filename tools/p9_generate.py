@@ -55,6 +55,7 @@ typedef unsigned int   uint;
 typedef signed char    sbyte;
 typedef unsigned long  ulong;
 typedef double         longdouble;
+typedef unsigned long  uint3;   /* Ghidra 3 字节整型 (mem f_0361) */
 /* Ghidra 的间接调用对象: code 指针指向 "返回 long 的函数" —— 若声明为 void(*)(),
  * 形如 cVar = (*pcVar)() 的取值会报 E1052 (Expression has void type), 令整段函数
  * (含 entry / INT 21 包装函数) 被降级为桩 → recon 启动即空转 (P13/G23b). */
@@ -79,8 +80,14 @@ typedef long (*code)();
 /* Ghidra 端口伪函数 → 16 位端口 I/O (语义保留) */
 #define out(port, val) outp((port), (val))
 #define in(port) inp((port))
-/* Ghidra 软中断内建: 仅保留可编译性, 真实中断号/寄存器语义未还原 (P9-L4 待补) */
-static long swi() { return 0; }
+/* Ghidra 软中断内建: 原 `static long swi(){return 0;}` 使 `(code *)swi(0x21)`
+ * 得到 0, 随后 `(*pcVar)()` 解引用 0 并调用 → DOSBox 报 "Illegal Unhandled
+ * Interrupt Called 6" 挂起 (find recon 实测). 改为返回 "占位函数指针变量" 的
+ * 地址: `(code *)swi(n)` 仍是合法 `code *`, `(*pcVar)()` 调到占位函数安全返回 0;
+ * 同时保留伪代码里的 `swi(0x21)` 文本, 静态探针仍能识别中断号 (P9-L4). */
+static long __dos_swi_stub(void) { return 0; }
+static code __dos_swi_ptr = __dos_swi_stub;
+#define swi(n) (&__dos_swi_ptr)
 """
 
 
@@ -97,25 +104,27 @@ def normalize(pc: str) -> str:
     # undefined 系列
     pc = re.sub(r"\bundefined([124]?)\b", lambda m: {"" : "undefined", "1": "undefined1",
                                                      "2": "undefined2", "4": "undefined4"}[m.group(1)], pc)
-    # Ghidra 的字节字段写入: local_8._0_1_ = expr;  → 按字节偏移写回 (WATCOM 不支持 ._0_1_ 语法)
-    pc = BYTE_FIELD_RE.sub(_byte_field_assign, pc)
+    # Ghidra 的字节字段访问: x._<off>_<width>_ (读写皆是)  → 按字节偏移的指针解引用
+    pc = BYTE_FIELD_RE.sub(_byte_field, pc)
     return pc
 
 
-BYTE_FIELD_RE = re.compile(r"(\b[A-Za-z_]\w*)\._(\d+)_(\d+)_\s*=\s*([^;]+);")
+BYTE_FIELD_RE = re.compile(r"\b([A-Za-z_]\w*)\._(\d+)_(\d+)_")
 
 
-def _byte_field_assign(m: "re.Match") -> str:
-    """Ghidra `x._<off>_<width>_ = expr;` → 等价的字节偏移写入.
+def _byte_field(m: "re.Match") -> str:
+    """Ghidra `x._<off>_<width>_` → 等价的字节偏移左值.
 
-    WATCOM C89 没有结构字段式字节访问; 这类语句出现在 INT 21 包装函数里
-    (如 find 的 f_09c5: local_8._0_1_ = ...), 若不转换, 整个函数 E1032 被桩化.
+    WATCOM C89 没有结构字段式字节访问; 这类写法出现在 INT 21 包装等函数里
+    (find f_09c5 的 local_8._0_1_ 写、edlin f_2b02 的 local_14._2_2_ 读),
+    若不转换, 整个函数 E1032 被桩化. 读/写统一替换成解引用左值:
+      x._0_1_ = v  →  (*((undefined1 *)((char *)&x + 0))) = v
+      x._2_2_ == 0 →  (*((undefined2 *)((char *)&x + 2))) == 0
     """
-    var, off, width, expr = m.group(1), int(m.group(2)), int(m.group(3)), m.group(4).strip()
+    var, off, width = m.group(1), int(m.group(2)), int(m.group(3))
     if width not in (1, 2, 4):
         return m.group(0)
-    w = f"undefined{width}"
-    return f"*({w} *)((char *)&{var} + {off}) = {expr};"
+    return f"(*((undefined{width} *)((char *)&{var} + {off})))"
 
 
 def fix_stack_alias(body: str) -> str:
@@ -315,6 +324,123 @@ def detect_pointer_globals(functions: list[dict], extra_globals: list[str]) -> s
     derefs = set(re.findall(r"\*\s*(g_[0-9a-fA-F]+)\b", body))
     assign_ptr = set(re.findall(r"\b(g_[0-9a-fA-F]+)\s*=\s*\(?[a-zA-Z_]\w*\s*\*\)", body))
     return (subs | derefs | assign_ptr) & set(extra_globals)
+
+
+def _pointer_param_cast(prm: str) -> str | None:
+    """形参声明 → 指针强转类型 (非指针返回 None). 例: 'undefined2 *param_1' → 'undefined2 *'."""
+    prm = prm.strip()
+    if not prm or prm in ("void", "..."):
+        return None
+    if "[" in prm:                                # 数组形参实为一级指针
+        base = prm[:prm.index("[")].strip()
+        return re.sub(r"\s+", " ", base) + " *"
+    m = re.match(r"^(.*?)([A-Za-z_]\w*)\s*$", prm)
+    if not m:
+        return None
+    base = m.group(1).strip()
+    if "*" not in base:
+        return None
+    return re.sub(r"\s+", " ", base)
+
+
+def _split_top_args(inner: str) -> list[str]:
+    out, cur, depth, quote, i = [], "", 0, None, 0
+    while i < len(inner):
+        ch = inner[i]
+        if quote:
+            cur += ch
+            if ch == "\\" and i + 1 < len(inner):
+                cur += inner[i + 1]
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+            cur += ch
+        elif ch in "([{":
+            depth += 1
+            cur += ch
+        elif ch in ")]}":
+            depth -= 1
+            cur += ch
+        elif ch == "," and depth == 0:
+            out.append(cur)
+            cur = ""
+        else:
+            cur += ch
+        i += 1
+    if cur.strip() or out:
+        out.append(cur)
+    return out
+
+
+def cast_pointer_args(functions: list[dict]) -> int:
+    """调用实参→指针形参处补显式强转, 修 E1176 (pointer type mismatch).
+
+    Ghidra 原型传播给出的形参常是 `undefined2 *`, 而实参是 `undefined1 *`
+    (如 mem f_2b88 调 f_36ff(local_a)), WATCOM 严格检查直接报 E1176 →
+    函数被桩化. C 里任意对象指针可显式转为任意对象指针, 所以按被调方**已声明**的
+    指针形参给实参加 `(T)(arg)` 即可编译闭合, 不改控制流.
+    """
+    sigs: dict[str, list[str | None]] = {}
+    for f in functions:
+        if f.get("loose"):
+            continue
+        params = split_params(f.get("params", ""))
+        if params:
+            sigs[f["name"]] = [_pointer_param_cast(p) for p in params]
+    pat = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+    changed = 0
+    for f in functions:
+        body = f["body"]
+        sig = None
+        out, last, i = [], 0, 0
+        L = len(body)
+        while True:
+            m = pat.search(body, i)
+            if not m:
+                break
+            cand = sigs.get(m.group(1))
+            if not cand or not any(cand):
+                i = m.end()
+                continue
+            j, depth, quote = m.end(), 1, None
+            while j < L and depth:
+                ch = body[j]
+                if quote:
+                    if ch == "\\" and j + 1 < L:
+                        j += 2
+                        continue
+                    if ch == quote:
+                        quote = None
+                elif ch in "\"'":
+                    quote = ch
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                j += 1
+            if depth != 0:
+                break
+            inner = body[m.end():j - 1]
+            args = _split_top_args(inner)
+            if len(args) == len(cand) and inner.strip():
+                new = []
+                for a, t in zip(args, cand):
+                    if t and a.strip():
+                        new.append(f"({t})({a.strip()})")
+                        changed += 1
+                    else:
+                        new.append(a)
+                out.append(body[last:m.end()])
+                out.append(",".join(new) + ")")
+                last = j
+            i = j
+        if out:
+            out.append(body[last:])
+            f["body"] = "".join(out)
+    return changed
 
 
 def emit_c(functions: list[dict], order: list[str], smap: dict[str, str],
@@ -776,7 +902,8 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
           seg_layout: str | None = None, entry_from_jmp: bool = False,
           prune: bool = False, blocks_out: str | None = None,
           budget_lines: int = 2000, drop_data_funcs: bool = False,
-          main_entry: str | None = None, prune_root: str | None = None) -> dict:
+          main_entry: str | None = None, prune_root: str | None = None,
+          int21_json: str | None = None) -> dict:
     export = json.loads(Path(ghidra_json).read_text(encoding="utf-8"))
     raw = split_functions(export)
     smap = symbol_map(export.get("functions", []))
@@ -807,10 +934,12 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
     allbody = "\n".join(f["body"] for f in functions)
     ram_globals = set(re.findall(r"\biRam[0-9a-fA-F]+\b", allbody))
     unk_globals = set(re.findall(r"\bu_[0-9a-fA-F]{3,}\b", allbody))
-    # P13/G23b: Ghidra 的栈指针伪符号 register0x00000010 出现在地址算术里
-    # (如 (int)register0x00000010 + -6), 未声明会 E1011 桩化整个函数.
+    # P13/G23b: Ghidra 的 RAM/寄存器伪符号出现在地址算术或读值里
+    # (register0x00000010 栈指针; uRam0000005e 用户内存; cRam000ffffe 代码内存),
+    # 未声明会 E1011 桩化整个函数.
+    ram_syms = set(re.findall(r"\b[A-Za-z]{1,4}Ram[0-9a-fA-F]+\b", allbody))
     reg_globals = set(re.findall(r"\bregister0x[0-9a-fA-F]+\b", allbody))
-    extra_globals = sorted(set(extra_globals) | ram_globals | unk_globals | reg_globals)
+    extra_globals = sorted(set(extra_globals) | ram_globals | unk_globals | reg_globals | ram_syms)
 
     order = call_graph({f["name"]: f["body"] for f in functions})
     # main 入口: 优先 entry
@@ -864,6 +993,8 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
     root_info["chosen_main"] = main_sym
     # G23: 被当指针用的 DAT 全局声明为指针型 (裁剪后只分析存活函数).
     ptr_globals = detect_pointer_globals(functions, extra_globals)
+    # P13: 指针实参→指针形参处的类型不匹配 (E1176) 用显式强转修掉, 不桩化函数.
+    arg_casts = cast_pointer_args(functions)
 
     stubbed: set[str] = set()
     out_path = Path(out_c)
@@ -958,7 +1089,7 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
             "pruned": {"count": len(pruned), "names": pruned[:200]},
             "note": "块号 = 段表索引; 段名 B<id>_TEXT 由 --seg-layout 决定, 纯二进制证据",
         }, ensure_ascii=False, indent=2), encoding="utf-8")
-    return {
+    result = {
         "ghidra": str(ghidra_json), "recon_c": str(out_path),
         "functions_total": len(export.get("functions", [])),
         "functions_translated": len(functions), "skipped": len(skipped),
@@ -972,6 +1103,7 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         "dropped_data_funcs": len(dropped_data),
         "stubbed": sorted(stubbed), "stub_count": len(stubbed),
         "pointer_globals": sorted(ptr_globals),
+        "pointer_arg_casts": arg_casts,
         "loose_params": sorted(f["name"] for f in functions if f.get("loose")),
         "compiled_body_ratio": round((len(functions) - len(stubbed)) / max(1, len(functions)), 4),
         "body_lines_total": total_lines,
@@ -980,6 +1112,26 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         "errors_tail": [e for e in r["errors"][:10]],
         "boundary": "保留控制流的可编译近似 C; 未做类型/寄存器语义还原, parity 不保证.",
     }
+    # P13/G20: 机器码级 INT 21 语义恢复结果并进报告 (按 recon 符号归属, 只统计存活函数)
+    if int21_json:
+        d = json.loads(Path(int21_json).read_text(encoding="utf-8"))
+        live = {f["name"] for f in functions}
+        fs = {}
+        for fn, v in (d.get("function_summary") or {}).items():
+            sym = v.get("recon_symbol") or fn
+            if sym in live:
+                fs[sym] = {k: v.get(k) for k in
+                           ("ah_hex", "kinds", "names", "strings", "exit_codes",
+                            "sites", "attribution")}
+        result["dos_int21"] = {
+            "source": str(int21_json),
+            "sites_total": d.get("sites_total"),
+            "ah_set": d.get("ah_set"),
+            "by_kind": d.get("by_kind"),
+            "strings_resolved": d.get("strings_resolved"),
+            "functions": fs,
+        }
+    return result
 
 
 def main():
@@ -998,12 +1150,14 @@ def main():
                     help="丢弃落在数据段里的假函数 (Ghidra 把字符串当指令, edit 实测 328 个)")
     ap.add_argument("--main-entry", help="main_entry.json (G29 CRT 签名锁定的 user main 作 prune 根)")
     ap.add_argument("--prune-root", help="显式指定裁剪根 (C 符号 f_xxxx 或 Ghidra 原名 FUN_xxxx)")
+    ap.add_argument("--int21-json", help="int21_recover.py 产出的 JSON (G20: 并入报告 dos_int21)")
     args = ap.parse_args()
     rep = build(args.ghidra, args.out, args.rounds, seg_layout=args.seg_layout,
                 entry_from_jmp=args.entry_from_jmp, prune=args.prune,
                 blocks_out=args.blocks_out, budget_lines=args.budget_lines,
                 drop_data_funcs=args.drop_data_funcs,
-                main_entry=args.main_entry, prune_root=args.prune_root)
+                main_entry=args.main_entry, prune_root=args.prune_root,
+                int21_json=args.int21_json)
     print(json.dumps(rep, ensure_ascii=False, indent=2)[:4000])
     if args.report:
         Path(args.report).write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding="utf-8")

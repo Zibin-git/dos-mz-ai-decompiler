@@ -257,3 +257,58 @@ L6 Verify（wcc 编译闭环 + 语句级回退桩）→ L7 Evaluate。
 - 未闭合边界：G20 参数伪寄存器（L4 不可满分）、G23 的 CRT 段初始化与显存 parity（类 S 弱可观测）。
 
 
+
+---
+
+## 9. P13 语义恢复（本地分支 `feat/p13-semantic-recovery`，未推送）
+
+### 9.1 P13-step1（commit `04d4b91`）—— 伪代码语法修复，编译存活率归零桩
+- 修 4 类 WATCOM C89 编译失败（`code*` 返回 void E1052 / 字节字段 `x._0_1_` 读写 E1032 /
+  栈别名 `_puStack_x` E1011 / `register0x...` 与 `iRam/uRam/cRam` 未声明 E1011）；
+  另补指针实参→指针形参的显式强转（E1176，5 样本仅 1 处，mem f_2b88）。
+- 结果：find/xcopy/mem/mode/edlin **stub 全 0**，compiled_body_ratio 1.0；
+  `tests/test_p13_g23b.py` 8 条。
+
+### 9.2 P13-step2（G20）—— 机器码级 INT 21 语义恢复
+- `tools/int21_recover.py`：不读源码/伪代码，直接扫 MZ 镜像 `CD 21`，同基本块向前
+  48B 回看 `B4 imm8`(AH)/`B8 imm16`(AX)/`B0 imm8`(AL)/`BA imm16`(DX)/`B9 imm16`(CX)，
+  按 DX 解析 `$`(DOS 09h)/NUL(C 串)/CX 定长字面量；输出 `sites[]` + `function_summary`
+  （按 recon 符号 `f_xxxx` 汇总 AH/kinds/names/strings/exit_codes）。
+- **归属修正**：导出里的 `size` 是 `getBody().getNumAddresses()`（体内指令地址数）而非
+  连续字节长度，不能拿 `entry+size` 当区间；改为优先用导出 `int21_static` 的
+  `getFunctionContaining` 归属，其余按“最近前驱函数入口”分区（与 Ghidra 归属 137/138 一致）。
+- **边界修正**：回看不再把 0x70–0x7F 当基本块边界——它们常是上一条 MOV 立即数字节
+  （如 `b4 09 ba 70 00`），会漏掉 MOV AH；在 5 样本上 AH 恢复集合不变，合成用例修复。
+- **5 样本实测**（D:/tmp/p13_*/int21.json）：
+
+| 样本 | 位点 | AH 已知 | 字符串 | 归属 | Ghidra oracle AH 一致 |
+|---|---|---|---|---|---|
+| find | 36 | 34 | 2 | 36/36 | 24/24 |
+| mem | 26 | 24 | 2 | 26/26 | 15/15 |
+| mode | 29 | 28 | 2 | 29/29 | 21/21 |
+| edlin | 31 | 29 | 2 | 31/31 | 19/19 |
+| xcopy | 50 | 47 | 2 | 50/50 | 30/30 |
+
+  注：oracle 只统计导出 `int21_static` 中 AH 非空的位点；我们额外恢复了 10–18 个 oracle
+  未解析位点，且无一与 oracle 冲突。find `trace_check`：动态 INT21 400 次，动态 AH 集合
+  `{0x2,0x30,0x4a,0x4b,0x4c,0x63,0x66}`，静态覆盖 `0x30/0x4a/0x4c/0x63/0x66`；
+  未覆盖 `0x2`(逐字符输出，经函数指针 `[0x2b6]` 间接调用) 与 `0x4b`(DOSBox 装载侧)。
+- **接入 recon**：`p9_generate.py --int21-json` 把函数级语义并入 `report.json.dos_int21`；
+  PRELUDE 的 `swi` 原为 `return 0`，使 `(code *)swi(0x21)` 得 0、`(*pcVar)()` 解引用
+  并调用 → DOSBox 报 Illegal Unhandled Interrupt；改为返回占位函数指针变量的地址
+  （宏保留 `swi(0x21)` 文本供静态探针识别），编译链接 OK、stub 0。
+- **测试**：新增 `tests/test_p13_g20.py` 13 条；全量 **91 条通过**。
+
+### 9.3 新发现 G30（根因已定位，修复需单独验证，暂未改）
+- `analysis/ghidra-scripts/ExportFunctions.java::createMissingFarTargets` 把所有
+  `CALL`/`JMP`（含**近跳转**）目标都当 far 目标补建函数，并清理/收缩原函数体：
+  find 导出日志有上百次 `cf=... 收缩至` 与 `补建 far 目标函数`，导致一个真实函数
+  （如 `f_0f2e` 0x10f2e 起）被按跳转目标切成 `f_0f45/f_1063/f_1071/f_107a`，
+  `size` 与伪代码块重复/交叉，这是 `swi(0x21)` 归属与机器码对不上的根因。
+- 实验：只对 `CALLF/JMPF/LCALL/LJMP` 建函数、近目标只补反汇编 → find 函数数
+  202 → 98（真正干净）；但 Ghidra 对合并后的 `f_0f2e` 伪代码反而报
+  “Removing unreachable block”并只剩 2/6 个 `swi(0x21)`（代码块被当不可达丢弃），
+  需进一步定位后再启用；已回退实验，保留旧导出，记入下一阶段首要项。
+- 另：find recon 用占位函数后仍不能跑通：DOSBox 运行在 `AH=30` 后出现
+  Illegal Unhandled Interrupt 1C/6（疑为其它未初始化函数指针/CRT 入口段初始化），
+  且本次运行命令被沙箱安全策略拦截，未再重试；G23 运行期问题仍未闭合。

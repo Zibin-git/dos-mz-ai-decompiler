@@ -26,18 +26,20 @@ class CodeTypedefTest(unittest.TestCase):
     def test_code_returns_long(self):
         self.assertIn("typedef long (*code)();", pg.PRELUDE)
 
-    def test_swi_returns_long(self):
-        self.assertIn("static long swi()", pg.PRELUDE)
+    def test_swi_returns_valid_code_ptr(self):
+        # G20/P13: swi 必须返回合法 code* 占位, 不能是 0 (否则 (*pcVar)() 跳 0 崩)
+        self.assertIn("static code __dos_swi_ptr = __dos_swi_stub;", pg.PRELUDE)
+        self.assertIn("#define swi(n) (&__dos_swi_ptr)", pg.PRELUDE)
 
 
 class ByteFieldTest(unittest.TestCase):
     def test_byte_assign_rewritten(self):
         out = pg.normalize("  local_8._0_1_ = (undefined1)uVar3;")
-        self.assertIn("*(undefined1 *)((char *)&local_8 + 0) = (undefined1)uVar3;", out)
+        self.assertIn("(*((undefined1 *)((char *)&local_8 + 0))) = (undefined1)uVar3;", out)
 
-    def test_word_assign_rewritten(self):
-        out = pg.normalize("  x._2_2_ = v;")
-        self.assertIn("*(undefined2 *)((char *)&x + 2) = v;", out)
+    def test_word_read_rewritten(self):
+        out = pg.normalize("  if (local_14._2_2_ == 0) x = 1;")
+        self.assertIn("(*((undefined2 *)((char *)&local_14 + 2))) == 0", out)
 
     def test_other_dots_untouched(self):
         src = "  p->field = 1;"
