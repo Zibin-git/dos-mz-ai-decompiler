@@ -1,0 +1,55 @@
+DOS MZ AI Decompiler (dos-mz-ai-decompiler)
+Copyright 2026 Zibin-git
+
+The platform source code in this repository is licensed under the
+Apache License, Version 2.0 (see the LICENSE file).
+
+===============================================================================
+THIRD-PARTY EVALUATION SAMPLES
+===============================================================================
+
+The files under samples/oss/ are third-party DOS programs and/or their
+source code, collected as evaluation corpus (test targets) for the platform.
+They are NOT part of the platform work and are NOT relicensed under
+Apache-2.0. Each sample remains governed by its own upstream license; see
+the per-sample MANIFEST.json and the license files carried in the sample's
+src/ directory.
+
+  Sample      Upstream                     Recorded license
+  ----------  ---------------------------  -----------------------------------
+  edit        boeckmann/edit v0.9c (0.9c)  GPL-2
+  edlin       FreeDOS (FDOS) edlin         GPL-2
+  find        FreeDOS (FDOS) find          GPL-2
+  mem         FreeDOS (FDOS) mem           GPL-2
+  mode        FreeDOS (FDOS) mode          GPL-2
+  xcopy       FreeDOS (FDOS) xcopy         GPL-2
+  fdapm       FreeDOS fdapm                 GPL-2 (upstream .lsm)
+  mouse       FreeDOS mouse driver         GPL-2 (src/copying)
+  himem       FreeDOS himem / fdxms286      Copyright (c) 1995 Till Gerken;
+                                           no license file recorded in repo
+
+The *.err files at samples/oss/ are captured DOSBox-X diagnostic outputs.
+
+===============================================================================
+EXTERNAL TOOLS (NOT BUNDLED)
+===============================================================================
+
+The platform drives the following tools as external processes. Their code
+is not included in this repository and is not covered by this project's
+license:
+
+  Ghidra (12.x)        Apache License 2.0
+  DOSBox-X             GPL-2.0
+  Open Watcom (wcc/wlink)  Sybase Open Watcom Public License
+
+===============================================================================
+ANALYSIS OUTPUTS
+===============================================================================
+
+Decompiler reconstruction artifacts generated from sample binaries (for
+example the recon C output under data/analysis_out/) are evaluation
+intermediates and are excluded from version control. They are not distributed
+as part of this repository.
+
+Nothing in this NOTICE modifies or replaces the terms of the Apache License,
+Version 2.0 that applies to the platform code itself.

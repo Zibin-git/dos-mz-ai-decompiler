@@ -77,5 +77,10 @@
 
 ## 许可证
 
-**License pending approval（许可证待批准）。**
-Copyright (c) 2026. 本仓库当前公开可读，但在许可证正式批准前，**复制、修改与再分发均未获授权**。许可证批准后本节与 `LICENSE` 文件将同步更新。
+平台自身代码以 **Apache License 2.0** 授权，全文见 [`LICENSE`](LICENSE)（含明示专利许可）。Copyright 2026 Zibin-git。
+
+- **第三方评测样本**：`samples/oss/` 下均为第三方 DOS 程序（如 FreeDOS 的 edlin/find/mem/mode/xcopy、boeckmann/edit 等），多数为 GPL-2。它们是评测语料而非平台作品，不随本项目重新授权，各自版权与许可详见 [`NOTICE`](NOTICE) 及各样本 `MANIFEST.json` / `src/` 内的许可证文件。
+- **外部工具**（Ghidra、DOSBox-X、Open Watcom）以独立进程调用，不随仓库分发。
+- **反编译重建产物**（如 `data/analysis_out/` 下的 recon C）为评测中间产物，不入库、不随本仓库分发。
+
+完整第三方声明见 [`NOTICE`](NOTICE)。
