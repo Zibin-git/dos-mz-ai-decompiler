@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 from tools import main_entry as me
+from tools import p9_generate as gen
 
 ROOT = Path(__file__).resolve().parent.parent
 EXE = ROOT / "samples/oss/edit/bin/edit.exe"
@@ -97,6 +98,47 @@ class TestMainChain(unittest.TestCase):
         self.assertFalse(body["pseudocode"].startswith("//"))
         self.assertIn("FUN_29c4_0445", body["pseudocode"])
         self.assertIn("FUN_29c4_0555", body["pseudocode"])
+
+
+class TestP12APruneRoot(unittest.TestCase):
+    """P12-a 收尾: user main 作裁剪根 + main thunk 实参补零."""
+
+    MAIN_ENTRY = ROOT / "data/analysis_out/edit_p12/main_entry.json"
+
+    def test_load_main_entry_chosen(self):
+        if not self.MAIN_ENTRY.exists():
+            raise unittest.SkipTest("main_entry.json 未生成")
+        self.assertEqual(gen.load_main_entry(str(self.MAIN_ENTRY)), "FUN_29c4_0647")
+
+    def test_load_main_entry_missing_returns_none(self):
+        self.assertIsNone(gen.load_main_entry(str(self.MAIN_ENTRY) + ".nope"))
+
+    def test_main_invocation_pads_params(self):
+        # f_0647 有 1 个形参 -> main() 必须传 1 个实参, 否则 E1151
+        f = {"name": "f_0647", "params": "undefined2 param_1", "loose": False}
+        self.assertEqual(gen._main_invocation(f), "f_0647(0)")
+        f2 = {"name": "f_x", "params": "int a,int b", "loose": False}
+        self.assertEqual(gen._main_invocation(f2), "f_x(0,0)")
+
+    def test_main_invocation_void_and_loose(self):
+        f = {"name": "f_v", "params": "void", "loose": False}
+        self.assertEqual(gen._main_invocation(f), "f_v()")
+        f2 = {"name": "f_l", "params": "int a", "loose": True}
+        self.assertEqual(gen._main_invocation(f2), "f_l()")
+
+    def test_reachable_from_user_main_is_small(self):
+        """user main 可达闭包远小于全量 -> 裁剪真正生效 (原 jmp 根反编译失败无出边)."""
+        if not GHIDRA.exists() or not self.MAIN_ENTRY.exists():
+            raise unittest.SkipTest("edit_p12 产物未生成")
+        export = json.loads(GHIDRA.read_text(encoding="utf-8"))
+        raw = gen.split_functions(export)
+        smap = gen.symbol_map(export.get("functions", []))
+        functions = [t for t in (gen.translate_function(n, i["pc"], smap)
+                                 for n, i in raw.items()) if t]
+        root_sym = "f_" + gen.load_main_entry(str(self.MAIN_ENTRY)).split("_")[-1]
+        keep = gen.reachable_from([f["name"] for f in functions], functions, [root_sym])
+        self.assertIn(root_sym, keep)
+        self.assertLess(len(keep), len(functions) // 3)  # 8% << 1/3
 
 
 if __name__ == "__main__":

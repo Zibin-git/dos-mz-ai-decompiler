@@ -263,9 +263,22 @@ def string_table(export: dict, limit: int = 400) -> list[str]:
     return out
 
 
+def detect_pointer_globals(functions: list[dict], extra_globals: list[str]) -> set[str]:
+    """DAT 全局若被下标 (g[3]) / 解引用 (*g) 使用, 必须声明为指针型, 否则
+    WATCOM E1045/E1029 -> 关键函数被降级成 return 0 (G23). 返回需指针化的符号名.
+    判据基于用法证据, 不针对具体地址, 可推广到其他样本.
+    """
+    body = "\n".join(f["body"] for f in functions)
+    subs = set(re.findall(r"\b(g_[0-9a-fA-F]+)\s*\[", body))
+    derefs = set(re.findall(r"\*\s*(g_[0-9a-fA-F]+)\b", body))
+    assign_ptr = set(re.findall(r"\b(g_[0-9a-fA-F]+)\s*=\s*\(?[a-zA-Z_]\w*\s*\*\)", body))
+    return (subs | derefs | assign_ptr) & set(extra_globals)
+
+
 def emit_c(functions: list[dict], order: list[str], smap: dict[str, str],
            stubbed: set[str], main_sym: str | None, strings: list[str] | None = None,
-           globals_extra: list[str] | None = None) -> str:
+           globals_extra: list[str] | None = None,
+           ptr_globals: set[str] | None = None) -> str:
     by_name = {f["name"]: f for f in functions}
     out = [PRELUDE, ""]
     # 预声明: 空参声明, 降低调用处参数个数不匹配的硬错误 (C89 无原型兼容)
@@ -278,8 +291,9 @@ def emit_c(functions: list[dict], order: list[str], smap: dict[str, str],
     # 全局数据符号 (Ghidra DAT_): 一律给 1 字节实体, 用指针强转访问
     gnames = {sym for sym in smap.values() if sym.startswith("g_")}
     gnames |= set(globals_extra or [])
+    ptrs = ptr_globals or set()
     for sym in sorted(gnames):
-        out.append(f"unsigned char {sym};")
+        out.append(f"unsigned short *{sym};" if sym in ptrs else f"unsigned char {sym};")
     if strings:
         out.append("/* 字符串常量表: 从 exe 字符串区恢复 (xref 未绑定) */")
         out.extend(strings)
@@ -300,12 +314,14 @@ def emit_c(functions: list[dict], order: list[str], smap: dict[str, str],
                     body = "{\n  " + "\n  ".join(decls) + "\n" + body.lstrip().lstrip("{")
             out.append(body)
         out.append("")
-    if main_sym:
-        ret = by_name.get(main_sym, {}).get("ret", "void")
+    if main_sym and main_sym in by_name:
+        mf = by_name[main_sym]
+        inv = _main_invocation(mf)
+        ret = mf.get("ret", "void")
         if ret.strip() == "void":
-            out.append(f"int main(void) {{ {by_name[main_sym]['name']}(); return 0; }}")
+            out.append(f"int main(void) {{ {inv}; return 0; }}")
         else:
-            out.append(f"int main(void) {{ return (int){by_name[main_sym]['name']}(); }}")
+            out.append(f"int main(void) {{ return (int){inv}; }}")
     else:
         out.append("int main(void) { return 0; }")
     return "\n".join(out) + "\n"
@@ -313,6 +329,18 @@ def emit_c(functions: list[dict], order: list[str], smap: dict[str, str],
 
 def _proto(f: dict) -> str:
     return f"extern {f['ret']} {f['name']}({'' if f.get('loose') else f['params']});"
+
+
+def _main_invocation(f: dict) -> str:
+    """main thunk 调用串: 按 user main 的形参个数补实参 0.
+
+    WATCOM CRT thunk 实测 `FUN_29c4_0647(0)` (G29 签名字节反推), 且 C89 下
+    `long f(param);` 的原型要求调用实参个数一致, 否则 E1151. 之前 main() 写死
+    无参调用, 一旦 P12-a 把 user main (f_0647) 设为入口就必崩 —— 这里按形参
+    个数生成零实参, 既匹配 CRT 语义又保证编译闭合.
+    """
+    n = 0 if f.get("loose") else len(split_params(f.get("params", "")))
+    return f["name"] + "(" + ",".join(["0"] * n) + ")"
 
 
 def plan_block_chunks(order: list[str], functions: list[dict],
@@ -394,7 +422,8 @@ def emit_parts(functions: list[dict], order: list[str], smap: dict[str, str],
                globals_extra: list[str] | None = None,
                target_lines: int = 2000,
                groups: list[list[str]] | None = None,
-               seg_names: list[str] | None = None) -> list[str]:
+               seg_names: list[str] | None = None,
+               ptr_globals: set[str] | None = None) -> list[str]:
     """大程序分片发射: 每个 TU 只定义 chunk 个函数, 其余用 extern 声明.
 
     groups/seg_names 给出时按二级制的段表分组, 每片打 `#pragma code_seg`
@@ -416,12 +445,10 @@ def emit_parts(functions: list[dict], order: list[str], smap: dict[str, str],
             f = by_name.get(n)
             if f:
                 out.append(_proto(f))
-        if idx == 0:
-            for g in sorted(gnames):
-                out.append(f"unsigned char {g};")
-        else:
-            for g in sorted(gnames):
-                out.append(f"extern unsigned char {g};")
+        ptrs = ptr_globals or set()
+        for g in sorted(gnames):
+            decl = "unsigned short *" if g in ptrs else "unsigned char "
+            out.append(f"{decl}{g};" if idx == 0 else f"extern {decl}{g};")
         if idx == 0 and strings:
             out.append("/* 字符串常量表: 从 exe 字符串区恢复 (xref 未绑定) */")
             out.extend(strings)
@@ -444,7 +471,7 @@ def emit_parts(functions: list[dict], order: list[str], smap: dict[str, str],
             out.append("")
         if idx == 0:
             if main_sym and main_sym in by_name:
-                out.append(f"int main(void) {{ {by_name[main_sym]['name']}(); return 0; }}")
+                out.append(f"int main(void) {{ {_main_invocation(by_name[main_sym])}; return 0; }}")
             else:
                 out.append("int main(void) { return 0; }")
             out.append("")
@@ -590,6 +617,22 @@ def load_layout(path: str | None) -> dict | None:
     return json.loads(p.read_text(encoding="utf-8"))
 
 
+def load_main_entry(path: str | None) -> str | None:
+    """读 main_entry.json 的 chosen —— CRT 签名锁定的 user main (Ghidra 原名).
+
+    G29 之前 --prune 的根是 jmp 目标 FUN_29c4_0135, 但它自身反编译失败、函数体
+    无调用边 → 可达闭包只有它自己, 裁剪形同虚设. 改用二进制签名找到的 user main
+    (FUN_29c4_0647) 作根, 其 0445/0555/376e 调用链完整, 可达闭包才覆盖真实用户逻辑.
+    """
+    if not path:
+        return None
+    p = Path(path)
+    if not p.exists():
+        return None
+    d = json.loads(p.read_text(encoding="utf-8"))
+    return d.get("chosen") or (d.get("crt_main_signature") or {}).get("main_body_name")
+
+
 def _block_map_from_blocks(export: dict) -> dict[str, int]:
     """Ghidra memory_blocks(其 DOS loader 按段切) → {函数名: 块号}."""
     blocks = export.get("memory_blocks") or []
@@ -683,7 +726,8 @@ def resolve_entry(export: dict, lay: dict | None, follow_jmp: bool = False) -> d
 def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
           seg_layout: str | None = None, entry_from_jmp: bool = False,
           prune: bool = False, blocks_out: str | None = None,
-          budget_lines: int = 2000, drop_data_funcs: bool = False) -> dict:
+          budget_lines: int = 2000, drop_data_funcs: bool = False,
+          main_entry: str | None = None, prune_root: str | None = None) -> dict:
     export = json.loads(Path(ghidra_json).read_text(encoding="utf-8"))
     raw = split_functions(export)
     smap = symbol_map(export.get("functions", []))
@@ -708,6 +752,13 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
                           "loose": True})
     global_refs = sorted(r for r in refs if r.startswith("g_"))
     extra_globals = [g for g in global_refs if g not in {v for k, v in smap.items() if k.startswith("DAT_")}]
+    # G23: Ghidra 的无名 RAM 引用 (iRam00039ca8) 与 UNK_ 映射出的 u_xxxx 也是全局,
+    # 但不在 functions/refs 里 -> 编译 E1011 -> 关键函数被降级成 return 0 -> main 空转.
+    # 扫描全部函数体补声明为 unsigned short 全局, 让 f_0445/f_376e 等编译存活.
+    allbody = "\n".join(f["body"] for f in functions)
+    ram_globals = set(re.findall(r"\biRam[0-9a-fA-F]+\b", allbody))
+    unk_globals = set(re.findall(r"\bu_[0-9a-fA-F]{3,}\b", allbody))
+    extra_globals = sorted(set(extra_globals) | ram_globals | unk_globals)
 
     order = call_graph({f["name"]: f["body"] for f in functions})
     # main 入口: 优先 entry
@@ -732,15 +783,35 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
             functions = [f for f in functions if f["name"] not in set(dropped_data)]
             order = [n for n in order if n not in set(dropped_data)]
             blocks = {k: v for k, v in blocks.items() if k not in set(dropped_data)}
-    roots = [r for r in (main_sym, entry_info.get("function_sym")) if r]
+    # P12-a 收尾: 根优先级 user main (CRT 签名) > 显式 prune_root > jmp 目标 > entry.
+    # user main 的调用链完整, 可达闭包才真正生效 (FUN_29c4_0135 反编译失败无出边).
+    user_main_ghidra = load_main_entry(main_entry) if main_entry else None
+    user_main_sym = orig2name.get(user_main_ghidra) if user_main_ghidra else None
+    if prune_root:
+        # prune_root 可给 C 符号名 (f_xxxx) 或 Ghidra 原名 (FUN_xxxx)
+        explicit = orig2name.get(prune_root, prune_root)
+        if explicit in {f["name"] for f in functions}:
+            user_main_sym = explicit
+    root_info = {
+        "user_main_ghidra": user_main_ghidra,
+        "user_main_sym": user_main_sym,
+        "explicit_prune_root": prune_root,
+        "effective_roots": [r for r in (user_main_sym, entry_info.get("function_sym"),
+                                        main_sym) if r],
+    }
+    roots = [r for r in (user_main_sym, main_sym, entry_info.get("function_sym")) if r]
     if prune and roots:
         keep = reachable_from(order, functions, roots)
         pruned = sorted(f["name"] for f in functions if f["name"] not in keep)
         if pruned:
             functions = [f for f in functions if f["name"] in keep]
             order = [n for n in order if n in keep]
-    main_sym = next((n for n in (entry_info.get("function_sym"), main_sym)
+    # main 符号优先级: user main (CRT 签名) > jmp 目标 > entry.
+    main_sym = next((n for n in (user_main_sym, entry_info.get("function_sym"), main_sym)
                      if n and n in {f["name"] for f in functions}), None)
+    root_info["chosen_main"] = main_sym
+    # G23: 被当指针用的 DAT 全局声明为指针型 (裁剪后只分析存活函数).
+    ptr_globals = detect_pointer_globals(functions, extra_globals)
 
     stubbed: set[str] = set()
     out_path = Path(out_c)
@@ -762,7 +833,8 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         for rnd in range(max_rounds):
             parts = emit_parts(functions, order, smap, stubbed, main_sym,
                                string_table(export), globals_extra=extra_globals,
-                               groups=groups, seg_names=seg_names)
+                               groups=groups, seg_names=seg_names,
+                               ptr_globals=ptr_globals)
 
             if len(part_paths) != len(parts):
                 part_paths = [out_path.with_name(f"{out_path.stem}_p{i + 1}.c")
@@ -801,7 +873,7 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
     if not chunked:
         for rnd in range(max_rounds):
             text = emit_c(functions, order, smap, stubbed, main_sym, string_table(export),
-                          globals_extra=extra_globals)
+                          globals_extra=extra_globals, ptr_globals=ptr_globals)
             out_path.write_text(text, encoding="utf-8")
             r = compile_c(out_path, work)
             ranges = function_ranges(text)
@@ -842,10 +914,12 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         "chunked": chunked, "parts": len(parts) if chunked else 1,
         "link": link_info,
         "entry": entry_info,
+        "roots": root_info,
         "segments": seg_stats,
         "pruned_count": len(pruned),
         "dropped_data_funcs": len(dropped_data),
         "stubbed": sorted(stubbed), "stub_count": len(stubbed),
+        "pointer_globals": sorted(ptr_globals),
         "loose_params": sorted(f["name"] for f in functions if f.get("loose")),
         "compiled_body_ratio": round((len(functions) - len(stubbed)) / max(1, len(functions)), 4),
         "body_lines_total": total_lines,
@@ -870,11 +944,14 @@ def main():
     ap.add_argument("--budget-lines", type=int, default=2000, help="段内单 TU 行数预算")
     ap.add_argument("--drop-data-funcs", action="store_true",
                     help="丢弃落在数据段里的假函数 (Ghidra 把字符串当指令, edit 实测 328 个)")
+    ap.add_argument("--main-entry", help="main_entry.json (G29 CRT 签名锁定的 user main 作 prune 根)")
+    ap.add_argument("--prune-root", help="显式指定裁剪根 (C 符号 f_xxxx 或 Ghidra 原名 FUN_xxxx)")
     args = ap.parse_args()
     rep = build(args.ghidra, args.out, args.rounds, seg_layout=args.seg_layout,
                 entry_from_jmp=args.entry_from_jmp, prune=args.prune,
                 blocks_out=args.blocks_out, budget_lines=args.budget_lines,
-                drop_data_funcs=args.drop_data_funcs)
+                drop_data_funcs=args.drop_data_funcs,
+                main_entry=args.main_entry, prune_root=args.prune_root)
     print(json.dumps(rep, ensure_ascii=False, indent=2)[:4000])
     if args.report:
         Path(args.report).write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding="utf-8")

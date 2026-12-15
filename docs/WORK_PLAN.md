@@ -216,4 +216,44 @@ L6 Verify（wcc 编译闭环 + 语句级回退桩）→ L7 Evaluate。
 **2026-12-15 G29 落地**：`tools/main_entry.py`（CRT 签名 + 二进制调用图，clrs 无假阳性）、
 `tests/test_p12_main_entry.py`（11 条）、诊断脚本 `DiagOverlap.java`。全量 51 条测试通过。
 
+---
+
+## 8. P12 收官：main 根裁剪 + G23 存活 + P12-e 段比对（2026-12-15 晚）
+
+### 8.1 P12-a 收尾 —— user main 作裁剪根（此前裁剪形同虚设）
+- **发现**：`--prune` 原根是 jmp 目标 `FUN_29c4_0135`，但它自身反编译失败、**根本没被翻译**
+  → 不在 `functions` 里 → 可达闭包只有它自己 → 裁剪无效（实测 1625 函数一个没裁）。
+- **修复**：`p9_generate.py --main-entry main_entry.json` 读 G29 CRT 签名锁定的 user main
+  (`FUN_29c4_0647`)，其 `0445/0555/376e` 调用链完整 → 可达闭包 **132/1625（8%）** 真正生效。
+- **副带 bug**：把 user main 设为入口后，`main()` 写死无参调用 `f_0647()` 与 1 形参冲突
+  （E1151）→ `_main_invocation()` 按形参个数补零实参（对应 CRT 的 `FUN_29c4_0647(0)`）。
+- **结果**：edit 全量 236,918 B → 裁剪后 **24,662 B**（原版的 0.14×）；compile/link 均 OK，
+  4 片（BX + B0/B1/B2），DOSBox-X 装载 exit=0。
+
+### 8.2 G23 实质进展 —— 关键函数从桩恢复为存活
+- **根因（比"CRT 初始化缺失"更精确）**：main 空转不是入口问题，而是 **关键函数被降级成桩**：
+  `f_0445`(命令行解析)、`f_376e`(环境初始化) 在 stubbed 名单里 → `f_0445()` 返回 0 → main 直接返回。
+- **根因细分（两类 Ghidra 全局符号未声明 → 编译 E1011/E1045）**：
+  1. 无名 RAM 引用 `iRam00039ca8`（5 个）与 `UNK_` 映射的 `u_771a` 等（10 个）→ 补 `extra_globals`。
+  2. 指针型 DAT 全局 `g_8ba0` 被统一声明 `unsigned char`，但代码里 `g_8ba0[3]` / `*g_8ba0`
+     → E1045/E1029；新增 `detect_pointer_globals()` 按**用法证据**（下标/解引用/指针赋值）
+     识别并声明为 `unsigned short *`，可推广、非地址特化。
+- **结果**：stub_count **14 → 7**；存活行数 3607 → 4008；核心链
+  `f_0647→f_0445/f_376e→f_0555→f_1a9c` **全部 LIVE**。
+- **DOSBox 实跑**：CON 写入 **1 → 344 次**（进入编辑器 UI 输出路径）；但 stdout 重定向
+  `> out.txt` 捕到 **0 字节**——edit 的 UI 写 CON/显存直通，不走重定向，属类 S 弱可观测边界
+  （§5 已声明），**parity 仍不能据此判过**。诚实边界保留。
+
+### 8.3 P12-e —— 用段表作 oracle 的段比对评测
+- 新工具 `tools/seg_eval.py`：两路独立证据比对，6 维 D1–D6：
+  代码段数 / 段号覆盖 / 入口段归属 / 数据段假函数过滤 / 单段体积<64KB / 编译链接闭合。
+- D5 用 wlink `option map` 的**真实段字节**（B1=10,573 B，远小于 64KB）；无 map 时退回行数代理。
+- **结果：PASS 6/6**。独立信号 D3（入口段归属 oracle=2 recon=2）与 D4（drop 280 假函数）均通过。
+- 诚实边界：段表既作 oracle 又作分块输入，D1/D2 是声明-落地一致性，非独立发现能力。
+
+### 8.4 测试与交付
+- 新增 `tests/test_p12_seg_eval.py`、`tests/test_p12_g23_recon.py`；全量 **68 条测试通过**。
+- 产物：`data/analysis_out/edit_p12_pruned/`（recon / report / blocks / seg_eval / map / trace）。
+- 未闭合边界：G20 参数伪寄存器（L4 不可满分）、G23 的 CRT 段初始化与显存 parity（类 S 弱可观测）。
+
 

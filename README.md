@@ -39,7 +39,7 @@
 ├── analysis/           # Ghidra 脚本与静态分析导出器
 ├── emulator/           # DOSBox-X 插桩封装与 trace 归一化器
 ├── skills/             # LLM 技能插槽（提示词模板/Schema/评测）
-├── tools/              # 评估与还原工具：rerun_parity（保底）/ qa_eval / qas_suite（题目集）/ p9_generate（G13）/ seg_layout（MZ 段表恢复）/ main_entry（G29: 二进制调用图定位 main）/ ctrg_extract / hw_trace_forensics / static_struct_eval
+├── tools/              # 评估与还原工具：rerun_parity（保底）/ qa_eval / qas_suite（题目集）/ p9_generate（G13, --main-entry 根裁剪 + G23 全局补声明）/ seg_layout（MZ 段表恢复）/ main_entry（G29: 二进制调用图定位 main）/ seg_eval（P12-e: 段表 oracle 比对）/ ctrg_extract / hw_trace_forensics / static_struct_eval
 ├── samples/            # 带源码的验证样例（ground truth）+ oss/ 开源语料
 └── scripts/            # 辅助脚本
 ```

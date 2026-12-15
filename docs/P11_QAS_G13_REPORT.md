@@ -388,4 +388,25 @@ parity 也未因拿到 main 而自动通过（recon 的 C runtime 初始化仍�
 2. recon 的字符串常量表是**数据恢复**，不等于「程序在该处输出」；相关题目只能证明常量存在。
 3. G13 的编译率是**函数体编译通过率**，不是语义正确率；`loose_params` 与统一 `long` 返回是显式降级。
 4. edit 的动态行为（显存/端口）本轮**不可观测**，其题目中的动态实证题数为 0，已在 `qas_evidence.json` 注明。
+
+---
+
+## 8. P12 收官（2026-12-15 晚，详见 WORK_PLAN §8）
+
+在 G29 拿到 main 函数体后，把"下一步（按优先级）"三项全部落地：
+
+1. **P12-a 收尾**：`--prune` 原根 `FUN_29c4_0135` 反编译失败、未进 `functions` → 裁剪无效。
+   改用 `--main-entry main_entry.json` 的 user main（`f_0647`，CRT 签名锁定），可达闭包
+   132/1625（8%）。edit recon 体积 236,918 B → **24,662 B**，compile/link 均 OK，DOSBox 装载 exit=0。
+   副带修 `_main_invocation()` 按形参补零实参（修 E1151）。
+2. **G23 存活**：main 空转真因是 `f_0445`/`f_376e` 被降级成桩，而非 CRT 入口。两类 Ghidra 全局
+   （`iRam*`/`u_*` 无名符号、指针型 DAT `g_8ba0`）未声明导致编译失败 → 补 `extra_globals` +
+   `detect_pointer_globals()`（用法证据，可推广）。stub 14→7，核心链全 LIVE，DOSBox CON 写入
+   1→344 次。但 UI 写 CON/显存不走 stdout 重定向（`> out.txt`=0 B），类 S 弱可观测，parity 未过。
+3. **P12-e 段比对**：新工具 `tools/seg_eval.py` 用 MZ 重定位表段表作 oracle，6 维比对
+   **PASS 6/6**（D5 读 wlink map 真实段字节 B1=10,573 B<64KB）。D3 入口段归属、D4 数据段过滤为
+   独立信号；D1/D2 是声明-落地一致性（段表兼作分块输入），非独立发现。
+
+全量测试 **68 条通过**（新增 `test_p12_seg_eval.py` / `test_p12_g23_recon.py`）。
+产物在 `data/analysis_out/edit_p12_pruned/`。未闭合：G20 参数伪寄存器、G23 段初始化/显存 parity。
 5. parity 失败是**结论**，不是待修 bug：它精确指出 G20/G23 是下一阶段主线。
