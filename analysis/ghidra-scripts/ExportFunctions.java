@@ -30,6 +30,11 @@ import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.address.AddressSpace;
 import ghidra.program.model.mem.Memory;
 import ghidra.program.model.mem.MemoryBlock;
+import ghidra.program.model.lang.Register;
+import ghidra.program.model.pcode.JumpTable;
+import ghidra.program.model.scalar.Scalar;
+import ghidra.app.cmd.disassemble.DisassembleCommand;
+import ghidra.app.cmd.function.CreateFunctionCmd;
 import ghidra.util.task.ConsoleTaskMonitor;
 
 import java.io.PrintWriter;
@@ -577,6 +582,176 @@ public class ExportFunctions extends GhidraScript {
         mem.setBytes(space.getAddress(off), data);
     }
 
+    // ---------------- G21: Watcom 跳表 (repne scas + cs:[di+disp] + jmp reg) 恢复 ----------------
+
+    /**
+     * 一次成功恢复的跳表元数据 (export JSON 的 switch_recovery 条目, p9 据此补 case 标签).
+     */
+    private static class SwitchMeta {
+        Address jump;            // 间接跳转指令地址 (Ghidra flat)
+        Function func;
+        long tableBase;          // 模块内偏移
+        List<Integer> words = new ArrayList<>();   // 表中 16 位目标偏移 (表序 = 索引序)
+    }
+
+    private final List<SwitchMeta> switchMetas = new ArrayList<>();
+
+    private static boolean isBranchLike(String m) {
+        String u = m.toUpperCase();
+        return u.startsWith("J") || u.startsWith("CALL") || u.startsWith("RET")
+                || u.startsWith("INT") || u.startsWith("LOOP") || u.equals("IRET");
+    }
+
+    /**
+     * 识别 Watcom 16 位 switch 跳表分发: `mov reg, cs/es:[di+disp]; jmp reg`,
+     * 表下标来自前面的 repne scasb/scasw 扫描 (CL=表长, DI=键表或 CX 下标).
+     * Ghidra 反编译器对这类模式报 "Could not recover jumptable ... Too many branches",
+     * 伪代码退化成 `(*(code *)*(undefined2 *)(idx*2+disp))()` (DS 相对读表 -> 段 0/数据区).
+     * 这里从机器码恢复表项并按目标集写入 JumpTable override, 让反编译器重建真实 switch.
+     * 返回 null 表示不是该模式 (模式不全时宁可不改, 交给常规流程).
+     */
+    private SwitchMeta analyzeWatcomSwitch(Instruction jmp, AddressSpace sp,
+                                           long loadBase, long imgSize, Memory mem) {
+        Object[] o0 = jmp.getOpObjects(0);
+        if (o0.length != 1 || !(o0[0] instanceof Register)) return null;
+        Register reg = (Register) o0[0];
+        Instruction cur = jmp;
+        Instruction load = null;
+        for (int k = 0; k < 14; k++) {
+            cur = currentProgram.getListing().getInstructionBefore(cur.getAddress());
+            if (cur == null) break;
+            String mn = cur.getMnemonicString().toUpperCase();
+            if (isBranchLike(mn)) break;
+            if (!mn.equals("MOV")) continue;
+            Object[] dst = cur.getOpObjects(0);
+            if (!(dst.length == 1 && dst[0] instanceof Register && dst[0].equals(reg))) continue;
+            Object[] src = cur.getOpObjects(1);
+            if (src.length < 2) break;
+            boolean hasSeg = false, hasIdx = false, haveDisp = false;
+            for (Object o : src) {
+                if (o instanceof Register) {
+                    String rn = ((Register) o).getName();
+                    if (rn.equals("CS") || rn.equals("ES") || rn.equals("DS") || rn.equals("SS"))
+                        hasSeg = true;
+                    else
+                        hasIdx = true;
+                } else if (o instanceof Scalar) {
+                    haveDisp = true;
+                }
+            }
+            if (hasSeg && hasIdx && haveDisp) load = cur;
+            break;
+        }
+        if (load == null) return null;
+        long disp = 0;
+        for (Object o : load.getOpObjects(1)) {
+            if (o instanceof Scalar) disp = ((Scalar) o).getSignedValue();
+        }
+        Function jf = currentProgram.getFunctionManager().getFunctionContaining(load.getAddress());
+        if (jf == null) return null;
+        long fnEntry = jf.getEntryPoint().getOffset();
+        Integer scanCount = null, diImm = null;
+        int scasElem = 0;
+        boolean diFromCx = false;
+        Instruction p = load;
+        for (int k = 0; k < 40; k++) {
+            p = currentProgram.getListing().getInstructionBefore(p.getAddress());
+            if (p == null || p.getAddress().getOffset() < fnEntry) break;
+            String mn = p.getMnemonicString().toUpperCase();
+            if (mn.startsWith("SCAS")) {
+                scasElem = mn.startsWith("SCASW") ? 2 : 1;
+                continue;
+            }
+            // 循环条件跳转 (repne/scas 循环回边) 允许跨过; 调用/返回/无条件跳转终止回溯
+            if (mn.startsWith("CALL") || mn.startsWith("RET") || mn.startsWith("INT")
+                    || mn.equals("JMP") || mn.equals("IRET") || mn.startsWith("LOOP")) break;
+            if (!mn.equals("MOV")) continue;
+            Object[] dst = p.getOpObjects(0);
+            Object[] src = p.getOpObjects(1);
+            if (dst.length != 1 || !(dst[0] instanceof Register)) continue;
+            String rn = ((Register) dst[0]).getName();
+            if (rn.equals("DI") && src.length == 1 && src[0] instanceof Register) {
+                if (((Register) src[0]).getName().equals("CX")) diFromCx = true;
+            } else if (rn.equals("DI") && src.length == 1 && src[0] instanceof Scalar) {
+                if (diImm == null) diImm = (int) ((Scalar) src[0]).getUnsignedValue();
+            } else if (rn.equals("CX") && src.length == 1 && src[0] instanceof Scalar) {
+                if (scanCount == null) scanCount = (int) ((Scalar) src[0]).getUnsignedValue();
+            }
+        }
+        if (scanCount == null || scanCount <= 0 || scanCount > 128) return null;
+        long tableBase;
+        if (diFromCx) tableBase = disp;
+        else if (diImm != null && scasElem > 0) tableBase = diImm + scasElem + disp;
+        else tableBase = disp;
+        if (tableBase < 0 || tableBase + scanCount * 2L > imgSize) return null;
+        SwitchMeta meta = new SwitchMeta();
+        meta.jump = jmp.getAddress();
+        meta.func = jf;
+        meta.tableBase = tableBase;
+        for (int i = 0; i < scanCount; i++) {
+            long off;
+            try {
+                byte lo = mem.getByte(sp.getAddress(loadBase + tableBase + i * 2L));
+                byte hi = mem.getByte(sp.getAddress(loadBase + tableBase + i * 2L + 1));
+                off = (lo & 0xff) | ((hi & 0xff) << 8);
+            } catch (Exception e) {
+                return null;
+            }
+            if (off < 0 || off >= imgSize) return null;
+            meta.words.add((int) off);
+        }
+        return meta;
+    }
+
+    /** 扫描全部 computed jmp reg, 对命中 Watcom 跳表的函数写 JumpTable override 并修复函数体. */
+    private void recoverJumpTables(Memory mem, AddressSpace sp, long loadBase, long imgSize) {
+        List<SwitchMeta> found = new ArrayList<>();
+        InstructionIterator it = currentProgram.getListing().getInstructions(true);
+        while (it.hasNext()) {
+            Instruction ins = it.next();
+            if (!ins.getMnemonicString().equalsIgnoreCase("JMP")) continue;
+            if (!ins.getFlowType().isComputed()) continue;
+            SwitchMeta meta = analyzeWatcomSwitch(ins, sp, loadBase, imgSize, mem);
+            if (meta == null || meta.func == null) continue;
+            found.add(meta);
+        }
+        FunctionManager fm = currentProgram.getFunctionManager();
+        for (SwitchMeta meta : found) {
+            List<Address> dests = new ArrayList<>();
+            for (int w : meta.words) dests.add(sp.getAddress(loadBase + w));
+            try {
+                for (Address d : dests) {
+                    Function fd = fm.getFunctionAt(d);
+                    if (fd != null && fd.getEntryPoint().equals(d) && !fd.equals(meta.func)) {
+                        println("ExportFunctions: 跳表目标 " + d + " 原为独立函数 "
+                                + fd.getName() + ", 合并入 " + meta.func.getName());
+                        fm.removeFunction(d);
+                    }
+                    if (currentProgram.getListing().getInstructionAt(d) == null) {
+                        new DisassembleCommand(d, null, true).applyTo(currentProgram, monitor);
+                    }
+                }
+                JumpTable jt = new JumpTable(meta.jump, new ArrayList<>(dests), true, 0);
+                jt.writeOverride(meta.func);
+                Instruction fi = currentProgram.getListing()
+                        .getInstructionAt(meta.func.getEntryPoint());
+                if (fi != null) {
+                    CreateFunctionCmd.fixupFunctionBody(currentProgram, fi, monitor);
+                }
+                println("ExportFunctions: G21 switch override jump=0x"
+                        + Long.toHexString(meta.jump.getOffset() - loadBase)
+                        + " func=" + meta.func.getName()
+                        + " table=0x" + Long.toHexString(meta.tableBase)
+                        + " entries=" + meta.words.size());
+                switchMetas.add(meta);
+            } catch (Exception e) {
+                println("ExportFunctions: G21 switch override 失败 jump=" + meta.jump
+                        + ": " + e.getMessage());
+            }
+        }
+        println("ExportFunctions: G21 switch 恢复 " + switchMetas.size() + " 处");
+    }
+
     // ---------------- 主流程 ----------------
 
     @Override
@@ -619,6 +794,9 @@ public class ExportFunctions extends GhidraScript {
             }
         }
         markTerminatingInt21();
+        // G21: 先恢复 Watcom 跳表 switch (override + 合并 case 块), 再做 far 目标补建,
+        // 避免跳表目标被误当独立函数切开
+        recoverJumpTables(mem, space, loadBase, imgSize);
         createMissingFarTargets(fm, mem, loadBase, imgSize);
         // G30: Ghidra 默认把 MZ 函数建模为 __cdecl16near (参数全在栈上), 而样本是
         // Watcom 16 位代码, 参数经由 AX/BX/CX/DX 寄存器传递. 默认约定下 CALL 的输入
@@ -778,6 +956,25 @@ public class ExportFunctions extends GhidraScript {
             json.append("\"").append(ex.get(i)).append("\"");
         }
         json.append("]},\n");
+
+        json.append("  \"switch_recovery\": [\n");
+        for (int i = 0; i < switchMetas.size(); i++) {
+            SwitchMeta m = switchMetas.get(i);
+            if (i > 0) json.append(",\n");
+            json.append("    {\"jump\": \"0x")
+                .append(Long.toHexString(m.jump.getOffset()))
+                .append("\", \"function\": \"").append(esc(m.func.getName()))
+                .append("\", \"table\": \"0x")
+                .append(Long.toHexString(loadBase + m.tableBase))
+                .append("\", \"entries\": ").append(m.words.size())
+                .append(", \"words\": [");
+            for (int k = 0; k < m.words.size(); k++) {
+                if (k > 0) json.append(", ");
+                json.append(m.words.get(k));
+            }
+            json.append("]}");
+        }
+        json.append("\n  ],\n");
 
         json.append("  \"functions\": [\n");
         for (int i = 0; i < fnJson.size(); i++) {

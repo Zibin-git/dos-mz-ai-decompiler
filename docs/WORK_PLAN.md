@@ -421,3 +421,75 @@ p9 报告 `dos_int21` 增补 `attributed`/`uncovered_gap_sites`。
 
 **测试**：新增 `tests/test_p13_g23_shadow.py` 7 条（合成 MZ 布局、find 真实样本镜像、
 asm 形状/常量、zero-init 全局、map 解析、emu_probe 冒烟）；全量 **99 passed**。
+
+### 9.5 P13-step5（G21）—— Watcom 跳表/字符 switch 恢复
+
+**机器码根因：** 5 样本共 7 处 Ghidra 报 `Could not recover jumptable ... Too many
+branches`，均为 Watcom 16 位 switch 分发：
+`mov cx,N; mov di,<keytable>; repne scasb/scasw; shl cx,1; mov di,cx;
+mov ax,cs:[di+disp]; jmp ax`（scasw 变体 `shl cx,1; mov di,cx; cs:[di+disp]`，目标是
+段内偏移 ushort；部分函数带 `mov di,keytable+k; add di,2` 调整）。
+Ghidra 把 `cs:[di+disp]` 近似成 DS 相对读表 → 读到 0/跳数据区，伪代码退化为
+`(*(code *)*(undefined2 *)(idx*2+disp))()`；且跳表目标常被误建成独立函数
+（find 的 `FUN_1000_0d20`）。
+
+**修复：**
+- `analysis/ghidra-scripts/ExportFunctions.java` 新增 `analyzeWatcomSwitch` +
+  `recoverJumpTables`：对所有 computed `JMP`（op0 单寄存器）向前找表读取
+  `MOV dst, seg:[idx+disp]`，再向前最多 40 条（不越函数入口，允许跨 Jcc，
+  遇 CALL/RET/INT/JMP/IRET/LOOP 停）识别 `MOV CX,imm`（scanCount）、
+  `MOV DI,imm`（keytable，SCAS* 元素宽度补偿 +2/+1）、`MOV DI,CX`（scasw 变体），
+  得到 `tableBase = diFromCx ? disp : diImm + scasElem + disp`；逐项校验表内
+  ushort < imgSize 且 scanCount<=128。对命中项：把跳表目标上的独立函数 `removeFunction`
+  合并回所属函数、按需反汇编，构造 `new JumpTable(jmp, dests, override=true, 0)`
+  并 `writeOverride(func)`，再 `CreateFunctionCmd.fixupFunctionBody`；输出 JSON 新增
+  `"switch_recovery": [{jump, function, table, entries, words[]}]`（jump/table 为
+  Ghidra flat 地址 = loadBase + 段内偏移，words 为段内偏移）。执行顺序提前到
+  `createMissingFarTargets` 之前，避免跳表目标被补建为独立函数。
+- `tools/p9_generate.py` 新增 `apply_switch_recovery(raw, export)`：
+  1. **地址标签模式**（`JumpBasicOverride` trivial 回退）：case 值 >= load_base 且
+     `值-load_base ∈ words` → 从后往前把 `case <flat>:` 改写为 `case 0x<off>:`；
+  2. **下标模式**：case 值 ∈ `[0, entries)` → 计算表序中首次见完全部唯一目标的
+     `last_j`（trialNorm 见完唯一目标即停导致表尾重复目标丢 case），对每个缺失 k
+     找同目标 `words[j]==words[k]` 的已有 label 锚点，倒序插入 `case k:`（保留缩进/
+     换行）；无锚点但有 `default:` 记 `default_covers`，否则 `unresolved` →
+     `status=partial`；
+  3. 块关联按 `override_jmp_<seg>_<off>_case_` 标签里的跳转偏移匹配，或函数内唯一
+     switch；边界 `function_not_found/empty_table/no_switch_block/switch_block_ambiguous/
+     unrecognized` 保持伪代码不变并记录 status。
+  - 新增 `fix_dangling_labels`：C89/WATCOM E1084 —— override 生成的 switch 尾部空
+    case 紧贴 `}`（如 mem `f_285c` 的 `case 0x11:` 后即 `}`）补空语句 `;`。
+  - `build()` 在 `split_functions` 后调用补丁，报告新增 `result.switch_recovery`。
+
+**静态/无头验证（`D:/tmp/p13_g21_test/<name>/`，5 样本，Ghidra 重导 + shadow 重建）：**
+
+| 样本 | 跳表处数 | 伪代码补丁 | 编译+链接 | stub | 跳表警告 |
+|---|---|---|---|---|---|
+| find | 1 | index: missing [13] 补到 case 5（'x' 与 'X' 同 hex 块） | OK / 1 轮 | 0 | 0 |
+| mem | 1 | index: 18 项全唯一，last_j=17 无缺失 | OK / 1 轮 | 0 | 0 |
+| mode | 3 | 1772 address 重标 13 个 flat 地址；2341 index 补 [6,7]；26e5 index 补 [12] | OK / 2 轮 | 1（`f_08ea`，旧基线同） | 0 |
+| edlin | 1 | index: 补 [14] | OK / 1 轮 | 0 | 0 |
+| xcopy | 1 | index: 补 [10] | OK / 1 轮 | 0 | 0 |
+
+- 7 处 `switch_recovery` 全部 `status=ok`；5 样本伪代码 `Could not recover jumptable`
+  警告归零；find `FUN_1000_0d20` 已合并回 `f_0c1f`，其伪代码出现完整
+  `switch(iVar4){case 0..12,13,default}`。
+- emu_probe（300k 预算）：mem/mode/edlin/xcopy `done=limit`、低区写入 0；find
+  从旧版 68,802 条指令崩溃推进到 **196,167 条**（越过 G21 跳表点），随后在
+  `cs:0x1b0` 报 `UC_ERR_INSN_INVALID`。
+- find 新崩溃根因（trace 实证，**非 G21 补丁缺陷，也非 G20 swi 占位**）：
+  `f_0c1f` 的 switch 已正常工作并进入 printf 格式化循环；它调用 `f_0b01` 输出字符时，
+  `mark_loose` 已将 `f_0b01`（原 4 参签名）降级为「无形参 + 形参当局部变量」，调用方
+  按 ABI 把流指针放 AX，而 `f_0b01` 体内的 `param_1` 被编译到 BX；此时 BX 在 `f_0c1f`
+  里是格式串循环指针（0x38..0x3b），`f_0b01` 把格式串字节当流指针 word 解引用并
+  逐字节写 `(*stream)++ = c`，写坏代码段（实测 `f_0b01` 的 `mov [si],al` 在
+  cs:0x15c 把 `cs:0x124` 的 `jmp` 首字节清零，累计 1129 次代码区写）、触发
+  `f_0aea→f_0ace→f_1976` 错误路径递归，最终耗尽仅 0x100 字节的栈（SP 0x3310→0
+  回绕 0xFFFE→退回到 code 区 0x354a），执行被栈覆写的指令而崩。属
+  `mark_loose` 寄存器参数语义丢失边界 → 留给后续 gap（与 G20 DOS 调用/寄存器
+  参数恢复一并处理）。
+
+**测试**：新增 `tests/test_p13_g21_switch.py` 15 条（_parse_c_int、
+_find_switch_blocks 括号/字符串配对、case 标签行锚定、index 补标签/default_covers/
+partial、多 switch 块按 override 标签定位、address 重标、各边界不改伪代码、
+fix_dangling_labels E1084）；全量 **114 passed**。

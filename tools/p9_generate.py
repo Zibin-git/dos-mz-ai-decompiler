@@ -226,6 +226,262 @@ def split_functions(export: dict) -> dict[str, dict]:
     return out
 
 
+# ---------------------------------------------------------------- G21 跳表 switch 补丁
+def _parse_c_int(tok: str) -> int | None:
+    t = (tok or "").strip()
+    if not t:
+        return None
+    try:
+        if t.lower().startswith("0x"):
+            return int(t, 16)
+        return int(t, 10)
+    except ValueError:
+        return None
+
+
+def _find_switch_blocks(text: str) -> list[dict]:
+    """定位 C 伪代码中的 switch(...) { ... } 块 (括号/花括号配对, 跳过字符串)."""
+    blocks: list[dict] = []
+    for m in re.finditer(r"\bswitch\s*\(", text):
+        i = m.end() - 1
+        depth, j = 0, i
+        while j < len(text):
+            c = text[j]
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        if j >= len(text):
+            continue
+        k = j + 1
+        while k < len(text) and text[k].isspace():
+            k += 1
+        if k >= len(text) or text[k] != "{":
+            continue
+        depth, l = 0, k
+        quote = None
+        while l < len(text):
+            c = text[l]
+            if quote:
+                if c == "\\" and l + 1 < len(text):
+                    l += 2
+                    continue
+                if c == quote:
+                    quote = None
+            elif c in "\"'":
+                quote = c
+            elif c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            l += 1
+        if l >= len(text):
+            continue
+        # text 只含花括号内部内容: 补丁替换区间为 [open+1, close)
+        blocks.append({"start": m.start(), "open": k, "close": l, "text": text[k + 1:l]})
+    return blocks
+
+
+def _switch_case_lines(block_text: str) -> list[dict]:
+    """提取块内 case 标签行 (行首锚定, 不含嵌套 switch 内部; Ghidra 输出逐行一个标签)."""
+    out: list[dict] = []
+    pos = 0
+    for line in block_text.splitlines(keepends=True):
+        m = re.match(r"^(\s*)case\s+([0-9A-Za-z_]+)\s*:\s*$", line.rstrip("\r\n"))
+        if m:
+            out.append({"rel_start": pos, "indent": m.group(1),
+                        "token": m.group(2), "value": _parse_c_int(m.group(2)),
+                        "line": line})
+        pos += len(line)
+    return out
+
+
+def apply_switch_recovery(raw: dict, export: dict) -> list[dict]:
+    """按 ExportFunctions 导出的 switch_recovery 元数据修补伪代码 switch (G21).
+
+    两层修补:
+      1. 地址标签模式 (JumpBasicOverride 的 trivial 回退): 伪代码 `switch(load(table))`
+         的 case 值是 flat 地址 (load_base + 表中偏移), 而 16 位程序从表里读到的是段内
+         偏移 -> 把 case 标签重写为模块内偏移, 使分支真正命中;
+      2. 下标模式: 表里有重复目标时反编译器的 trialNorm 在所有唯一目标见完后即停,
+         表尾指向已见目标的索引会丢失 (值落到 default 处理块) -> 按表序把缺失 case
+         标签补到同目标的已有 case 标签上 (`case 5:` -> `case 5:\ncase 13:`).
+         若缺失 case 的目标正由 default 块处理 (covers), 无需补标签.
+    无法识别 (标签既非下标也非目标地址) 时保持原样并记录 status=unrecognized.
+    """
+    metas = export.get("switch_recovery") or []
+    if not metas:
+        return []
+    try:
+        load_base = int(str((export.get("program") or {}).get("load_base", "0x0")), 16)
+    except ValueError:
+        load_base = 0
+    summary: list[dict] = []
+    for meta in metas:
+        rec = {"jump": meta.get("jump"), "function": meta.get("function"),
+               "entries": meta.get("entries"), "table": meta.get("table")}
+        fn_name = meta.get("function")
+        info = raw.get(fn_name)
+        if info is None or not info.get("pc"):
+            rec["status"] = "function_not_found"
+            summary.append(rec)
+            continue
+        pc = info["pc"]
+        words = [int(w) for w in (meta.get("words") or [])]
+        if not words:
+            rec["status"] = "empty_table"
+            summary.append(rec)
+            continue
+        entries = len(words)
+        blocks = _find_switch_blocks(pc)
+        if not blocks:
+            rec["status"] = "no_switch_block"
+            summary.append(rec)
+            continue
+        # 关联函数内正确的 switch 块: 优先按 override_jmp_<seg>_<off>_case_ 标签里的跳转偏移
+        jump_flat = _parse_c_int(meta.get("jump") or "")
+        jump_off = (jump_flat - load_base) if (jump_flat is not None and jump_flat >= load_base) else jump_flat
+        target = None
+        if jump_off is not None:
+            for b in blocks:
+                for m in re.finditer(r"override_jmp_[0-9a-fA-F]+_([0-9a-fA-F]+)_case_", b["text"]):
+                    if int(m.group(1), 16) == jump_off:
+                        target = b
+                        break
+                if target is not None:
+                    break
+        if target is None and len(blocks) == 1:
+            target = blocks[0]
+        if target is None:
+            rec["status"] = "switch_block_ambiguous"
+            rec["switch_blocks"] = len(blocks)
+            summary.append(rec)
+            continue
+        base_off = target["open"] + 1
+        labels = _switch_case_lines(target["text"])
+        vals = [c["value"] for c in labels if c["value"] is not None]
+        word_set = set(words)
+        if not vals:
+            rec["status"] = "no_case_labels"
+            summary.append(rec)
+            continue
+
+        # ---- 模式 1: 地址标签 (flat 地址 = load_base + 段内偏移) ----
+        if all(v >= load_base and (v - load_base) in word_set for v in vals):
+            new_block = target["text"]
+            changed = []
+            for c in sorted(labels, key=lambda x: x["rel_start"], reverse=True):
+                v = c["value"]
+                if v is None:
+                    continue
+                off = v - load_base
+                new_tok = f"0x{off:x}"
+                new_line = f"{c['indent']}case {new_tok}:\n"
+                if c["line"].endswith("\r\n"):
+                    new_line = f"{c['indent']}case {new_tok}:\r\n"
+                rs = c["rel_start"]
+                re_end = rs + len(c["line"])
+                new_block = new_block[:rs] + new_line + new_block[re_end:]
+                changed.append({"from": v, "to": off})
+            info["pc"] = pc[:base_off] + new_block + pc[base_off + len(target["text"]):]
+            rec.update({"status": "ok", "mode": "address", "relabeled": changed})
+            summary.append(rec)
+            continue
+
+        # ---- 模式 2: 下标标签 (case 值 = 表索引 0..entries-1) ----
+        if all(0 <= v < entries for v in vals):
+            uniq = set(words)
+            seen: set[int] = set()
+            last_j = entries - 1
+            for i, w in enumerate(words):
+                seen.add(w)
+                if len(seen) == len(uniq):
+                    last_j = i
+                    break
+            missing = list(range(last_j + 1, entries))
+            label_by_val: dict[int, dict] = {}
+            for c in labels:
+                if c["value"] is not None and c["value"] not in label_by_val:
+                    label_by_val[c["value"]] = c
+            has_default = bool(re.search(r"^\s*default\s*:", target["text"], re.M))
+            inserts: dict[int, list[int]] = {}   # anchor rel_start -> [new case values]
+            default_covered: list[int] = []
+            unresolved: list[int] = []
+            for k in missing:
+                w = words[k]
+                j_anchor = next((j for j in range(0, k)
+                                 if words[j] == w and j in label_by_val), None)
+                if j_anchor is not None:
+                    anchor = label_by_val[j_anchor]["rel_start"]
+                    inserts.setdefault(anchor, []).append(k)
+                elif has_default:
+                    default_covered.append(k)
+                else:
+                    unresolved.append(k)
+            new_block = target["text"]
+            if inserts:
+                # 从后往前插, 保持偏移; 每个锚点按升序排 case 标签
+                lines = new_block.splitlines(keepends=True)
+                # 建立 rel_start -> line index
+                starts, p = [], 0
+                for ln in lines:
+                    starts.append(p)
+                    p += len(ln)
+                start_to_idx = {s: i for i, s in enumerate(starts)}
+                for anchor in sorted(inserts, reverse=True):
+                    idx = start_to_idx.get(anchor)
+                    if idx is None:
+                        continue
+                    anchor_line = lines[idx]
+                    indent = re.match(r"^(\s*)", anchor_line).group(1)
+                    nl = "\r\n" if anchor_line.endswith("\r\n") else "\n"
+                    add = "".join(f"{indent}case {k}:{nl}" for k in sorted(inserts[anchor]))
+                    lines.insert(idx + 1, add)
+                new_block = "".join(lines)
+            info["pc"] = pc[:base_off] + new_block + pc[base_off + len(target["text"]):]
+            rec.update({"status": "ok" if not unresolved else "partial", "mode": "index",
+                        "last_emitted": last_j, "patched_cases": sorted(
+                            k for ks in inserts.values() for k in ks),
+                        "default_covers": default_covered,
+                        "unresolved": unresolved})
+            summary.append(rec)
+            continue
+
+        rec["status"] = "unrecognized"
+        rec["labels"] = vals[:20]
+        summary.append(rec)
+    return summary
+
+
+DANGLING_LABEL_RE = re.compile(r"^(\s*)(case\s+[^:]+|default)\s*:\s*$")
+
+
+def fix_dangling_labels(text: str) -> str:
+    """C89/WATCOM E1084: case/default 标签后必须跟语句.
+
+    G21 的 JumpTable override 生成的 switch 尾部常有空 case 直接撞上 `}`,
+    例如 `case 0x11:` 后紧跟 `}` -> 在标签行末尾补空语句 `;`.
+    """
+    lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    for i, line in enumerate(lines):
+        raw = line.rstrip("\r\n")
+        if DANGLING_LABEL_RE.match(raw):
+            j = i + 1
+            while j < len(lines) and lines[j].strip() == "":
+                j += 1
+            if j >= len(lines) or lines[j].lstrip().startswith("}"):
+                nl = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+                line = raw + " ;" + nl
+        out.append(line)
+    return "".join(out)
+
+
 def translate_function(name: str, pc: str, smap: dict[str, str]) -> dict | None:
     m = SIG_RE.search(pc)
     if not m:
@@ -235,6 +491,7 @@ def translate_function(name: str, pc: str, smap: dict[str, str]) -> dict | None:
     body = pc[m.end() - 1:]                       # 含开头 '{'
     body = apply_symbols(normalize(body), smap)
     body = fix_stack_alias(body)
+    body = fix_dangling_labels(body)
     # 局部变量声明里若出现 code *x 已由 typedef 支持
     fname = smap.get(name, name)
     # 统一 long 返回: Ghidra 的 void/指针返回常被其自身用在表达式里 (E1052),
@@ -1061,6 +1318,8 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
             raise ValueError("--shadow-mem 需要 --orig-exe 指向原始 MZ 可执行文件")
         shadow_lay = shadow_layout(export, orig_exe)
     raw = split_functions(export)
+    # P13/G21: 恢复后的 switch 伪代码补丁 (重复目标丢 case / trivial 回退地址标签)
+    switch_recovery = apply_switch_recovery(raw, export)
     smap = symbol_map(export.get("functions", []))
     functions, skipped = [], []
     for name, info in raw.items():
@@ -1270,6 +1529,7 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         }, ensure_ascii=False, indent=2), encoding="utf-8")
     result = {
         "ghidra": str(ghidra_json), "recon_c": str(out_path),
+        "switch_recovery": switch_recovery,
         "functions_total": len(export.get("functions", [])),
         "functions_translated": len(functions), "skipped": len(skipped),
         "compile_ok": r["ok"], "compile_rounds": len(history),
