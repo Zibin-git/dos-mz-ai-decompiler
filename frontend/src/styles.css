@@ -80,3 +80,29 @@ h1 .sub { font-size: 12px; color: var(--muted); font-weight: 400; margin-left: 8
 .qcard .qcard-kind { color: #d29922; margin-right: 8px; }
 .qcard .qcard-loc { color: var(--muted); font-size: 11px; }
 .qcard p { margin: 4px 0 0; line-height: 1.6; }
+
+.probe-panel { margin-top: 16px; background: var(--card); border: 1px solid var(--border);
+  border-radius: 12px; padding: 10px 14px; }
+.probe-panel h3 { font-size: 13px; font-weight: 500; color: var(--muted); margin: 4px 0 10px; }
+.probe-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.probe-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+.probe-grid input, .probe-grid textarea, .probe-feedback input, .probe-feedback select {
+  background: var(--bg); color: var(--fg); border: 1px solid var(--border);
+  border-radius: 8px; padding: 8px 10px; font-size: 13px; width: 100%; }
+.probe-run { margin-top: 10px; background: #2f6fed; color: #fff; border: 0;
+  border-radius: 8px; padding: 8px 16px; font-size: 13px; cursor: pointer; }
+.probe-run:disabled { opacity: .45; cursor: default; }
+.probe-result { margin-top: 12px; }
+.probe-answer p { font-size: 13px; white-space: pre-wrap; }
+.probe-warning { color: var(--warn); font-size: 12px; margin: 6px 0; }
+.probe-runs { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
+.probe-runs pre, .probe-compare pre, .probe-feedback pre { background: var(--bg);
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px; overflow: auto;
+  font-size: 11px; max-height: 220px; }
+.probe-compare { margin-top: 8px; font-size: 12px; }
+.probe-feedback { margin-top: 10px; border-top: 1px solid var(--border); padding-top: 8px; }
+.probe-feedback > div { display: flex; gap: 6px; align-items: center; margin: 6px 0; }
+.probe-feedback button { background: var(--border); color: var(--fg); border: 0;
+  border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer; }
+.probe-feedback button.sel { background: var(--accent); color: #fff; }
+.probe-feedback label { display: flex; align-items: center; gap: 6px; margin-left: 8px; }

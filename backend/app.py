@@ -55,6 +55,23 @@ class AskReq(BaseModel):
     question: str
 
 
+class ProbeReq(BaseModel):
+    task_id: str
+    question: str
+    cmdline: str = "prog.exe > out.txt"
+    input_files: dict[str, str] | None = None
+    recon_exe: str | None = None
+    timeout: int = 120
+
+
+class FeedbackReq(BaseModel):
+    task_id: str
+    probe: dict
+    user_answer_correct: bool | None = None
+    experience_score: int = 0
+    comment: str = ""
+
+
 def _pipeline(task_id: str, dynamic: bool):
     try:
         t = TASKS[task_id]
@@ -190,6 +207,36 @@ def ask(req: AskReq):
     import p5_qa_rag
     return p5_qa_rag.answer(req.question, t["static"],
                             t.get("report"), t.get("trace"))
+
+
+@app.post("/api/probe")
+def probe(req: ProbeReq):
+    """用户定向探针: 同条件下双跑原 exe 与 recon exe, 以原 exe 为 ground truth."""
+    t = TASKS.get(req.task_id)
+    if not t:
+        raise HTTPException(404, "task 不存在")
+    import probe_service
+    try:
+        return probe_service.run_probe(
+            t, req.question, req.cmdline, req.input_files, req.recon_exe, req.timeout)
+    except (ValueError, FileNotFoundError) as e:
+        raise HTTPException(400, str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, f"probe 运行失败: {type(e).__name__}: {e}") from e
+
+
+@app.post("/api/probe/feedback")
+def probe_feedback(req: FeedbackReq):
+    """把用户对一次双跑的答案/体验反馈写回 QAS-H。"""
+    import qas_h
+    rec = qas_h.record(req.probe, req.model_dump(exclude={"task_id", "probe"}))
+    return {"record": rec, "score": qas_h.score()}
+
+
+@app.get("/api/qas-h")
+def qas_h_status():
+    import qas_h
+    return {"score": qas_h.score(), "records": qas_h.all_records()}
 
 
 @app.get("/api/env")

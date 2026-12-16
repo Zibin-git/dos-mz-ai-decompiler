@@ -54,6 +54,38 @@ interface AskResult {
   cards: QuestionCard[];
 }
 
+interface ProbeRun {
+  sha256?: string;
+  length?: number;
+  exit_code?: number | null;
+  out_preview?: string;
+  trace_path?: string;
+  conf_signature?: string;
+}
+
+interface ProbeResult {
+  task_id?: string;
+  probe_id?: string;
+  question: string;
+  scenario: { cmdline: string; input_files: Record<string, number>; timeout: number };
+  engine: string;
+  orig?: ProbeRun | null;
+  recon?: ProbeRun | null;
+  comparison?: { parity?: boolean; checks?: Record<string, boolean>; first_diff?: unknown } | null;
+  answer: string;
+  evidence: { id: string; kind: string; loc: string; text?: string }[];
+  warning?: string | null;
+}
+
+interface QasHScore {
+  records: number;
+  answer_accuracy: number | null;
+  behavior_match_rate: number | null;
+  experience_identical_rate: number | null;
+  scenario_coverage: number;
+  QAS_H: number | null;
+}
+
 export default function App() {
   const [task, setTask] = useState<Task | null>(null);
   const [selected, setSelected] = useState<FnInfo | null>(null);
@@ -64,6 +96,17 @@ export default function App() {
   const [asking, setAsking] = useState(false);
   const [openEvidence, setOpenEvidence] = useState<string | null>(null);
   const pollRef = useRef<number | null>(null);
+
+  const [probeQuestion, setProbeQuestion] = useState("");
+  const [probeCmdline, setProbeCmdline] = useState("prog.exe > out.txt");
+  const [probeInputs, setProbeInputs] = useState("");
+  const [probeRecon, setProbeRecon] = useState("");
+  const [probeResult, setProbeResult] = useState<ProbeResult | null>(null);
+  const [probing, setProbing] = useState(false);
+  const [answerCorrect, setAnswerCorrect] = useState<boolean | null>(null);
+  const [experienceScore, setExperienceScore] = useState(0);
+  const [feedbackComment, setFeedbackComment] = useState("");
+  const [qasScore, setQasScore] = useState<QasHScore | null>(null);
 
   const ask = async () => {
     if (!task || !question.trim() || asking) return;
@@ -81,6 +124,65 @@ export default function App() {
                      ambiguities: [], cards: [] });
     } finally {
       setAsking(false);
+    }
+  };
+
+  const runProbe = async () => {
+    if (!task || !probeQuestion.trim() || probing) return;
+    const inputs: Record<string, string> = {};
+    for (const line of probeInputs.split(/\r?\n/)) {
+      const s = line.trim();
+      if (!s || s.startsWith("#")) continue;
+      const eq = s.indexOf("=");
+      if (eq > 0) inputs[s.slice(0, eq).trim()] = s.slice(eq + 1);
+    }
+    setProbing(true);
+    setProbeResult(null);
+    setQasScore(null);
+    setAnswerCorrect(null);
+    try {
+      const r = await fetch("/api/probe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          task_id: task.id,
+          question: probeQuestion.trim(),
+          cmdline: probeCmdline,
+          input_files: inputs,
+          recon_exe: probeRecon.trim() || null,
+        }),
+      });
+      if (!r.ok) throw new Error((await r.json()).detail ?? `HTTP ${r.status}`);
+      setProbeResult(await r.json());
+    } catch (e) {
+      setProbeResult({ question: probeQuestion, scenario: { cmdline: probeCmdline,
+        input_files: {}, timeout: 120 }, engine: "error", answer: `探针失败: ${e}`,
+        evidence: [], warning: String(e) });
+    } finally {
+      setProbing(false);
+    }
+  };
+
+  const sendFeedback = async () => {
+    if (!probeResult || !task) return;
+    try {
+      const r = await fetch("/api/probe/feedback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          task_id: task.id,
+          probe: probeResult,
+          user_answer_correct: answerCorrect,
+          experience_score: experienceScore,
+          comment: feedbackComment,
+        }),
+      });
+      if (!r.ok) throw new Error((await r.json()).detail ?? `HTTP ${r.status}`);
+      const d = await r.json();
+      setQasScore(d.score);
+    } catch (e) {
+      setQasScore({ records: 0, answer_accuracy: null, behavior_match_rate: null,
+        experience_identical_rate: null, scenario_coverage: 0, QAS_H: null });
     }
   };
 
@@ -262,6 +364,70 @@ export default function App() {
                   ))}
                 </div>
               )}
+            </div>
+          )}
+        </section>
+      )}
+
+      {task?.status === "done" && (
+        <section className="probe-panel">
+          <h3>QAS-H · 用户定向双跑（原 exe = ground truth）</h3>
+          <div className="probe-grid">
+            <label>你想问的条件/参数
+              <input value={probeQuestion} onChange={(e) => setProbeQuestion(e.target.value)}
+                placeholder="例：传入 /I 开关时输出什么？退出码多少？" />
+            </label>
+            <label>DOS 命令行
+              <input value={probeCmdline} onChange={(e) => setProbeCmdline(e.target.value)}
+                placeholder="prog.exe < INPUT.TXT > out.txt" />
+            </label>
+            <label>输入文件（每行 NAME=内容）
+              <textarea value={probeInputs} onChange={(e) => setProbeInputs(e.target.value)}
+                rows={3} placeholder="INPUT.TXT=alpha\r\nbeta" />
+            </label>
+            <label>recon exe 路径（可选；默认取分析报告的 obj）
+              <input value={probeRecon} onChange={(e) => setProbeRecon(e.target.value)}
+                placeholder="D:/tmp/.../new.exe" />
+            </label>
+          </div>
+          <button className="probe-run" onClick={() => void runProbe()} disabled={probing || !probeQuestion.trim()}>
+            {probing ? "双跑中…" : "按此条件双跑"}
+          </button>
+
+          {probeResult && (
+            <div className="probe-result">
+              <div className="probe-answer"><b>答案</b><p>{probeResult.answer}</p></div>
+              {probeResult.warning && <div className="probe-warning">{probeResult.warning}</div>}
+              <div className="probe-runs">
+                <div><b>原 exe</b><pre>{JSON.stringify(probeResult.orig, null, 2)}</pre></div>
+                <div><b>recon exe</b><pre>{JSON.stringify(probeResult.recon, null, 2)}</pre></div>
+              </div>
+              {probeResult.comparison && (
+                <div className="probe-compare">
+                  <b>一致性</b> {probeResult.comparison.parity ? "通过" : "未通过"}
+                  <pre>{JSON.stringify(probeResult.comparison.checks, null, 2)}</pre>
+                </div>
+              )}
+              <div className="probe-feedback">
+                <b>你的反馈（写入 QAS-H）</b>
+                <div>
+                  <button onClick={() => setAnswerCorrect(true)} className={answerCorrect === true ? "sel" : ""}>答案正确</button>
+                  <button onClick={() => setAnswerCorrect(false)} className={answerCorrect === false ? "sel" : ""}>答案错误</button>
+                  <button onClick={() => setAnswerCorrect(null)} className={answerCorrect === null ? "sel" : ""}>未判定</button>
+                  <label>体验差异
+                    <select value={experienceScore} onChange={(e) => setExperienceScore(Number(e.target.value))}>
+                      <option value={0}>0 无差异</option>
+                      <option value={1}>1 轻微</option>
+                      <option value={2}>2 明显</option>
+                      <option value={3}>3 严重</option>
+                    </select>
+                  </label>
+                </div>
+                <input value={feedbackComment} onChange={(e) => setFeedbackComment(e.target.value)}
+                  placeholder="补充：哪个输出/交互让你感觉不同？" />
+                <button onClick={() => void sendFeedback()}>提交反馈</button>
+                {qasScore && <pre>{JSON.stringify(qasScore, null, 2)}</pre>}
+              </div>
             </div>
           )}
         </section>
