@@ -41,3 +41,5 @@
 | P2-G27b | 同阶段迭代：消除函数指针跳飞 + 跳板别名 | find `ah_set 35/40, unmapped 0`；500k 指令 `error=None / low_writes=0 / DS=0x822`；65 次真实 INT21 | 剩余 5 处静态 AH=None；recon 反复 AH=01 读入，无输出/退出，下一步处理寄存器 ABI 与流模型 |
 
 | P2-G22b | 字符串 xref 扩到 LEA/指针表 | mem 4 串(+2 表)、mode 5 串(+4)、xcopy 5 串(+2)；find 仍 3 串；新增 1 条单测 | LEA 在样本中未命中；表间接证据用 kind 标注，避免当作直接引用 |
+
+| P1-emu | DOSBox-X 缺失时探针降级 | 全量 137 passed（新增 2 条 P1 降级路径单测）；smoke 9/9 | 端到端 run_probe 仍被沙箱策略拦截（SIGTERM），只以 mock 单测覆盖；不等价 DOSBox-X parity |

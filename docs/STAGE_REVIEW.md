@@ -132,3 +132,15 @@
   near/far 表三类。
 - Gap：LEA 在这批 Watcom 样本里没有命中，属于防御性扩展；表间接可能有
   误报，已用 `kind` 标记供消费方降权。
+
+### P1 追加轮：探针在无 DOSBox-X 环境下降级为 emu_probe
+
+- `backend/probe_service.py` 在 DOSBox-X 不可用时不再只返回 `engine=unavailable`，
+  改用 `emu_probe --dos-services` 对原 exe 与 recon exe 各跑一次，返回
+  `engine=emu_probe`、stdout SHA256/长度、退出码、指令数、低区写、中断数与
+  降级 parity checks；warning 明确声明命令行重定向/文件系统不在此模拟范围。
+- 前端无需改动：`orig/recon/comparison` 字段兼容，`_public_run` 追加
+  `done/insn_count/low_writes/intrs` 供展示。
+- 单测：原 `unavailable` 用例改为验证降级路径，另加 divergence 检查，共 7 条。
+- 本机真实端到端 `run_probe` 调用再次被沙箱安全策略拦截（SIGTERM），未强行
+  重试；这里只声明单测覆盖的降级路径，不冒充 DOSBox-X parity 已验收。

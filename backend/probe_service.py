@@ -20,6 +20,7 @@ for _p in (str(ROOT / "tools"), str(ROOT / "backend"), str(ROOT / "emulator")):
 import dosboxx_runner  # noqa: E402
 import rerun_parity as rp  # noqa: E402
 import platform_env as penv  # noqa: E402
+import emu_probe  # noqa: E402
 
 _ALLOWED_CMD = re.compile(r"^[\w\s./\\:|,;<>\"'\-]+$")
 _DOS83 = re.compile(r"^[A-Za-z0-9_!#$%&'{}()\-@^`~]{1,8}$")
@@ -89,7 +90,43 @@ def _public_run(run: dict | None) -> dict | None:
         "trace_path": run.get("trace_path"),
         "conf_signature": run.get("conf_signature"),
         "stderr_tail": run.get("stderr_tail"),
+        "done": run.get("done"),
+        "insn_count": run.get("insn_count"),
+        "low_writes": run.get("low_writes"),
+        "intrs": run.get("intrs"),
     }
+
+
+def _emu_run(path: Path, max_insn: int = 200_000) -> dict:
+    """DOSBox-X 不可用时的降级实跑: unicorn + 最小 DOS 服务模拟."""
+    r = emu_probe.run_exe(path, max_insn=max_insn, dos_services=True)
+    raw = (r.get("stdout") or "").encode("latin-1", errors="replace")
+    return {
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "length": len(raw),
+        "exit_code": r.get("exit"),
+        "out_bytes": raw,
+        "trace_path": None,
+        "conf_signature": "emu_probe:16bit:minimal-dos",
+        "stderr_tail": str(r.get("error") or "")[-400:],
+        "done": r.get("done"),
+        "insn_count": r.get("insn_count"),
+        "low_writes": len(r.get("low_writes") or []),
+        "unimplemented": r.get("unimplemented") or [],
+        "intrs": len(r.get("intrs") or []),
+    }
+
+
+def _emu_comparison(orig: dict, recon: dict) -> dict:
+    checks = {
+        "stdout_sha256": orig["sha256"] == recon["sha256"],
+        "stdout_length": orig["length"] == recon["length"],
+        "exit_code": orig["exit_code"] == recon["exit_code"],
+        "no_low_writes": recon["low_writes"] == 0,
+        "no_cpu_error": recon["done"] not in ("cpu_error", "too_many_intrs"),
+    }
+    return {"parity": all(checks.values()), "checks": checks,
+            "method": "emu_probe (降级, 不等价 DOSBox-X parity)"}
 
 
 def _derived_answer(question: str, orig: dict, recon: dict | None, comparison: dict | None) -> str:
@@ -132,7 +169,34 @@ def run_probe(task: dict, question: str, cmdline: str = "prog.exe > out.txt",
                     "orig": None, "recon": None, "comparison": None,
                     "answer": "", "evidence": [], "warning": None}
     if result["engine"] == "unavailable":
-        result["warning"] = "DOSBox-X 不可用；需要在本机安装并配置 DOSBOXX_HOME/DOSBOXX_BIN"
+        # 不把用户的问题丢进黑盒: 用 unicorn 探针给出可回溯的降级证据,
+        # 并明确声明它不等于 DOSBox-X parity (无命令行/文件系统语义).
+        result["engine"] = "emu_probe"
+        result["warning"] = ("DOSBox-X 不可用；已降级为 unicorn 最小 DOS 服务探针，"
+                             "命令行/文件重定向不受模拟，结果仅供观察，不等价 parity")
+        try:
+            orig_run = _emu_run(orig_exe)
+            result["orig"] = _public_run(orig_run)
+            result["evidence"].append({"id": "P001E", "kind": "original_emu_run",
+                                       "loc": f"probe:{probe_hash}:orig:emu",
+                                       "text": f"done={orig_run['done']} "
+                                               f"insn={orig_run['insn_count']} "
+                                               f"sha256={orig_run['sha256']}"})
+            recon_path = resolve_recon_exe(task, recon_exe)
+            if recon_path:
+                recon_run = _emu_run(recon_path)
+                result["recon"] = _public_run(recon_run)
+                result["comparison"] = _emu_comparison(orig_run, recon_run)
+                result["evidence"].append({"id": "P002E", "kind": "recon_emu_run",
+                                           "loc": f"probe:{probe_hash}:recon:emu",
+                                           "text": f"done={recon_run['done']} "
+                                                   f"parity={result['comparison']['parity']}"})
+            else:
+                result["warning"] += "；未找到 recon exe"
+            result["answer"] = _derived_answer(question, orig_run, result["recon"],
+                                               result["comparison"])
+        except Exception as e:  # noqa: BLE001
+            result["warning"] += f"；探针失败: {type(e).__name__}: {e}"
         return result
 
     work = penv.work_dir("probe", probe_hash)
