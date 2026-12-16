@@ -56,6 +56,35 @@ class StringXrefTest(unittest.TestCase):
             self.assertEqual(out["strings_bound"], 1)
             self.assertEqual(out["xrefs"][0]["function"], "FUN_1000_0010")
             self.assertEqual(out["xrefs"][0]["reg"], "AX")
+            self.assertEqual(out["xrefs"][0]["kind"], "mov_imm16")
+
+    def test_binds_lea_and_pointer_table(self):
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "t.exe"
+            header = bytearray(32)
+            struct.pack_into("<14H", header, 0, 0x5A4D, 0, 2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+            image = bytearray(0x400)
+            image[0x100:0x102] = b"hi$"
+            # pointer table @0x200: near offset 0x100, then far pair seg 0x12ba / off 0x100
+            struct.pack_into("<HHH", image, 0x200, 0x100, 0x12BA, 0x100)
+            # LEA DX,[0x100] = 8d 16 00 01
+            image[0x10:0x14] = bytes.fromhex("8d160001")
+            # MOV AX,0x200 then MOV BX,0x202 (two table styles)
+            image[0x20] = 0xB8
+            struct.pack_into("<H", image, 0x21, 0x200)
+            image[0x24] = 0xBB
+            struct.pack_into("<H", image, 0x25, 0x202)
+            exe.write_bytes(bytes(header) + bytes(image))
+            export = {"program": {"load_base": "0x10000"},
+                      "strings": [{"addr": "0x10100", "value": "hi$"}],
+                      "functions": [{"name": "FUN_1000_0010", "entry": "0x10010", "size": 0x20}]}
+            out = string_xref.build_xrefs(export, exe)
+            kinds = {x["kind"] for x in out["xrefs"]}
+            self.assertIn("lea", kinds)
+            self.assertIn("near_table", kinds)
+            self.assertIn("far_table", kinds)
+            self.assertEqual(out["by_kind"]["lea"], 1)
+            self.assertTrue(all(x["function"] == "FUN_1000_0010" for x in out["xrefs"]))
 
 
 if __name__ == "__main__":

@@ -120,3 +120,15 @@
   DS=0x822` 稳定；65 次真实 INT21（AH=01/30），无未实现服务；
   仍未产出 stdout / 未退出，停留在反复读键盘的循环。
 - 全量测试与冒烟在提交点复测，见 VERSION_RUNLOG。
+
+### P2/G22b 迭代：LEA 与指针表间接字符串引用
+
+- `tools/string_xref.py` 在 `MOV reg,imm16` 之外新增两类证据：
+  `LEA r16,[imm16]`（`8D /r`, mod=00 rm=110）与「imm16 指向 near/far 字符串
+  指针表」。每条 xref 带 `kind`，p9 报告新增 `by_kind`，recon C 注释同时标出
+  证据类型；仍不强行生成无依据的 C 语句。
+- 实测：find 无新增（它只用直接 MOV）；mem 4 串（+2 表间接）、mode 5 串
+  （+4）、xcopy 5 串（+2）；edlin 2、edit 0 不变。新单测 1 条覆盖 LEA 与
+  near/far 表三类。
+- Gap：LEA 在这批 Watcom 样本里没有命中，属于防御性扩展；表间接可能有
+  误报，已用 `kind` 标记供消费方降权。

@@ -806,7 +806,7 @@ def emit_c(functions: list[dict], order: list[str], smap: dict[str, str],
             name = smap.get(x.get("function"), x.get("function", "?"))
             val = str(x.get("value") or "").replace("\n", "\\n").replace("\r", "\\r").replace("*/", "* /")
             out.append(f"/* {name} <- {x.get('string')} @{x.get('site')} "
-                       f"{x.get('reg')}: {val[:120]} */")
+                       f"{x.get('reg')} [{x.get('kind', 'mov_imm16')}]: {val[:120]} */")
     out.append("")
     for n in order:
         f = by_name.get(n)
@@ -1790,6 +1790,7 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
                        if svc else {"enabled": False}),
         "string_xrefs": ({"sites": len(string_xrefs.get("xrefs") or []),
                           "strings_bound": string_xrefs.get("strings_bound"),
+                          "by_kind": string_xrefs.get("by_kind"),
                           "functions": string_xrefs.get("functions_with_xrefs")}
                          if string_xrefs else None),
         "compiled_body_ratio": round((len(functions) - len(stubbed)) / max(1, len(functions)), 4),
