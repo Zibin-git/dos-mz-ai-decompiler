@@ -23,9 +23,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -446,7 +448,8 @@ def cast_pointer_args(functions: list[dict]) -> int:
 def emit_c(functions: list[dict], order: list[str], smap: dict[str, str],
            stubbed: set[str], main_sym: str | None, strings: list[str] | None = None,
            globals_extra: list[str] | None = None,
-           ptr_globals: set[str] | None = None) -> str:
+           ptr_globals: set[str] | None = None,
+           zero_init_globals: bool = False) -> str:
     by_name = {f["name"]: f for f in functions}
     out = [PRELUDE, ""]
     # 预声明: 空参声明, 降低调用处参数个数不匹配的硬错误 (C89 无原型兼容)
@@ -461,7 +464,8 @@ def emit_c(functions: list[dict], order: list[str], smap: dict[str, str],
     gnames |= set(globals_extra or [])
     ptrs = ptr_globals or set()
     for sym in sorted(gnames):
-        out.append(f"unsigned short *{sym};" if sym in ptrs else f"unsigned char {sym};")
+        init = " = 0" if zero_init_globals else ""
+        out.append(f"unsigned short *{sym}{init};" if sym in ptrs else f"unsigned char {sym}{init};")
     if strings:
         out.append("/* 字符串常量表: 从 exe 字符串区恢复 (xref 未绑定) */")
         out.extend(strings)
@@ -752,10 +756,14 @@ def wcc_env() -> dict:
 ERR_RE = re.compile(r"\((\d+)\):\s*(?:Error|Fatal)!?\s*(\w+\d+):?\s*(.*)")
 
 
-def compile_c(c_path: Path, work: Path, timeout: int = 180) -> dict:
+def compile_c(c_path: Path, work: Path, timeout: int = 180,
+              flags: list[str] | None = None) -> dict:
     work.mkdir(parents=True, exist_ok=True)
     obj = work / (c_path.stem + ".obj")
-    p = subprocess.run([str(watcom_root() / "binnt" / "wcc.exe"), "-0", "-ms", "-zq", "-w0", "-e100", "-fo=" + str(obj), str(c_path)],
+    cmd = [str(watcom_root() / "binnt" / "wcc.exe"), "-0", "-ms", "-zq", "-w0", "-e100"]
+    cmd += list(flags or [])
+    cmd += ["-fo=" + str(obj), str(c_path)]
+    p = subprocess.run(cmd,
                        cwd=str(work), env=wcc_env(), capture_output=True, text=True,
                        errors="replace", timeout=timeout)
     lines = (p.stdout or "") + (p.stderr or "")
@@ -898,13 +906,160 @@ def resolve_entry(export: dict, lay: dict | None, follow_jmp: bool = False) -> d
     return info
 
 
+def shadow_layout(export: dict, orig_exe: str | Path) -> dict:
+    """G23 影子 DGROUP 布局: 从原 MZ 镜像 + Ghidra memory_blocks 还原原程序数据段.
+
+    原始 Watcom 16 位程序把数据段 DGROUP 放在 load module 内部(紧跟代码段之后),
+    启动代码 (entry/__astart) 用 DS/SS 绝对偏移读写它: 字符串表在偏移 0 起,
+    BSS 清零区 [init_len, 0x2b0b), 栈在其上方直到 stack_top。
+    - large-model 重编译把这些常量当 far 指针(段 0)访问 → `mov ds,0` 后直接写
+      线性低地址: 启动 BSS 清零 0x27a7 字节会抹掉段 0 的 DOS 内核/BDA, 随后
+      DOSBox-X 报 Illegal Unhandled Interrupt 21 并卡死在 INT 6 (G23 崩溃根因);
+    - small-model 重编译虽是 DS 相对, 但 recon 自己的栈/globals 在 DGROUP 低偏移,
+      同样被启动清零抹掉。
+    影子模式把原 DGROUP 镜像放到 DGROUP:0 的 SHADOW 段 (init 数据 + 清零区),
+    栈顶 = 原程序 SS:SP 换算到 DGROUP 的偏移, recon 自己的 C 数据排在 window 之后。
+    """
+    data = Path(orig_exe).read_bytes()
+    if data[:2] != b"MZ":
+        raise ValueError(f"not MZ: {orig_exe}")
+    (cblp, cp, crlc, cparhdr, minalloc, maxalloc, ss, sp, csum,
+     ip, _cs, lfarlc, ovno) = struct.unpack_from("<13H", data, 2)
+    hdr = cparhdr * 16
+    img = data[hdr:]
+    load_base = 0x10000
+    blocks = []
+    for b in export.get("memory_blocks") or []:
+        if b.get("name") == "HEADER":
+            continue
+        blocks.append((int(str(b["start"]), 16) - load_base,
+                       int(str(b["end"]), 16) - load_base,
+                       bool(b.get("initialized"))))
+    un = next((x for x in blocks if not x[2] and x[1] >= 0), None)
+    if un is None:
+        raise ValueError("export 缺少未初始化的 DATA memory_block, 无法确定 DGROUP 窗口")
+    data_blocks = [x for x in blocks if x[2] and x[1] >= 0 and x[1] + 1 == un[0]]
+    if not data_blocks:
+        raise ValueError("export 中未找到紧邻 DATA 的已初始化数据段块")
+    dseg = data_blocks[0][0]
+    init_len = un[0] - dseg
+    if init_len <= 0 or dseg + init_len > len(img):
+        raise ValueError(f"DGROUP 镜像范围异常: dseg={dseg:#x} init_len={init_len:#x} img={len(img):#x}")
+    init_bytes = img[dseg:dseg + init_len]
+    stack_top = ss * 16 + sp - dseg
+    if not (init_len <= stack_top < 0xFF00):
+        raise ValueError(f"栈顶偏移异常: stack_top={stack_top:#x} init_len={init_len:#x}")
+    window = max(stack_top + 0x100, un[1] - dseg + 1)
+    window = min(window, 0xF000)
+    return {
+        "orig_exe": str(orig_exe), "dseg_off": dseg, "init_len": init_len,
+        "init_bytes": init_bytes, "stack_top": stack_top, "window": window,
+        "ss": ss, "sp": sp, "cparhdr": cparhdr, "image_len": len(img),
+    }
+
+
+def emit_shadow_asm(lay: dict) -> str:
+    """生成无 CRT 的启动桩汇编 (wasm): 布置 SHADOW 段 + 自建栈 + 调 entry_."""
+    init: bytes = lay["init_bytes"]
+    tail = lay["window"] - len(init)
+    lines = ["DGROUP group SHADOW", "SHADOW segment word public 'DATA'"]
+    for i in range(0, len(init), 16):
+        chunk = init[i:i + 16]
+        lines.append("    db " + ",".join(f"0{b:02X}h" for b in chunk))
+    if tail > 0:
+        lines.append(f"    db {tail} dup (0)")
+    lines += [
+        "SHADOW ends",
+        "_TEXT segment word public 'CODE'",
+        "    assume cs:_TEXT, ds:DGROUP, ss:DGROUP",
+        "    extrn entry_:near",
+        "    public _cstart_",
+        "    public _small_code_",
+        "_cstart_ proc near",
+        "    mov bx, DGROUP",
+        "    mov es, bx",
+        f"    mov di, {len(init)}",
+        f"    mov cx, {max(0, tail)}",
+        "    xor al, al",
+        "    cld",
+        "    rep stosb",
+        "    mov ds, bx",
+        "    mov ss, bx",
+        f"    mov sp, {lay['stack_top']}",
+        "    call entry_",
+        "    mov ax, 4c00h",
+        "    int 21h",
+        "_cstart_ endp",
+        "_small_code_ label byte",
+        "_TEXT ends",
+        "    end",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def assemble_shadow(work: Path, asm_text: str, timeout: int = 120) -> dict:
+    work.mkdir(parents=True, exist_ok=True)
+    asm_path = work / "shadow_start.asm"
+    asm_path.write_text(asm_text, encoding="utf-8")
+    obj = work / "shadow_start.obj"
+    if obj.exists():
+        obj.unlink()
+    w = watcom_root()
+    p = subprocess.run([str(w / "binnt" / "wasm.exe"), "-0", asm_path.name],
+                       cwd=str(work), env=wcc_env(), capture_output=True, text=True,
+                       errors="replace", timeout=timeout)
+    txt = (p.stdout or "") + (p.stderr or "")
+    return {"ok": p.returncode == 0 and obj.exists(),
+            "obj": str(obj) if obj.exists() else None, "tail": txt[-800:]}
+
+
+def link_shadow(start_obj: str, objs: list[str], out_exe: Path, work: Path,
+                timeout: int = 300) -> dict:
+    """无 CRT 链接: 启动桩对象排第一 → SHADOW 段固定在 DGROUP:0; 默认库只按需
+    拉 __U4D 等算术助手, 不会拉 cstart ( _cstart_ 已由 asm 定义 )."""
+    w = watcom_root()
+    mp = work / "shadow.map"
+    cmd = [str(w / "binnt" / "wlink.exe"), "format", "dos",
+           "libpath", str(w / "lib286" / "dos"), "libpath", str(w / "lib286"),
+           "option", "start=_cstart_", "option", f"map={mp}",
+           "name", str(out_exe), "file", ",".join([start_obj] + objs)]
+    p = subprocess.run(cmd, cwd=str(work), env=wcc_env(), capture_output=True,
+                       text=True, errors="replace", timeout=timeout)
+    txt = (p.stdout or "") + (p.stderr or "")
+    ok = p.returncode == 0 and out_exe.exists() and out_exe.stat().st_size > 0
+    return {"ok": ok, "returncode": p.returncode,
+            "map": str(mp) if mp.exists() else None, "tail": txt[-800:]}
+
+
+def parse_shadow_map(map_path: str | Path) -> dict:
+    """从 wlink map 抽取 SHADOW 段地址/大小 (校验它确实落在 DGROUP:0)."""
+    try:
+        txt = Path(map_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    info: dict = {}
+    m = re.search(r"^SHADOW\s+DATA\s+DGROUP\s+([0-9a-fA-F]{4}):([0-9a-fA-F]{4})\s+([0-9a-fA-F]{8})",
+                  txt, re.M)
+    if m:
+        info["shadow_para"] = int(m.group(1), 16)
+        info["shadow_off"] = int(m.group(2), 16)
+        info["shadow_size"] = int(m.group(3), 16)
+    return info
+
+
 def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
           seg_layout: str | None = None, entry_from_jmp: bool = False,
           prune: bool = False, blocks_out: str | None = None,
           budget_lines: int = 2000, drop_data_funcs: bool = False,
           main_entry: str | None = None, prune_root: str | None = None,
-          int21_json: str | None = None) -> dict:
+          int21_json: str | None = None, shadow_mem: bool = False,
+          orig_exe: str | None = None) -> dict:
     export = json.loads(Path(ghidra_json).read_text(encoding="utf-8"))
+    shadow_lay = None
+    if shadow_mem:
+        if not orig_exe:
+            raise ValueError("--shadow-mem 需要 --orig-exe 指向原始 MZ 可执行文件")
+        shadow_lay = shadow_layout(export, orig_exe)
     raw = split_functions(export)
     smap = symbol_map(export.get("functions", []))
     functions, skipped = [], []
@@ -1003,9 +1158,11 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
     history = []
     total_lines = sum(len(f["body"].splitlines()) for f in functions)
     groups = seg_names = None
-    if blocks:
+    if blocks and not shadow_mem:
         groups, seg_names = plan_block_chunks(order, functions, blocks, budget_lines)
     chunked = total_lines > 40000 or groups is not None
+    if shadow_mem and chunked:
+        raise ValueError("--shadow-mem 仅支持单段可容纳的样本 (总行数 >40000 需先裁剪)")
     parts: list[str] = []
     part_paths: list[Path] = []
     link_info = None
@@ -1053,12 +1210,18 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         r = {"ok": ok, "errors": [], "obj": obj_path}
     else:
         pass
+    shadow_build = None
     if not chunked:
+        # G23 影子模式: 不用 CRT(main/cstart), 由 asm 启动桩建好原 DGROUP 镜像后
+        # 直接调 entry_; 编译加 -s 去掉 __STK 栈检查 (栈由启动桩自管).
+        extra_flags = ["-s"] if shadow_mem else None
+        strings = None if shadow_mem else string_table(export)
         for rnd in range(max_rounds):
-            text = emit_c(functions, order, smap, stubbed, main_sym, string_table(export),
-                          globals_extra=extra_globals, ptr_globals=ptr_globals)
+            text = emit_c(functions, order, smap, stubbed, main_sym, strings,
+                          globals_extra=extra_globals, ptr_globals=ptr_globals,
+                          zero_init_globals=bool(shadow_mem))
             out_path.write_text(text, encoding="utf-8")
-            r = compile_c(out_path, work)
+            r = compile_c(out_path, work, flags=extra_flags)
             ranges = function_ranges(text)
             bad = sorted({ranges.get(e["line"], "?") for e in r["errors"]})
             bad = [b for b in bad if b not in ("?", "main")]
@@ -1069,6 +1232,22 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
             if not bad:
                 break
             stubbed |= set(bad)
+        if shadow_mem and r["ok"]:
+            lay = dict(shadow_lay)
+            init_bytes = lay.pop("init_bytes")
+            asm_res = assemble_shadow(work, emit_shadow_asm({**lay, "init_bytes": init_bytes}))
+            link_info = None
+            if asm_res["ok"] and r.get("obj"):
+                out_exe = work / "new.exe"
+                link_info = link_shadow(asm_res["obj"], [r["obj"]], out_exe, work)
+            ok = bool(link_info and link_info.get("ok"))
+            shadow_build = {
+                "asm_ok": asm_res["ok"], "asm_tail": asm_res["tail"][-300:],
+                "link": link_info, "ok": ok,
+            }
+            r = {"ok": ok, "errors": [], "obj": str(work / "new.exe") if ok else None}
+            if link_info and link_info.get("map"):
+                shadow_build["map"] = parse_shadow_map(link_info["map"])
     # 统计
     stub_lines = sum(len(next(f["body"] for f in functions if f["name"] == s).splitlines())
                      for s in stubbed if any(f["name"] == s for f in functions))
@@ -1113,6 +1292,18 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         "boundary": "保留控制流的可编译近似 C; 未做类型/寄存器语义还原, parity 不保证.",
     }
     # P13/G20: 机器码级 INT 21 语义恢复结果并进报告 (按 recon 符号归属, 只统计存活函数)
+    # P13/G23: 影子 DGROUP 模式报告 (布局参数 + wlink map 落位证据)
+    if shadow_lay is not None:
+        sl = {k: v for k, v in shadow_lay.items() if k != "init_bytes"}
+        sl["init_sha256"] = hashlib.sha256(shadow_lay["init_bytes"]).hexdigest()
+        if shadow_build:
+            sl.update({"asm_ok": shadow_build.get("asm_ok"),
+                       "map": shadow_build.get("map") or {},
+                       "link_ok": shadow_build.get("ok")})
+            if not shadow_build.get("ok"):
+                sl["asm_tail"] = (shadow_build.get("asm_tail") or "")[-300:]
+                sl["link_tail"] = ((shadow_build.get("link") or {}).get("tail") or "")[-300:]
+        result["shadow"] = sl
     if int21_json:
         d = json.loads(Path(int21_json).read_text(encoding="utf-8"))
         live = {f["name"] for f in functions}
@@ -1153,13 +1344,17 @@ def main():
     ap.add_argument("--main-entry", help="main_entry.json (G29 CRT 签名锁定的 user main 作 prune 根)")
     ap.add_argument("--prune-root", help="显式指定裁剪根 (C 符号 f_xxxx 或 Ghidra 原名 FUN_xxxx)")
     ap.add_argument("--int21-json", help="int21_recover.py 产出的 JSON (G20: 并入报告 dos_int21)")
+    ap.add_argument("--shadow-mem", action="store_true",
+                    help="G23: 影子 DGROUP 内存镜像 + 自建启动桩 (small model, 无 CRT)")
+    ap.add_argument("--orig-exe", help="原始 MZ 可执行文件 (shadow-mem 恢复原 DGROUP 镜像用)")
     args = ap.parse_args()
     rep = build(args.ghidra, args.out, args.rounds, seg_layout=args.seg_layout,
                 entry_from_jmp=args.entry_from_jmp, prune=args.prune,
                 blocks_out=args.blocks_out, budget_lines=args.budget_lines,
                 drop_data_funcs=args.drop_data_funcs,
                 main_entry=args.main_entry, prune_root=args.prune_root,
-                int21_json=args.int21_json)
+                int21_json=args.int21_json,
+                shadow_mem=args.shadow_mem, orig_exe=args.orig_exe)
     print(json.dumps(rep, ensure_ascii=False, indent=2)[:4000])
     if args.report:
         Path(args.report).write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding="utf-8")

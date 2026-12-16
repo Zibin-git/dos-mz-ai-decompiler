@@ -352,3 +352,72 @@ Watcom 运行时的辅助函数对：open/create、63h/66h 等，其入口无引
 p9 报告 `dos_int21` 增补 `attributed`/`uncovered_gap_sites`。
 
 **测试**：`tests/test_p13_g20.py` 增补空洞归属用例；全量 **92 passed**。
+
+### 9.4 P13-step4（G23）—— 运行期崩溃根因与影子 DGROUP 内存镜像
+
+**崩溃根因（find 实测，链路闭合到机器码层）：** 不是函数指针初始化，而是
+**入口启动代码的段/栈副作用丢失 + large-model far 指针落到段 0**：
+
+1. 原程序是 Watcom 16 位单代码段 + 单 DGROUP（数据段紧跟代码段，映像尾部 0x364 B
+   起是字符串表；启动代码 `entry → 0x1147` 用 `mov cx,0x2ba; mov es,cx` 取
+   DGROUP，`mov ss,cx; mov sp,0x3300` 切栈，`rep stosb` 清零 `0x364..0x2b0b` 的 BSS）。
+2. Ghidra 伪代码把段寄存器/栈指针赋值折叠成未初始化局部 `unaff_DS/unaff_ES`
+   （导出带 `WARNING: This function may have set the stack pointer`），recon 不执行
+   这些段切换；同时分片编译用 `-ml`（large model），伪代码里的绝对偏移常量
+   `*(T*)0x2dd`、`(char*)0x2b10` 被编译成 **far 指针且段部为 0**：
+   `mov ds,0; mov [bx],...`（反汇编 recon entry 实证）。
+3. 于是启动清零循环 `0x27a7` 字节直接写**线性 0x364..0x2b0b（段 0：IVT 尾/BDA/
+   DOS 低区/内核常驻区）**，而不是自己的数据段。DOSBox-X trace 里程序首条 DOS
+   调用 `ah=30` 后即消失，随后 `Illegal Unhandled Interrupt Called 21` ×2 并无限
+   `Called 6`——DOS 低区被抹后 INT 21 处理链失效，执行落空触发非法指令异常 6。
+4. 即便改 small model（DS 相对），原程序 DGROUP 偏移与原语义词仍不匹配：
+   recon 自己的栈/globals 在 DGROUP 低偏移，会被启动 BSS 清零抹掉；且原数据段的
+   字符串表/BSS 初始状态缺失。
+
+**修复（`tools/p9_generate.py --shadow-mem --orig-exe <orig.exe>`）：**
+- `shadow_layout(export, orig_exe)`：从原 MZ 头 + 导出 `memory_blocks` 还原 DGROUP
+  布局——`dseg_off`（紧邻未初始化 DATA 块的已初始化数据块起点）、`init_bytes`
+  （原 EXE 映像尾部 0x364..0x24d4 B 数据段初始化镜像）、`init_len`、
+  `stack_top = e_ss*16 + e_sp - dseg_off`（5 样本换算后均为 0x..10 对齐），
+  `window = max(stack_top+0x100, DATA 块尾-dseg)`。
+- `emit_shadow_asm()` + `assemble_shadow()` + `link_shadow()`：无 CRT 启动桩
+  （wasm）：`SHADOW` 段放 DGROUP:0（init 字节 + `db tail dup(0)` 清零区），
+  **不建 wlink STACK 段**避免 DGROUP 尾被推过 64 KB；启动桩 `ES=DGROUP` 清零
+  `init_len..window`，再 `DS=SS=DGROUP; SP=stack_top`，直接 `call entry_`，
+  退出走 `mov ax,4c00h; int 21h`。链接时启动桩对象排第一（保证 SHADOW 在
+  DGROUP:0），默认库只按需拉 `__U4D` 等算术助手，不拉 cstart。
+- small-model 编译加 `-s` 去掉 `__STK` 栈检查；`emit_c(zero_init_globals=True)`
+  把 g_/u_/register0x 等未初始化全局显式 `=0` 放进 `_DATA`（排在 SHADOW 之后，
+  DGROUP 内连续，不再把 `_BSS` 甩到代码段之后撑爆 64 KB）；shadow 模式跳过未
+  引用的字符串常量表。报告新增 `result.shadow`（布局参数、init sha256、
+  wlink map 中 SHADOW 段落位证据 `shadow_para/shadow_off/shadow_size`）。
+
+**静态/无头验证（`D:/tmp/p13_shadow/<name>/`，5 样本）：**
+
+| 样本 | 编译+链接 | stub | SHADOW@DGROUP | window | stack_top | init_len |
+|---|---|---|---|---|---|---|
+| find | OK | 0 | 0000:0000 / 0x3410 | 0x3410 | 0x3310 | 0x364 |
+| mem | OK | 0 | 0000:0000 / 0x9550 | 0x9550 | 0x9450 | 0x16c2 |
+| mode | OK | 1（`_DAT_0000_0463` 旧问题同基线） | 0000:0000 / 0x2e60 | 0x2e60 | 0x2d60 | 0x24d4 |
+| edlin | OK | 0 | 0000:0000 / 0x5820 | 0x5820 | 0x5720 | 0xb76 |
+| xcopy | OK | 0 | 0000:0000 / 0xa8a0 | 0xa8a0 | 0xa7a0 | 0x1390 |
+
+- 反汇编 shadow find recon `entry_`：常量地址读写全部是 `DS` 相对（无 `mov ds,0`），
+  清零循环写 `DS:0x364..0x2b0b`；g_ 全局位于 0x683e（window 之后），不重叠；
+  `SP=0x3310` 栈生长在清零区之上。
+- 新增 `tools/emu_probe.py`（unicorn 16 位真实模式无头探针；DOSBox-X 命令本轮被
+  沙箱拦截时的替代观测）：按 DOS 规则装 MZ/重定位、记录线性 <0x1000 写入、拦
+  INT 21h 退出/AH=30/AH=4A。
+  - 旧 large-model find recon：低区写入 8 处（0x2dd/0x2df/0x2c8/0x32c/0x2c0/0x364…）
+    复现段 0 破坏；
+  - 新 shadow find recon：**低区写入 0**，DS=ES=SS=DGROUP 一致，跑过启动进入主逻辑，
+    直到 `f_0d20` 的 `mov bx,[bx+0xc03]; call [bx]` 跳表调用（该表在原程序代码段，
+    Ghidra 伪代码按 DS 偏移读成 0 → 跳到数据区非法指令）——即已知 **G21 跳表**；
+    mem/mode/edlin/xcopy 同样低区写入 0、SP 贴近各自 stack_top，300k 指令预算内未
+    退出（DOS 调用的 `swi` 占位为空操作，主循环空转）——对应 **G20 DOS 服务语义**。
+- 边界：影子模式仅支持单段可容纳样本（总行数 ≤40000，xcopy 修复 STACK 后通过；
+  再大需裁剪）；mode 的 1 个 stub 与默认 large-model 基线一致（`_DAT_0000_0463`
+  未映射低区符号）。真正 parity 还差 G21 跳表与 G20 DOS 调用实现。
+
+**测试**：新增 `tests/test_p13_g23_shadow.py` 7 条（合成 MZ 布局、find 真实样本镜像、
+asm 形状/常量、zero-init 全局、map 解析、emu_probe 冒烟）；全量 **99 passed**。
