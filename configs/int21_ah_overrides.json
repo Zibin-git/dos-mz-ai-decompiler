@@ -1,0 +1,13 @@
+{
+  "note": "静态 int21_static 里 ah=null 的站点。依据机器码：FUN_1000_1976 / FUN_1000_13a6 在 INT21 后把 AX/BX/CX/DX 写入 13 字 DTA 结构，符合 DOS findfirst(4E)/findnext(4F) 调用约定。此处为分析推断，不是机器码直接证据；由 CLI --int21-ah-map 显式启用，报告会记录 overrides_applied。",
+  "evidence": {
+    "find": {
+      "FUN_1000_1976": "0x11996: int 21h 后写 13-word find 数据块；由 0x10ace 单次调用",
+      "FUN_1000_13a6": "0x113cd: int 21h 后写 13-word find 数据块；由主搜索循环 0x10340 重复调用"
+    }
+  },
+  "functions": {
+    "FUN_1000_1976": [78],
+    "FUN_1000_13a6": [79]
+  }
+}

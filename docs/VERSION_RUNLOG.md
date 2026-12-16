@@ -43,3 +43,5 @@
 | P2-G22b | 字符串 xref 扩到 LEA/指针表 | mem 4 串(+2 表)、mode 5 串(+4)、xcopy 5 串(+2)；find 仍 3 串；新增 1 条单测 | LEA 在样本中未命中；表间接证据用 kind 标注，避免当作直接引用 |
 
 | P1-emu | DOSBox-X 缺失时探针降级 | 全量 137 passed（新增 2 条 P1 降级路径单测）；smoke 9/9 | 端到端 run_probe 仍被沙箱策略拦截（SIGTERM），只以 mock 单测覆盖；不等价 DOSBox-X parity |
+
+| P2-G27c | AH 显式覆盖（findfirst/findnext） | find recon `ah_set 37/40`；1M 指令 `error=None / low_writes=0 / DS=0x822`；AH=4E 55 次 + 30 10 次；全量 138 passed | AH=4E 返回“无匹配”后仍循环，寄存器 ABI/AX:DX 残留；推断值放在可审计 JSON，默认不启用 |

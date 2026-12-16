@@ -1292,7 +1292,8 @@ def shadow_layout(export: dict, orig_exe: str | Path) -> dict:
     }
 
 
-def int21_service_map(export: dict, orig_exe: str | Path | None = None) -> dict:
+def int21_service_map(export: dict, orig_exe: str | Path | None = None,
+                      overrides: dict | None = None) -> dict:
     """P13/G27: 把 Ghidra 的 `swi(0x21)` 调用点映射回真实 INT 21h 服务号.
 
     Ghidra 把 `mov ah,NN; int 21h` 反编译成 `(code *)swi(0x21)` 调用,  AH 赋值
@@ -1357,9 +1358,14 @@ def int21_service_map(export: dict, orig_exe: str | Path | None = None) -> dict:
                     break
         except (OSError, struct.error, ValueError):
             pass
+    applied = []
+    for name, vals in (overrides or {}).items():
+        if isinstance(vals, list):
+            ah_by_fn[name] = list(vals)
+            applied.append(name)
     return {"ah_by_fn": ah_by_fn, "aliases": aliases,
             "ah_values": sorted({a for v in ah_by_fn.values() for a in v if a is not None}),
-            "sites_total": len(sites)}
+            "sites_total": len(sites), "overrides_applied": sorted(applied)}
 
 
 def rewrite_real_int21(functions: list[dict], svc: dict) -> dict:
@@ -1539,7 +1545,7 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
           main_entry: str | None = None, prune_root: str | None = None,
           int21_json: str | None = None, shadow_mem: bool = False,
           orig_exe: str | None = None, string_xrefs_json: str | None = None,
-          real_int21: bool = False) -> dict:
+          real_int21: bool = False, int21_ah_map: str | None = None) -> dict:
     export = json.loads(Path(ghidra_json).read_text(encoding="utf-8"))
     string_xrefs = (json.loads(Path(string_xrefs_json).read_text(encoding="utf-8"))
                     if string_xrefs_json and Path(string_xrefs_json).exists() else None)
@@ -1561,7 +1567,12 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
             functions.append(tr)
     # P13/G27: 影子模式下把 Ghidra 折叠掉 AH 的 swi(0x21) 还原为真实中断直调.
     # 只影响函数体源码 (不改语义控制流); 数量对不上的站点落裸 thunk 并计入 gap.
-    svc = int21_service_map(export, orig_exe) if (real_int21 and shadow_mem) else None
+    ah_overrides = None
+    if int21_ah_map and Path(int21_ah_map).exists():
+        doc = json.loads(Path(int21_ah_map).read_text(encoding="utf-8"))
+        ah_overrides = doc.get("functions", doc)
+    svc = (int21_service_map(export, orig_exe, ah_overrides)
+           if (real_int21 and shadow_mem) else None)
     int21_rewrite = rewrite_real_int21(functions, svc) if svc else None
     arity_padded = pad_missing_args(functions)
     mark_loose(functions)
@@ -1786,7 +1797,8 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         "arity_padded_calls": arity_padded,
         "real_int21": ({"enabled": True, "stats": int21_rewrite,
                         "ah_values": svc.get("ah_values"),
-                        "aliases": svc.get("aliases")}
+                        "aliases": svc.get("aliases"),
+                        "overrides_applied": svc.get("overrides_applied")}
                        if svc else {"enabled": False}),
         "string_xrefs": ({"sites": len(string_xrefs.get("xrefs") or []),
                           "strings_bound": string_xrefs.get("strings_bound"),
@@ -1859,6 +1871,8 @@ def main():
     ap.add_argument("--orig-exe", help="原始 MZ 可执行文件 (shadow-mem 恢复原 DGROUP 镜像用)")
     ap.add_argument("--real-int21", action="store_true",
                     help="G27: 把 swi(0x21) 还原为真实 INT 21h asm thunk (需 --shadow-mem --orig-exe)")
+    ap.add_argument("--int21-ah-map",
+                    help="G27: JSON {functions:{FUN_xxx:[ah,...]}} 覆盖静态无法判定的 AH")
     args = ap.parse_args()
     rep = build(args.ghidra, args.out, args.rounds, seg_layout=args.seg_layout,
                 entry_from_jmp=args.entry_from_jmp, prune=args.prune,
@@ -1867,7 +1881,7 @@ def main():
                 main_entry=args.main_entry, prune_root=args.prune_root,
                 int21_json=args.int21_json, string_xrefs_json=args.string_xrefs,
                 shadow_mem=args.shadow_mem, orig_exe=args.orig_exe,
-                real_int21=args.real_int21)
+                real_int21=args.real_int21, int21_ah_map=args.int21_ah_map)
     print(json.dumps(rep, ensure_ascii=False, indent=2)[:4000])
     if args.report:
         Path(args.report).write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding="utf-8")

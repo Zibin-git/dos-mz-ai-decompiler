@@ -144,3 +144,15 @@
 - 单测：原 `unavailable` 用例改为验证降级路径，另加 divergence 检查，共 7 条。
 - 本机真实端到端 `run_probe` 调用再次被沙箱安全策略拦截（SIGTERM），未强行
   重试；这里只声明单测覆盖的降级路径，不冒充 DOSBox-X parity 已验收。
+
+### P2/G27c：静态 AH 无法判定的站点支持显式推断覆盖
+
+- 新增 `--int21-ah-map`：JSON `{"functions":{"FUN_xxx":[ah,...]}}` 覆盖
+  `int21_static` 中 `ah=null` 的站点；报告记录 `overrides_applied`，仓库内
+  `configs/int21_ah_overrides.json` 写明推断依据（13-word DTA 写回 → findfirst
+  4E / findnext 4F），默认不启用，避免把推断伪装成机器码证据。
+- find 重建 `ah_set 37/40, raw 3`；emu_probe 1M 预算内 `error=None,
+  low_writes=0, DS=0x822`，真实 INT21 以 AH=4E(55 次)/30(10 次) 为主。
+- Gap：AH=4E 返回 0x12（无匹配）后 recon 仍循环调用 findfirst，未走到退出；
+  这是 Ghidra `__regcall` 返回值/AX:DX 语义未还原的残留，不是 INT21 分派问题。
+- 结论：本轮不再继续猜寄存器 ABI；保留已知 gap 与可复现证据，转入阶段收口。

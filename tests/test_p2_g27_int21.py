@@ -54,6 +54,15 @@ class RealInt21Test(unittest.TestCase):
             self.assertEqual(svc["aliases"], {"entry": "FUN_1000_0012"})
             self.assertEqual(svc["ah_by_fn"]["entry"], [0x4A, 0x4C])
 
+    def test_explicit_ah_overrides_replace_unknown_static_service(self):
+        export = {"program": {"load_base": "0x10000"},
+                  "int21_static": [{"addr": "0x10100", "ah": None,
+                                    "function": "FUN_1000_0100"}]}
+        svc = G.int21_service_map(export, None, {"FUN_1000_0100": [0x4E]})
+        self.assertEqual(svc["ah_by_fn"]["FUN_1000_0100"], [0x4E])
+        self.assertEqual(svc["overrides_applied"], ["FUN_1000_0100"])
+        self.assertIn(0x4E, svc["ah_values"])
+
     def test_rewrite_uses_ah_thunks_and_records_gap(self):
         svc = {"ah_by_fn": {"FUN_1000_0100": [0x4A, None, 0x30]}}
         functions = [

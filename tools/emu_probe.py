@@ -138,6 +138,9 @@ def run_exe(exe_path: str | Path, max_insn: int = 300_000,
             elif dos_services and ah == 0x0A:
                 base = (uc.reg_read(UC_X86_REG_DS) & 0xFFFF) * 16 + ent["dx"]
                 uc.mem_write(base + 1, b"\x0d\x00")
+            elif dos_services and ah in (0x4E, 0x4F):
+                # findfirst/findnext: 返回 0x12 (无匹配), 让找不到文件的程序能退出
+                uc.reg_write(UC_X86_REG_AX, 0x0012)
             elif dos_services and ah in (0x02, 0x06, 0x0E):
                 ch = (ax & 0xFF) if ah == 0x0E else (ent["dx"] & 0xFF)
                 res["stdout"] += chr(ch)
