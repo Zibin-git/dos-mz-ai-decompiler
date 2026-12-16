@@ -1292,8 +1292,98 @@ def shadow_layout(export: dict, orig_exe: str | Path) -> dict:
     }
 
 
-def emit_shadow_asm(lay: dict) -> str:
-    """生成无 CRT 的启动桩汇编 (wasm): 布置 SHADOW 段 + 自建栈 + 调 entry_."""
+def int21_service_map(export: dict, orig_exe: str | Path | None = None) -> dict:
+    """P13/G27: 把 Ghidra 的 `swi(0x21)` 调用点映射回真实 INT 21h 服务号.
+
+    Ghidra 把 `mov ah,NN; int 21h` 反编译成 `(code *)swi(0x21)` 调用,  AH 赋值
+    被折叠进返回值 (`CONCAT11(0x4c, ...)`), 生成的 C 里没有 AH —— 旧 swi 桩因此
+    永远返回 0, recon 从不产生真实 DOS 中断 (emu_probe 300k 预算 intrs=0).
+    静态导出 `int21_static` 保留了 site 地址 + ah + 所属函数, 可用「同函数内出现
+    次序」一一对应到伪代码里的 swi 调用点。
+
+    entry 是 2 字节 jmp 桩时, Ghidra 把 entry 与 jmp 目标函数分别导出; 这里跟随
+    MZ 里的短跳, 把目标函数的 ah 序列别名给 entry (find: entry → FUN_1000_1147).
+    """
+    sites = export.get("int21_static") or []
+    ah_by_fn: dict[str, list[int | None]] = {}
+    for s in sites:
+        fn = s.get("function")
+        if not fn:
+            continue
+        ah_by_fn.setdefault(fn, []).append(s.get("ah"))
+    aliases: dict[str, str] = {}
+    if orig_exe:
+        try:
+            data = Path(orig_exe).read_bytes()
+            hdr = struct.unpack_from("<H", data, 8)[0] * 16  # cparhdr 在 MZ offset 8
+            base = int(str((export.get("program") or {}).get("load_base", "0x0")), 16)
+            ef = next((f for f in export.get("functions") or [] if f.get("name") == "entry"), None)
+            if ef and 0 <= int(str(ef.get("entry", "0")), 16) - base < len(data):
+                ea = int(str(ef.get("entry", "0")), 16)
+                off = hdr + ea - base
+                if data[off] == 0xEB:  # jmp rel8
+                    target = ea + 2 + data[off + 1]
+                    hit = next((f for f in export.get("functions") or []
+                                if int(str(f.get("entry", "0")), 16) == target), None)
+                    if hit:
+                        aliases["entry"] = hit["name"]
+                        ah_by_fn["entry"] = list(ah_by_fn.get(hit["name"], []))
+        except (OSError, struct.error, ValueError):
+            pass
+    return {"ah_by_fn": ah_by_fn, "aliases": aliases,
+            "ah_values": sorted({a for v in ah_by_fn.values() for a in v if a is not None}),
+            "sites_total": len(sites)}
+
+
+def rewrite_real_int21(functions: list[dict], svc: dict) -> dict:
+    """把每个函数体中的 `swi(0x21)` 调用点替换为带 AH 的 asm thunk 直调.
+
+    直调 (`dos_int21_4a()`) 而不是经 `code *` 函数指针: 函数指针会被 wcc 编译成
+    `mov bx,<ptr>; call [bx]`, 破坏 DOS BX 入参; 直调保留全部寄存器, AH 由 thunk
+    里的 `mov ah,NN` 设置。数量对不上的函数保留裸 thunk (不设置 AH), 并计入 gap。
+    """
+    stats = {"functions": 0, "replaced": 0, "ah_set": 0, "raw": 0,
+             "unmapped": []}
+    ah_by_fn = svc.get("ah_by_fn") or {}
+    for f in functions:
+        body = f.get("body") or ""
+        if "swi(0x21)" not in body:
+            continue
+        stats["functions"] += 1
+        orig = f.get("orig") or ""
+        ahs = list(ah_by_fn.get(orig, []))
+        if len(ahs) != body.count("swi(0x21)"):
+            stats["unmapped"].append({"function": orig,
+                                      "swi_sites": body.count("swi(0x21)"),
+                                      "static_sites": len(ahs)})
+        it = iter(ahs)
+
+        def sub(m: "re.Match") -> str:
+            ah = next(it, None)
+            stats["replaced"] += 1
+            if ah is None:
+                stats["raw"] += 1
+                return "dos_int21_raw()"
+            stats["ah_set"] += 1
+            return f"dos_int21_{ah:02x}()"
+
+        # 注释里的 swi(0x21) 文本不动 (静态探针仍可识别中断号)
+        f["body"] = re.sub(r"(?<!/\*)\bswi\(0x21\)", sub, body)
+    return stats
+
+
+def real_int21_decls(svc: dict) -> str:
+    decls = [f"extern long dos_int21_{a:02x}();" for a in svc.get("ah_values") or []]
+    decls.append("extern long dos_int21_raw();")
+    return "\n".join(decls)
+
+
+def emit_shadow_asm(lay: dict, svc: dict | None = None) -> str:
+    """生成无 CRT 的启动桩汇编 (wasm): 布置 SHADOW 段 + 自建栈 + 调 entry_.
+
+    svc 非 None 时追加 INT 21h thunk: 每个 AH 一个近过程, `mov ah,NN; int 21h; ret`.
+    由 C 侧直调, 不经函数指针, 避免破坏 DS/DX/BX 的 DOS 入参寄存器。
+    """
     init: bytes = lay["init_bytes"]
     tail = lay["window"] - len(init)
     lines = ["DGROUP group SHADOW", "SHADOW segment word public 'DATA'"]
@@ -1328,6 +1418,22 @@ def emit_shadow_asm(lay: dict) -> str:
         "_TEXT ends",
         "    end",
     ]
+    if svc:
+        thunks = []
+        for ah in svc.get("ah_values") or []:
+            thunks.append(f"    public dos_int21_{ah:02x}_")
+            thunks.append(f"dos_int21_{ah:02x}_ proc near")
+            thunks.append(f"    mov ah,{ah:02x}h")
+            thunks.append("    int 21h")
+            thunks.append("    ret")
+            thunks.append(f"dos_int21_{ah:02x}_ endp")
+        thunks.append("    public dos_int21_raw_")
+        thunks.append("dos_int21_raw_ proc near")
+        thunks.append("    int 21h")
+        thunks.append("    ret")
+        thunks.append("dos_int21_raw_ endp")
+        # thunk 必须放进 _TEXT 段 (在 _TEXT ends 之前)
+        lines[-3:-3] = thunks
     return "\n".join(lines) + "\n"
 
 
@@ -1387,7 +1493,8 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
           budget_lines: int = 2000, drop_data_funcs: bool = False,
           main_entry: str | None = None, prune_root: str | None = None,
           int21_json: str | None = None, shadow_mem: bool = False,
-          orig_exe: str | None = None, string_xrefs_json: str | None = None) -> dict:
+          orig_exe: str | None = None, string_xrefs_json: str | None = None,
+          real_int21: bool = False) -> dict:
     export = json.loads(Path(ghidra_json).read_text(encoding="utf-8"))
     string_xrefs = (json.loads(Path(string_xrefs_json).read_text(encoding="utf-8"))
                     if string_xrefs_json and Path(string_xrefs_json).exists() else None)
@@ -1407,6 +1514,10 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
             skipped.append({"orig": name, "why": "no signature match / thunk"})
         else:
             functions.append(tr)
+    # P13/G27: 影子模式下把 Ghidra 折叠掉 AH 的 swi(0x21) 还原为真实中断直调.
+    # 只影响函数体源码 (不改语义控制流); 数量对不上的站点落裸 thunk 并计入 gap.
+    svc = int21_service_map(export, orig_exe) if (real_int21 and shadow_mem) else None
+    int21_rewrite = rewrite_real_int21(functions, svc) if svc else None
     arity_padded = pad_missing_args(functions)
     mark_loose(functions)
     # 被引用但 Ghidra 未导出的符号 (thunk/外部): 补桩, 保证链接闭合
@@ -1559,6 +1670,9 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
             text = emit_c(functions, order, smap, stubbed, main_sym, strings,
                           globals_extra=extra_globals, ptr_globals=ptr_globals,
                           zero_init_globals=bool(shadow_mem), string_xrefs=string_xrefs)
+            if svc:
+                text = text.replace("#include <dos.h>",
+                                    real_int21_decls(svc) + "\n#include <dos.h>", 1)
             out_path.write_text(text, encoding="utf-8")
             r = compile_c(out_path, work, flags=extra_flags)
             ranges = function_ranges(text)
@@ -1574,7 +1688,7 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         if shadow_mem and r["ok"]:
             lay = dict(shadow_lay)
             init_bytes = lay.pop("init_bytes")
-            asm_res = assemble_shadow(work, emit_shadow_asm({**lay, "init_bytes": init_bytes}))
+            asm_res = assemble_shadow(work, emit_shadow_asm({**lay, "init_bytes": init_bytes}, svc))
             link_info = None
             if asm_res["ok"] and r.get("obj"):
                 out_exe = work / "new.exe"
@@ -1625,6 +1739,10 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         "pointer_arg_casts": arg_casts,
         "loose_params": sorted(f["name"] for f in functions if f.get("loose")),
         "arity_padded_calls": arity_padded,
+        "real_int21": ({"enabled": True, "stats": int21_rewrite,
+                        "ah_values": svc.get("ah_values"),
+                        "aliases": svc.get("aliases")}
+                       if svc else {"enabled": False}),
         "string_xrefs": ({"sites": len(string_xrefs.get("xrefs") or []),
                           "strings_bound": string_xrefs.get("strings_bound"),
                           "functions": string_xrefs.get("functions_with_xrefs")}
@@ -1693,6 +1811,8 @@ def main():
     ap.add_argument("--shadow-mem", action="store_true",
                     help="G23: 影子 DGROUP 内存镜像 + 自建启动桩 (small model, 无 CRT)")
     ap.add_argument("--orig-exe", help="原始 MZ 可执行文件 (shadow-mem 恢复原 DGROUP 镜像用)")
+    ap.add_argument("--real-int21", action="store_true",
+                    help="G27: 把 swi(0x21) 还原为真实 INT 21h asm thunk (需 --shadow-mem --orig-exe)")
     args = ap.parse_args()
     rep = build(args.ghidra, args.out, args.rounds, seg_layout=args.seg_layout,
                 entry_from_jmp=args.entry_from_jmp, prune=args.prune,
@@ -1700,7 +1820,8 @@ def main():
                 drop_data_funcs=args.drop_data_funcs,
                 main_entry=args.main_entry, prune_root=args.prune_root,
                 int21_json=args.int21_json, string_xrefs_json=args.string_xrefs,
-                shadow_mem=args.shadow_mem, orig_exe=args.orig_exe)
+                shadow_mem=args.shadow_mem, orig_exe=args.orig_exe,
+                real_int21=args.real_int21)
     print(json.dumps(rep, ensure_ascii=False, indent=2)[:4000])
     if args.report:
         Path(args.report).write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding="utf-8")

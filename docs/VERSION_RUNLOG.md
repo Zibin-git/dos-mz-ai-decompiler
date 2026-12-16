@@ -31,3 +31,9 @@
 
 `done=int21_xx` 表示停在尚未实现的 DOS 服务；`done=limit` 表示预算内无异常。
 这只是 clone/fork 的 Tier-0 门槛，不等于行为 parity。
+
+## P2 追加检查点（本地，未推送）
+
+| 检查点 | 主题 | 运行/验证证据 | finding / 下一步 |
+|---|---|---|---|
+| P2-G27 | 真实 INT21 thunk 恢复 | find recon `ah_set 31/40`；emu_probe 首次中断 `AX=0x4A4F`（AH=4A 与原 exe 一致）、`low_writes=0`；`--dos-services` 200k 指令/65 次中断无错误；全量 135 passed；smoke 9/9 | Ghidra 折叠 AH，只能按 `int21_static` 次序映射；9 处无 AH；深跑出现 DS=2 段污染，下一步修 `unaff_DS` |

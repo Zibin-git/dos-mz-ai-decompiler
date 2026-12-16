@@ -76,3 +76,31 @@
 - **下一步计划**：若继续，优先把 `int21_recover.json` 的 exit/print/write 证据
   编译进 `__dos_swi_stub` 的分派模型，并扩展 G22 到 LEA/表间接字符串引用；
   之后再做 QAS-H 真实双跑与 parity 端到端验收。
+
+## P2 追加轮 — G27 真实 INT21 thunk（不回退既有验收）
+
+- **完成状态**：完成可验证的语义接入，保留诚实 gap。
+  - `p9_generate.py` 新增 `--real-int21`（仅 `--shadow-mem --orig-exe` 可用）：
+    `int21_service_map()` 从 Ghidra `int21_static` 按「同函数出现次序」把 AH
+    映射回 `swi(0x21)` 站点，并跟随 entry 的 2 字节短跳把 `FUN_1000_1147`
+    的 AH 序列别名给 `entry`；`rewrite_real_int21()` 把调用点改为对 asm thunk
+    的**直调**（避免经 `code *` 函数指针时用 BX 装地址、破坏 DOS BX 入参）。
+  - `emit_shadow_asm()` 为每个 AH 生成 `mov ah,NN; int 21h; ret` 近过程及裸
+    thunk；数量对不上的站点落 `dos_int21_raw()` 并写入报告 `unmapped`。
+  - `emu_probe.py` 新增 `--dos-services`：模拟 4A/30/09/02/06/0E，记录
+    `stdout`，未知服务继续执行并计入 `unimplemented`；默认行为不变。
+- **验收标准对比**：
+  - 目标：recon 从「从不产生中断」推进到「按原 INT21 服务号真实触发中断」，
+    且 P0/P1/P2 既有验收不回退。
+  - 实测：find 重建 `compile_ok=True / stub 0 / ah_set 31 of 40`；
+    emu_probe 默认模式首次 INT21 `AX=0x4A4F`（AH=4A，与原 exe 首个服务一致），
+    `low_writes=0`；`--dos-services` 模式 200k 指令内触发 65 次中断、
+    `error=None`、无未实现服务。
+    全量测试 **135 passed**（新增 4 条 G27 单测）；`smoke_all` 9/9 保持。
+  - Gap：9 个调用点无静态 AH（entry thunk 1、FUN_1000_1e68 4，其余
+    `raw` 落点），deep-run 时出现 DS=2 导致低区写；仍未到达退出或 DOS 输出。
+- **关键问题**：Ghidra 把 `mov ah,NN` 折叠进 `CONCAT11` 返回值，编译期只能靠
+  `int21_static` 的位置次序恢复 AH；DS 段寄存器被 recon C 的 `unaff_DS`
+  伪变量污染，是下一个必须修的段语义问题。
+- **下一步计划**：先修 `unaff_DS` 产生的段赋值（禁止把数据偏移当段加载），
+  再补 G22 的 LEA/表间接字符串引用；之后恢复 QAS-H 真实双跑与 parity。

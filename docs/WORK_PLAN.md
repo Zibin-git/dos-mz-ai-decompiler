@@ -529,3 +529,14 @@ fix_dangling_labels E1084）；全量 **114 passed**。
 **测试**：新增 `tests/test_p0_platform_smoke.py` 8 条、
 `tests/test_p1_probe_qash.py` 6 条、`tests/test_p2_g20_g22.py` 3 条；
 全量测试与冒烟见 `docs/STAGE_REVIEW.md` 最终记录。
+
+### 9.7 P2 追加：G27 真实 INT21 thunk
+
+- `p9_generate.py --real-int21`（需 `--shadow-mem --orig-exe`）用
+  `int21_service_map` / `rewrite_real_int21` 把 `swi(0x21)` 改为 asm thunk 直调；
+  `emit_shadow_asm` 每个 AH 生成一个 `mov ah,NN; int 21h; ret` 近过程。
+- `emu_probe.py --dos-services` 最小模拟 4A/30/09/02/06/0E，记录 stdout 与
+  未实现服务；默认探针语义不变，P0 冒烟不回退。
+- find 实测首次中断 AH=4A（与原 exe 首个服务一致），31/40 站点带 AH；
+  新增 `tests/test_p2_g27_int21.py` 4 条；全量 135 passed，smoke 9/9。
+- 剩余 gap：9 站点无静态 AH；深跑 DS 被污染成 2（段语义），尚未到退出/输出。

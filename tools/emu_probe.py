@@ -65,8 +65,30 @@ def load_mz(mu, data: bytes) -> dict:
             "ss": (load_seg + ss) & 0xFFFF, "sp": sp}
 
 
-def run_exe(exe_path: str | Path, max_insn: int = 300_000) -> dict:
-    """在 unicorn 中执行 exe, 返回 {done, exit, error, low_writes, intrs, regs}."""
+def _dos_string(uc, seg: int, off: int, limit: int = 256) -> str:
+    """读 DS:DX 的 DOS '$' 终止串 (失败时返回空串, 不抛异常)."""
+    base = (seg & 0xFFFF) * 16 + (off & 0xFFFF)
+    out = bytearray()
+    for i in range(limit):
+        try:
+            c = bytes(uc.mem_read(base + i, 1))[0]
+        except Exception:
+            break
+        if c in (0x24, 0x00):
+            break
+        out.append(c)
+    return out.decode("latin-1")
+
+
+def run_exe(exe_path: str | Path, max_insn: int = 300_000,
+            dos_services: bool = False) -> dict:
+    """在 unicorn 中执行 exe, 返回 {done, exit, error, low_writes, intrs, regs}.
+
+    dos_services=False (默认) 保持旧探针语义: 未实现的服务号立即停机, 只做
+    G23 低区写/非法指令观测. dos_services=True 追加最小 DOS 服务模拟
+    (4A 改内存 / 30 版本 / 09 打印串 / 02,06,0E 打印字符), 用于 G27 真实
+    INT21 thunk 的深入验证; 未知服务记入 unimplemented 后继续执行.
+    """
     if not _HAS_UC:
         raise RuntimeError("unicorn 未安装: pip install unicorn")
     data = Path(exe_path).read_bytes()
@@ -74,7 +96,8 @@ def run_exe(exe_path: str | Path, max_insn: int = 300_000) -> dict:
     mu.mem_map(0, 0x100000)
     info = load_mz(mu, data)
     res = {"done": None, "exit": None, "error": None, "low_writes": [],
-           "intrs": [], "max_insn": max_insn, "insn_count": 0}
+           "intrs": [], "stdout": "", "unimplemented": [],
+           "max_insn": max_insn, "insn_count": 0}
 
     def hook_code(uc, addr, size, ud):
         res["insn_count"] += 1
@@ -102,8 +125,19 @@ def run_exe(exe_path: str | Path, max_insn: int = 300_000) -> dict:
                 uc.emu_stop()
             elif ah == 0x30:
                 uc.reg_write(UC_X86_REG_AX, 0x0003)   # DOS 3.0
-            elif ah == 0x4A:
-                pass                                   # resize: 探针里无需处理
+            elif dos_services and ah == 0x4A:
+                # 改内存块: 返回请求大小表示成功 (CF 保持 0), 否则程序走错误分支
+                uc.reg_write(UC_X86_REG_AX, uc.reg_read(UC_X86_REG_BX) & 0xFFFF)
+            elif dos_services and ah == 0x09:
+                res["stdout"] += _dos_string(uc, uc.reg_read(UC_X86_REG_DS),
+                                             ent["dx"])
+                uc.reg_write(UC_X86_REG_AX, (ax & 0xFF00) | 0x24)
+            elif dos_services and ah in (0x02, 0x06, 0x0E):
+                ch = (ax & 0xFF) if ah == 0x0E else (ent["dx"] & 0xFF)
+                res["stdout"] += chr(ch)
+            elif dos_services:
+                res["unimplemented"].append(ah)
+                uc.reg_write(UC_X86_REG_AX, 0)
             else:
                 res["done"] = f"int21_{ah:02x}"
                 uc.emu_stop()
@@ -151,8 +185,10 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="无头 16 位 DOS EXE 探针 (unicorn)")
     ap.add_argument("exe")
     ap.add_argument("--max-insn", type=int, default=300_000)
+    ap.add_argument("--dos-services", action="store_true",
+                    help="最小模拟 INT21 服务 (4A/30/09/02/06/0E), 未知服务继续执行")
     a = ap.parse_args(argv)
-    r = run_exe(a.exe, max_insn=a.max_insn)
+    r = run_exe(a.exe, max_insn=a.max_insn, dos_services=a.dos_services)
     print(json.dumps(r, ensure_ascii=False, indent=2))
     return 0 if r["done"] == "exit" and not r["low_writes"] else 1
 
