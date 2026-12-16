@@ -4,8 +4,9 @@
   - MZ 镜像剥离 e_cparhdr*16;
   - 从 CD 21 向前同基本块回看 MOV AH/AL/AX/CX/DX 立即数装载, 遇 ret 等边界停止;
   - DX 字符串解析 (NUL / '$' / CX 定长字面量);
-  - 函数归属: int21_static (Ghidra getFunctionContaining) 优先, 否则最近前驱入口
-    (导出 size 是体内指令地址数, 不是连续字节长度, 不能当区间);
+  - 函数归属: int21_static (Ghidra getFunctionContaining) 优先, 否则最近前驱入口;
+    但位点超出该函数 entry+size 近似范围 (Ghidra 未建模的代码空洞) 时标
+    (uncovered)/gap_uncovered, 不冒名归到前一个函数;
   - 函数级语义汇总 (ah/kinds/strings/exit_codes) 与 recon 符号映射;
   - trace 交叉核对字段.
 """
@@ -57,11 +58,11 @@ def make_export() -> dict:
     return {
         "program": {"name": "t.exe", "load_base": hex(lb)},
         "functions": [
-            {"name": "FUN_1000_0000", "entry": hex(lb + 0x00), "size": 1},
-            {"name": "FUN_1000_0020", "entry": hex(lb + 0x20), "size": 1},
-            {"name": "FUN_1000_0030", "entry": hex(lb + 0x30), "size": 1},
-            {"name": "FUN_1000_0050", "entry": hex(lb + 0x50), "size": 1},
-            {"name": "FUN_1000_0060", "entry": hex(lb + 0x60), "size": 1},
+            {"name": "FUN_1000_0000", "entry": hex(lb + 0x00), "size": 8},
+            {"name": "FUN_1000_0020", "entry": hex(lb + 0x20), "size": 6},
+            {"name": "FUN_1000_0030", "entry": hex(lb + 0x30), "size": 11},
+            {"name": "FUN_1000_0050", "entry": hex(lb + 0x50), "size": 6},
+            {"name": "FUN_1000_0060", "entry": hex(lb + 0x60), "size": 8},
         ],
         # Ghidra listing 归属与最近入口不同时, 以 int21_static 为准
         "int21_static": [
@@ -157,6 +158,20 @@ class RecoverAttributionTest(unittest.TestCase):
         self.assertEqual(by_off[0x23]["recon_symbol"], "f_0020")
         self.assertEqual(res["attribution_breakdown"],
                          {"ghidra_static": 2, "nearest_entry": 3})
+
+    def test_site_outside_function_size_is_uncovered_gap(self):
+        # 最近入口 + size 之外 (Ghidra 未建模的空洞代码) 不归给前一个函数
+        exp = make_export()
+        for f in exp["functions"]:
+            f["size"] = 1
+        res = self._recover(export=exp)
+        by_off = {s["offset"]: s for s in res["sites"]}
+        self.assertEqual(by_off[0x23]["function"], "(uncovered)")
+        self.assertEqual(by_off[0x23]["attribution"], "gap_uncovered")
+        self.assertFalse(by_off[0x23]["attributed"])
+        self.assertEqual(res["uncovered_gap"], 3)
+        self.assertEqual(res["attribution_breakdown"],
+                         {"ghidra_static": 2, "gap_uncovered": 3})
 
     def test_function_summary(self):
         res = self._recover()

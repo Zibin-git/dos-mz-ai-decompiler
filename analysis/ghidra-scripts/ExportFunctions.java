@@ -22,6 +22,7 @@ import ghidra.program.model.listing.DataIterator;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.FunctionIterator;
 import ghidra.program.model.listing.FunctionManager;
+import ghidra.program.model.listing.FlowOverride;
 import ghidra.program.model.listing.Instruction;
 import ghidra.program.model.listing.InstructionIterator;
 import ghidra.program.model.address.Address;
@@ -162,7 +163,15 @@ public class ExportFunctions extends GhidraScript {
         while (iIt.hasNext()) {
             Instruction ins = iIt.next();
             String m = ins.getMnemonicString().toUpperCase();
-            if (!m.startsWith("CALL") && !m.startsWith("JMP")) continue;
+            // 只处理真正跨段的 far 调用/跳转 (CALLF/JMPF/LCALL/LJMP), 以及确实
+            // 不在任何函数体内的近目标 (auto-analysis 漏建).
+            // 近 CALL/JMP 目标多数落在既有函数体内 (内部跳转/尾块); 原逻辑对它们
+            // 也补建函数并把容纳函数收缩到 tgt-1, 会把一个真实函数按跳转目标反复
+            // 切碎 (G30: find 实测 202 个函数, 伪代码块重复, swi(0x21) 归属与机器码
+            // 对不上). 近目标若在函数体内则跳过, 保留原函数完整.
+            boolean isFar = m.equals("CALLF") || m.equals("JMPF")
+                    || m.equals("LCALL") || m.equals("LJMP");
+            if (!isFar && !m.startsWith("CALL") && !m.startsWith("JMP")) continue;
             List<Address> targets = new ArrayList<>();
             // 实模式段化空间: far call 目标是 SegmentedAddress, offset = 装载模块
             // 相对 flat (0000:0040 -> 0x40); 真实目标 = image_base + flat.
@@ -194,6 +203,14 @@ public class ExportFunctions extends GhidraScript {
                 }
                 if (fm.getFunctionAt(tgt) != null) {
                     continue;
+                }
+                if (!isFar) {
+                    // 近目标: 只要落在任何既有函数体内就不是漏建函数, 不补建
+                    boolean insideFn = false;
+                    for (Function g : fm.getFunctions(true)) {
+                        if (g.getBody().contains(tgt)) { insideFn = true; break; }
+                    }
+                    if (insideFn) continue;
                 }
                 // 注意: 不能用 getFunctionContaining 排除 —— 入口函数的 fall-through
                 // 函数体会吞掉零填充延伸到 far 目标 (实测 entry size=202 覆盖 0x10040),
@@ -282,6 +299,47 @@ public class ExportFunctions extends GhidraScript {
                 }
             }
         }
+    }
+
+    /**
+     * 把终止程序的 INT 21 (AH=4Ch 或 00h) 标为 RETURN 终结流 (G30).
+     * Ghidra 把 INT 21 建模成带 fall-through 的 COMPUTED_CALL; 终止调用之后的
+     * 字符串/填充 (5 样本共有的 Open Watcom 运行时副本: 版权串紧跟在 INT 21/4C
+     * 之后) 会被 auto-analysis 线性反汇编并吞进函数体, 在字符串区产生重叠指令,
+     * 使反编译直接失败 (find 12b8/1e68 等). 标终结后, 后续字节不再进入 CFG.
+     * AH 识别: 向前最多 8 条找 MOV AH,imm8 / MOV AX,imm16 的高字节, 不跨基本块.
+     */
+    private void markTerminatingInt21() {
+        ghidra.program.model.listing.InstructionIterator iIt =
+                currentProgram.getListing().getInstructions(true);
+        int marked = 0;
+        while (iIt.hasNext()) {
+            Instruction ins = iIt.next();
+            if (!ins.getMnemonicString().equalsIgnoreCase("INT")) continue;
+            ghidra.program.model.scalar.Scalar sc = ins.getScalar(0);
+            if (sc == null || sc.getUnsignedValue() != 0x21) continue;
+            Integer ah = null;
+            Instruction b = ins;
+            for (int k = 0; k < 8 && b != null; k++) {
+                b = currentProgram.getListing().getInstructionBefore(b.getAddress());
+                if (b == null) break;
+                String bm = b.getMnemonicString().toUpperCase();
+                if (bm.startsWith("INT") || bm.startsWith("CALL") || bm.startsWith("J")
+                        || bm.startsWith("RET")) break;
+                if (!bm.equals("MOV")) continue;
+                ghidra.program.model.lang.Register r0 = b.getRegister(0);
+                ghidra.program.model.scalar.Scalar v = b.getScalar(1);
+                if (r0 == null || v == null) continue;
+                String rn = r0.getName().toUpperCase();
+                if (rn.equals("AH")) { ah = (int) v.getUnsignedValue(); break; }
+                if (rn.equals("AX")) { ah = (int) ((v.getUnsignedValue() >> 8) & 0xff); break; }
+            }
+            if (ah != null && (ah == 0x4c || ah == 0x00)) {
+                ins.setFlowOverride(FlowOverride.RETURN);
+                marked++;
+            }
+        }
+        println("ExportFunctions: 终止 INT21 (AH=4C/00) 标记数=" + marked);
     }
 
     private List<Object[]> scanInt21Calls(FunctionManager fm) {
@@ -560,7 +618,24 @@ public class ExportFunctions extends GhidraScript {
                 imgSize = Math.max(imgSize, blk.getEnd().getOffset() - loadBase + 1);
             }
         }
+        markTerminatingInt21();
         createMissingFarTargets(fm, mem, loadBase, imgSize);
+        // G30: Ghidra 默认把 MZ 函数建模为 __cdecl16near (参数全在栈上), 而样本是
+        // Watcom 16 位代码, 参数经由 AX/BX/CX/DX 寄存器传递. 默认约定下 CALL 的输入
+        // 不含这些寄存器: (1) 形如 LEA BX,[BP-x]; CALL helper 的传址调用里, 指针
+        // 被当成死值, 反编译器误以为栈槽在调用后不变 -> 常量传播把分支折叠成常量
+        // -> "Removing unreachable block" 丢块 (find f_0f2e: 删 28 块, swi(0x21)
+        // 6->2). (2) 调用者看不到寄存器参数/返回值. 统一为 __regcall (输入 AX,BX,
+        // CX,DX) 后伪代码基本块完整, 指针参数能被正确识别.
+        for (Function f : fm.getFunctions(true)) {
+            if (f.isThunk()) continue;
+            try {
+                f.setCallingConvention("__regcall");
+            } catch (Exception e) {
+                println("ExportFunctions: setCallingConvention 失败 " + f.getName()
+                        + ": " + e.getMessage());
+            }
+        }
         StringBuilder json = new StringBuilder(1 << 20);
         json.append("{\n  \"program\": {\"name\": \"")
             .append(esc(currentProgram.getName()))

@@ -235,9 +235,12 @@ def recover(exe: str | Path, export: dict, trace_log: str | Path | None = None) 
     img = mz_image(exe)
     lb = load_base_of(export)
     # 函数入口表: 注意导出里的 size 是 getBody().getNumAddresses() (体内指令地址
-    # 个数), 不是连续字节长度, 不能拿 entry+size 当区间; 用 "最近前驱入口" 分区,
-    # 实测与 Ghidra int21_static 的 getFunctionContaining 归属 137/138 一致.
-    fn_entries: list[tuple[int, str]] = []
+    # 个数), 不是连续字节长度, 不能拿 entry+size 当区间; 用 "最近前驱入口" 分区.
+    # G30 后函数边界干净, 但仍有 Ghidra 未建模的代码空洞 (例如 Watcom 运行时里
+    # 被单文件库带进来、无引用的辅助函数 open/create 对中的 create 分支):
+    # 最近入口 + size 之内才认作该函数, 否则标 "(uncovered)" 空洞, 不冒名归到
+    # 前一个函数.
+    fn_entries: list[tuple[int, int, str]] = []
     for f in export.get("functions") or []:
         name = f.get("name", "?")
         try:
@@ -245,9 +248,10 @@ def recover(exe: str | Path, export: dict, trace_log: str | Path | None = None) 
         except ValueError:
             continue
         if 0 <= off < len(img):
-            fn_entries.append((off, name))
-    fn_entries.sort()
-    fn_starts = [a for a, _ in fn_entries]
+            sz = int(f.get("size") or 0)
+            fn_entries.append((off, off + max(1, sz), name))
+    fn_entries.sort(key=lambda x: x[0])
+    fn_starts = [a for a, _, _ in fn_entries]
 
     # Ghidra 导出时按 listing 归属记录的 INT21 位点 (getFunctionContaining),
     # 作为归属的首选证据; 其余位点按最近前驱函数入口归属.
@@ -268,7 +272,10 @@ def recover(exe: str | Path, export: dict, trace_log: str | Path | None = None) 
         i = bisect.bisect_right(fn_starts, off) - 1
         if i < 0:
             return "(unattributed)", "unattributed"
-        return fn_entries[i][1], "nearest_entry"
+        a, end, n = fn_entries[i]
+        if off >= end:
+            return "(uncovered)", "gap_uncovered"
+        return n, "nearest_entry"
 
     sites = []
     # 全镜像扫描 CD 21 (不只导出函数内): Ghidra 漏掉的小函数/启动代码同样要恢复
@@ -287,9 +294,9 @@ def recover(exe: str | Path, export: dict, trace_log: str | Path | None = None) 
         if ah is not None:
             conf = "high" if (info.get("ah_dist") or 99) <= 6 else "medium"
         sites.append({
-            "addr": hex(lb + s), "offset": s, "function": name,
+            "addr": hex(lb + s), "offset": s,             "function": name,
             "recon_symbol": _recon_symbol(name),
-            "attributed": name != "(unattributed)",
+            "attributed": name not in ("(unattributed)", "(uncovered)"),
             "attribution": attribution,
             "ah": ah, "al": info.get("al"), "ax": ax,
             "cx": info.get("cx"), "dx": info.get("dx"),
@@ -337,6 +344,7 @@ def recover(exe: str | Path, export: dict, trace_log: str | Path | None = None) 
         "al_known": sum(1 for s in sites if s["al"] is not None),
         "dx_known": sum(1 for s in sites if s["dx"] is not None),
         "attributed": sum(1 for s in sites if s.get("attributed")),
+        "uncovered_gap": sum(1 for s in sites if s["attribution"] == "gap_uncovered"),
         "attribution_breakdown": dict(sorted(Counter(s["attribution"] for s in sites).items())),
         "strings_resolved": sum(1 for s in sites if s.get("string")),
         "ah_set": [hex(a) for a in ah_set],

@@ -1126,6 +1126,8 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         result["dos_int21"] = {
             "source": str(int21_json),
             "sites_total": d.get("sites_total"),
+            "attributed": d.get("attributed"),
+            "uncovered_gap_sites": d.get("uncovered_gap"),
             "ah_set": d.get("ah_set"),
             "by_kind": d.get("by_kind"),
             "strings_resolved": d.get("strings_resolved"),

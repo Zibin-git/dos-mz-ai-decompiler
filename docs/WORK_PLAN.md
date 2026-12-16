@@ -299,16 +299,56 @@ L6 Verify（wcc 编译闭环 + 语句级回退桩）→ L7 Evaluate。
   （宏保留 `swi(0x21)` 文本供静态探针识别），编译链接 OK、stub 0。
 - **测试**：新增 `tests/test_p13_g20.py` 13 条；全量 **91 条通过**。
 
-### 9.3 新发现 G30（根因已定位，修复需单独验证，暂未改）
-- `analysis/ghidra-scripts/ExportFunctions.java::createMissingFarTargets` 把所有
-  `CALL`/`JMP`（含**近跳转**）目标都当 far 目标补建函数，并清理/收缩原函数体：
-  find 导出日志有上百次 `cf=... 收缩至` 与 `补建 far 目标函数`，导致一个真实函数
-  （如 `f_0f2e` 0x10f2e 起）被按跳转目标切成 `f_0f45/f_1063/f_1071/f_107a`，
-  `size` 与伪代码块重复/交叉，这是 `swi(0x21)` 归属与机器码对不上的根因。
-- 实验：只对 `CALLF/JMPF/LCALL/LJMP` 建函数、近目标只补反汇编 → find 函数数
-  202 → 98（真正干净）；但 Ghidra 对合并后的 `f_0f2e` 伪代码反而报
-  “Removing unreachable block”并只剩 2/6 个 `swi(0x21)`（代码块被当不可达丢弃），
-  需进一步定位后再启用；已回退实验，保留旧导出，记入下一阶段首要项。
-- 另：find recon 用占位函数后仍不能跑通：DOSBox 运行在 `AH=30` 后出现
-  Illegal Unhandled Interrupt 1C/6（疑为其它未初始化函数指针/CRT 入口段初始化），
-  且本次运行命令被沙箱安全策略拦截，未再重试；G23 运行期问题仍未闭合。
+### 9.3 G30（已闭合，commit `step3`）—— 函数误切 + 伪代码丢块
+
+**两层根因：**
+
+1. **函数按跳转目标误切**：`ExportFunctions.createMissingFarTargets` 把所有
+   `CALL`/`JMP`（含近跳转）目标都当 far 目标补建函数，并把容纳函数收缩到
+   `tgt-1`。一个真实函数被按内部跳转/尾块反复切开（find：f_0f2e → f_0f45/
+   f_1063/f_1071/f_107a；全样本函数数虚高约 2 倍：find 202、mem 286、mode 265、
+   edlin 310、xcopy 512），伪代码重复、`swi(0x21)` 归属与机器码错位。
+   修复：仅对 `CALLF/JMPF/LCALL/LJMP` 走原清理/收缩逻辑；近 `CALL/JMP` 目标
+   若已落在任何既有函数体内则跳过（只有确实漏建、不在任何函数体内的近目标才补建）。
+2. **伪代码 “Removing unreachable block” 丢块**：Ghidra 默认把 MZ 函数建模为
+   `__cdecl16near`（参数全在栈上），而样本是 Watcom 16 位代码，参数经
+   AX/BX/CX/DX 传递。默认约定下 CALL 输入不含这些寄存器 → `LEA BX,[BP-x]; CALL
+   helper` 的指针被当死值 → 反编译器误判栈槽 [bp-0xa] 在调用后不变 → 常量传播把
+   分支折叠为常量 → 块被删（find f_0f2e 一口气丢 28 块，`swi(0x21)` 6→2；
+   把初始化目标换成 [bp-0xc] 的对照实验立刻降到 4 块，坐实为栈槽常量折叠）。
+   修复：导出前把所有非 thunk 函数调用约定改为 `__regcall`（输入 AX,BX,CX,DX），
+   指针参数/寄存器参数对反编译器可见；f_0f2e 恢复 6/6 块、0 警告。
+3. **终止 INT 21 后数据被当指令 → 重叠反编译失败**：5 样本共有的 Watcom 运行时
+   副本（227B 函数 + 23B 包装）以 `INT 21 AH=4C` 结束，紧随其后的 Open Watcom
+   版权串被 auto-analysis 线性反汇编并吞进函数体，产生重叠指令导致
+   “Bad instruction count exceeded”。修复：`markTerminatingInt21()` 识别
+   `INT 21` 前的 `MOV AH,4Ch/00h`（或 `MOV AX,imm16` 高字节），置
+   `FlowOverride.RETURN`，终止后的字节不再进入 CFG。
+
+**修复后导出指标（5 样本，v4 导出见 `D:/tmp/p13_export_v4/`）：**
+
+| 样本 | 函数数 旧→新 | 反编译失败 旧→新 | unreachable 警告 旧→新 | oracle AH 一致 |
+|---|---|---|---|---|
+| find | 202→100 | 3→0 | 32→3 | 29/29 |
+| mem | 286→139 | 3→0 | 12→12 | 15/15 |
+| mode | 265→129 | 3→0 | 30→3 | 24/24 |
+| edlin | 310→154 | 3→0 | 35→1 | 22/22 |
+| xcopy | 512→228 | 3→0 | 33→3 | 35/35 |
+
+- 除 entry/thunk 与尾跳转包装函数（pseudo 跟随 JMP 进入被调函数体，会重复计数
+  swi）外，所有函数 `swi(0x21)` 数 == 机器码体内 `CD 21` 数。
+- 仍余少量非 INT21 类警告，属既有/其它问题：Ghidra 跳表恢复失败
+  （find 0d20 / mode 27eb / xcopy 1a14 “Could not recover jumptable … Too many
+  branches”，归 G21 字符/跳转 switch）、mem 0361(11 块)/mode 08ea(1)/xcopy
+  36da(1) 的少量 unreachable 块（旧导出同量存在，无 INT21 位点）。
+- edit 样本（多段、0x39ef4 数据）同步改善：1689→826 函数、失败 64→31，余下失败
+  集中在其数据区/小跳块（未纳入本轮 5 样本验收范围，记入 G30-残）。
+
+**空洞代码与归属诚实化**：5 样本中均有少量 Ghidra 未建模的代码空洞（典型是
+Watcom 运行时的辅助函数对：open/create、63h/66h 等，其入口无引用或调用者在空洞内）。
+`int21_recover` 原先按“最近前驱入口”会把空洞位点冒名归给前一个函数；现改为
+入口+size 近似范围内才归为该函数，否则标 `(uncovered)` / `gap_uncovered`，
+并输出 `uncovered_gap` 计数（find 3、mem 2、mode 3、edlin 5、xcopy 4）。
+p9 报告 `dos_int21` 增补 `attributed`/`uncovered_gap_sites`。
+
+**测试**：`tests/test_p13_g20.py` 增补空洞归属用例；全量 **92 passed**。
