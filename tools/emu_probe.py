@@ -132,6 +132,12 @@ def run_exe(exe_path: str | Path, max_insn: int = 300_000,
                 res["stdout"] += _dos_string(uc, uc.reg_read(UC_X86_REG_DS),
                                              ent["dx"])
                 uc.reg_write(UC_X86_REG_AX, (ax & 0xFF00) | 0x24)
+            elif dos_services and ah in (0x01, 0x08):
+                # 控制台读入: 固定返回回车, 让等待输入的程序能继续 (非 parity 模拟)
+                uc.reg_write(UC_X86_REG_AX, (ax & 0xFF00) | 0x0D)
+            elif dos_services and ah == 0x0A:
+                base = (uc.reg_read(UC_X86_REG_DS) & 0xFFFF) * 16 + ent["dx"]
+                uc.mem_write(base + 1, b"\x0d\x00")
             elif dos_services and ah in (0x02, 0x06, 0x0E):
                 ch = (ax & 0xFF) if ah == 0x0E else (ent["dx"] & 0xFF)
                 res["stdout"] += chr(ch)

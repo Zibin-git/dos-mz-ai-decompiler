@@ -104,3 +104,19 @@
   伪变量污染，是下一个必须修的段语义问题。
 - **下一步计划**：先修 `unaff_DS` 产生的段赋值（禁止把数据偏移当段加载），
   再补 G22 的 LEA/表间接字符串引用；之后恢复 QAS-H 真实双跑与 parity。
+
+### P2/G27 迭代修正（同阶段内第 2 轮）
+
+- 发现并修掉一个会**跳飞**的生成错误：第一轮只替换 `swi(0x21)` 词元，
+  `pcVar = (code *)swi(0x21); (*pcVar)();` 变成 `pcVar = dos_int21_4a(); (*pcVar)();`，
+  wcc 编成 `mov bx,ax; call [bx]`，把 INT21 返回的 AX 当函数指针，recon 每
+  ~12.5k 指令就跳回启动桩、DS 被改成 0/2/3 并写低区。修正为整段改写：
+  消除函数指针变量，直接生成 `dos_int21_XX(args)` 调用。
+- 别名规则从 entry 扩展到所有 ≤32 字节跳板函数，按机器码 E9/EB 目标继承
+  被跳函数的 INT21 站点（find: `FUN_1000_1e68` → `FUN_1000_12b8`）。
+  静态映射从 31/40 提升到 **35/40**，`unmapped` 归零，剩余 5 处为静态 AH=None。
+- emu_probe `--dos-services` 追加 AH=01/08 读入、AH=0A 缓冲输入。
+- 复测：find `compile_ok=True / stub 0`；500k 预算内 `error=None, low_writes=[],
+  DS=0x822` 稳定；65 次真实 INT21（AH=01/30），无未实现服务；
+  仍未产出 stdout / 未退出，停留在反复读键盘的循环。
+- 全量测试与冒烟在提交点复测，见 VERSION_RUNLOG。

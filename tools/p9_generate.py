@@ -1317,17 +1317,44 @@ def int21_service_map(export: dict, orig_exe: str | Path | None = None) -> dict:
             data = Path(orig_exe).read_bytes()
             hdr = struct.unpack_from("<H", data, 8)[0] * 16  # cparhdr 在 MZ offset 8
             base = int(str((export.get("program") or {}).get("load_base", "0x0")), 16)
-            ef = next((f for f in export.get("functions") or [] if f.get("name") == "entry"), None)
-            if ef and 0 <= int(str(ef.get("entry", "0")), 16) - base < len(data):
-                ea = int(str(ef.get("entry", "0")), 16)
+            fns = export.get("functions") or []
+            by_addr = {int(str(f.get("entry", "0")), 16): f for f in fns}
+
+            def jmp_targets(ea: int, size: int) -> list[int]:
                 off = hdr + ea - base
-                if data[off] == 0xEB:  # jmp rel8
-                    target = ea + 2 + data[off + 1]
-                    hit = next((f for f in export.get("functions") or []
-                                if int(str(f.get("entry", "0")), 16) == target), None)
-                    if hit:
-                        aliases["entry"] = hit["name"]
-                        ah_by_fn["entry"] = list(ah_by_fn.get(hit["name"], []))
+                code = data[off:off + size]
+                out: list[int] = []
+                for i, c in enumerate(code):
+                    if c == 0xEB and i + 1 < len(code):  # jmp rel8
+                        rel = code[i + 1] - (256 if code[i + 1] > 127 else 0)
+                        out.append(ea + i + 2 + rel)
+                    elif c == 0xE9 and i + 2 < len(code):  # jmp rel16
+                        rel = code[i + 1] | (code[i + 2] << 8)
+                        rel -= 0x10000 if rel > 0x7FFF else 0
+                        out.append(ea + i + 3 + rel)
+                return out
+
+            # 小跳板函数 (entry 2B, FUN_1000_1e68 23B) 的伪代码其实是 jmp 目标的
+            # 代码; INT21 静态归属也在目标函数上, 按跳板→目标补别名.
+            for f in fns:
+                name = f.get("name")
+                if not name or name in ah_by_fn:
+                    continue
+                size = int(f.get("size") or 0)
+                if size <= 0 or size > 32:
+                    continue
+                ea = int(str(f.get("entry", "0")), 16)
+                if not (0 <= ea - base < len(data)):
+                    continue
+                for target in jmp_targets(ea, size):
+                    hit = by_addr.get(target)
+                    if not hit or hit.get("name") not in ah_by_fn:
+                        continue
+                    if len(ah_by_fn[hit["name"]]) < 2:
+                        continue
+                    aliases[name] = hit["name"]
+                    ah_by_fn[name] = list(ah_by_fn[hit["name"]])
+                    break
         except (OSError, struct.error, ValueError):
             pass
     return {"ah_by_fn": ah_by_fn, "aliases": aliases,
@@ -1347,28 +1374,46 @@ def rewrite_real_int21(functions: list[dict], svc: dict) -> dict:
     ah_by_fn = svc.get("ah_by_fn") or {}
     for f in functions:
         body = f.get("body") or ""
-        if "swi(0x21)" not in body:
+        sites = body.count("swi(0x21)")
+        if not sites:
             continue
         stats["functions"] += 1
         orig = f.get("orig") or ""
+        # thunk_FUN_xxxx 是 Ghidra 的跳板名, 静态 INT21 归属在原 FUN_xxxx 上
         ahs = list(ah_by_fn.get(orig, []))
-        if len(ahs) != body.count("swi(0x21)"):
-            stats["unmapped"].append({"function": orig,
-                                      "swi_sites": body.count("swi(0x21)"),
+        if not ahs and orig.startswith("thunk_"):
+            ahs = list(ah_by_fn.get(orig[6:], []))
+        if len(ahs) != sites:
+            stats["unmapped"].append({"function": orig, "swi_sites": sites,
                                       "static_sites": len(ahs)})
         it = iter(ahs)
 
-        def sub(m: "re.Match") -> str:
+        def pick() -> str:
             ah = next(it, None)
             stats["replaced"] += 1
             if ah is None:
                 stats["raw"] += 1
-                return "dos_int21_raw()"
+                return "dos_int21_raw"
             stats["ah_set"] += 1
-            return f"dos_int21_{ah:02x}()"
+            return f"dos_int21_{ah:02x}"
 
-        # 注释里的 swi(0x21) 文本不动 (静态探针仍可识别中断号)
-        f["body"] = re.sub(r"(?<!/\*)\bswi\(0x21\)", sub, body)
+        # 形态 A: `pcVar = (code *)swi(0x21); ... (*pcVar)(args);`
+        # 必须连同后续间接调用一起改掉: 只替换 swi 会让 AX 返回值被当成函数指针,
+        # 编译成 `mov bx,ax; call [bx]`, 跳到 DS:AX 的随机代码 (实测重入启动桩).
+        ptrs: dict[str, str] = {}
+
+        def ptr_sub(m: "re.Match") -> str:
+            name = pick()
+            ptrs[m.group(1)] = name
+            return "/* G27: INT21 call site */"
+
+        body = re.sub(r"\b(\w+)\s*=\s*\(code \*\)swi\(0x21\);", ptr_sub, body)
+        for var, name in ptrs.items():
+            body = re.sub(rf"\(\*({re.escape(var)})\)\(([^;]*?)\);",
+                          lambda m, n=name: f"{n}({m.group(2)});", body)
+        # 形态 B:  Ghidra 直接产出 `swi(0x21);`
+        body = re.sub(r"\bswi\(0x21\)", lambda m: pick() + "()", body)
+        f["body"] = body
     return stats
 
 

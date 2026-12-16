@@ -37,3 +37,5 @@
 | 检查点 | 主题 | 运行/验证证据 | finding / 下一步 |
 |---|---|---|---|
 | P2-G27 | 真实 INT21 thunk 恢复 | find recon `ah_set 31/40`；emu_probe 首次中断 `AX=0x4A4F`（AH=4A 与原 exe 一致）、`low_writes=0`；`--dos-services` 200k 指令/65 次中断无错误；全量 135 passed；smoke 9/9 | Ghidra 折叠 AH，只能按 `int21_static` 次序映射；9 处无 AH；深跑出现 DS=2 段污染，下一步修 `unaff_DS` |
+
+| P2-G27b | 同阶段迭代：消除函数指针跳飞 + 跳板别名 | find `ah_set 35/40, unmapped 0`；500k 指令 `error=None / low_writes=0 / DS=0x822`；65 次真实 INT21 | 剩余 5 处静态 AH=None；recon 反复 AH=01 读入，无输出/退出，下一步处理寄存器 ABI 与流模型 |

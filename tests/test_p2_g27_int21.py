@@ -47,11 +47,12 @@ class RealInt21Test(unittest.TestCase):
                 ],
                 "int21_static": [
                     {"addr": "0x10020", "ah": 0x4A, "function": "FUN_1000_0012"},
+                    {"addr": "0x10030", "ah": 0x4C, "function": "FUN_1000_0012"},
                 ],
             }
             svc = G.int21_service_map(export, exe)
             self.assertEqual(svc["aliases"], {"entry": "FUN_1000_0012"})
-            self.assertEqual(svc["ah_by_fn"]["entry"], [0x4A])
+            self.assertEqual(svc["ah_by_fn"]["entry"], [0x4A, 0x4C])
 
     def test_rewrite_uses_ah_thunks_and_records_gap(self):
         svc = {"ah_by_fn": {"FUN_1000_0100": [0x4A, None, 0x30]}}
@@ -69,6 +70,8 @@ class RealInt21Test(unittest.TestCase):
         self.assertIn("dos_int21_raw()", functions[0]["body"])
         self.assertEqual(stats["unmapped"][0]["function"], "FUN_1000_0200")
         self.assertNotIn("swi(0x21)", functions[0]["body"])
+        # 关键回归: 不能留下 (*pcVar)() —— 否则 AX 返回值被当函数指针, 跳到 DS:AX
+        self.assertNotIn("(*pcVar)", functions[0]["body"])
 
     def test_shadow_asm_emits_one_thunk_per_ah(self):
         lay = {"init_bytes": b"\x01\x02", "stack_top": 0x200, "window": 0x300}
