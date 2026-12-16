@@ -24,10 +24,20 @@ class LLMUnavailable(RuntimeError):
 
 
 def _load_config(path: Path = CONFIG_PATH) -> dict:
-    """极简 YAML 子集解析 (两层嵌套 dict + 标量); 有 pyyaml 则用 pyyaml."""
+    """极简 YAML 子集解析; fresh clone 缺 models.yaml 时回退到 .example.
+
+    configs/models.yaml 含可能的密钥, 被 .gitignore 忽略, 仓库只带 .example.
+    没有回退时 LLMAdapter 构造即 FileNotFoundError, /api/ask 在 clone 后会失败.
+    """
+    if not path.exists() and path.name == "models.yaml":
+        example = path.with_name("models.yaml.example")
+        if example.exists():
+            path = example
+    if not path.exists():
+        return {}
     try:
         import yaml  # type: ignore
-        return yaml.safe_load(path.read_text(encoding="utf-8"))
+        return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     except ImportError:
         pass
 

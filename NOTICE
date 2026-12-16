@@ -51,5 +51,33 @@ example the recon C output under data/analysis_out/) are evaluation
 intermediates and are excluded from version control. They are not distributed
 as part of this repository.
 
+===============================================================================
+PYTHON / FRONTEND DEPENDENCIES (IMPORTED, NOT VENDORED)
+===============================================================================
+
+The repository does not vendor these libraries; they are installed by pip/npm
+and used through their public APIs. If a future release bundles them into a
+single executable or wheel, their own license texts and notices must be shipped.
+
+  unicorn 2.x        metadata: BSD License; upstream README states GPLv2.
+                     The license description is ambiguous and MUST be resolved
+                     before any bundled redistribution. Current use is import-only.
+  capstone 5.x       BSD-style license (see capstone LICENSE.TXT)
+  fastapi            MIT
+  uvicorn            BSD-style license
+  pydantic           MIT
+  pytest             MIT
+  python-multipart   Apache License 2.0
+  pyyaml             MIT
+  react / react-dom / @monaco-editor/react / vite   MIT
+
+===============================================================================
+NO GPU / HARDWARE COUPLING
+===============================================================================
+
+The platform contains no CUDA/GPU-specific code. Local AI is reached through
+an OpenAI-compatible HTTP endpoint (for example Ollama at 127.0.0.1:11434/v1);
+GPU differences are handled by the external AI runtime, not by this repository.
+
 Nothing in this NOTICE modifies or replaces the terms of the Apache License,
 Version 2.0 that applies to the platform code itself.

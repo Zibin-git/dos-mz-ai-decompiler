@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parent.parent
 for _p in (str(ROOT / "tools"), str(ROOT / "analysis")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
+import platform_env as penv  # noqa: E402
 
 # ---------------------------------------------------------------- 样本定义
 SAMPLE_SPECS: dict[str, dict] = {
@@ -558,7 +559,7 @@ def capture_sample(name: str, timeout: int = 90) -> dict:
     spec = SAMPLE_SPECS[name]
     ev = {"sample": name, "exe": spec["exe"], "runs": {}}
     for run in spec["runs"]:
-        work = Path("D:/tmp/qas_runs") / name / run["scenario"]
+        work = penv.work_dir("qas_runs") / name / run["scenario"]
         inputs = {k: v.encode("latin-1") for k, v in run["inputs"].items()}
         try:
             r = rp.run_capture(str(ROOT / spec["exe"]), str(work), run["cmd"], inputs, timeout)

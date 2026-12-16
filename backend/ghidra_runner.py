@@ -7,40 +7,39 @@
 """
 from __future__ import annotations
 
+import importlib.util
 import os
 import subprocess
+import sys
 from pathlib import Path
 
-SCRIPT_DIR = Path(__file__).resolve().parent.parent / "analysis" / "ghidra-scripts"
+_ROOT = Path(__file__).resolve().parent.parent
+_TOOLS = _ROOT / "tools"
+if str(_TOOLS) not in sys.path:
+    sys.path.insert(0, str(_TOOLS))
+if importlib.util.find_spec("platform_env"):
+    import platform_env as penv
+else:  # pragma: no cover - compatibility fallback when helper is unavailable
+    penv = None
+
+SCRIPT_DIR = _ROOT / "analysis" / "ghidra-scripts"
 
 
 def _ghidra_home() -> Path:
-    return Path(os.environ.get("GHIDRA_HOME", "D:/tools/ghidra_12.2_PUBLIC"))
+    return penv.ghidra_home() if penv else Path(os.environ.get("GHIDRA_HOME", "D:/tools/ghidra_12.2_PUBLIC"))
 
 
 def _subprocess_env() -> dict:
-    """Ghidra 12.2 要求 JDK 21+ (实测 25). JAVA_HOME 未设置时按候选路径自动定位,
-    避免 API 服务环境缺失 JAVA_HOME 导致 headless 直接失败."""
-    env = dict(os.environ)
-    if not env.get("JAVA_HOME"):
-        candidates = [
-            Path("D:/tools/jdk-25.0.5.1+2"),
-            Path("D:/tools/jdk-21.0.13.1+2"),
-        ]
-        env_java = os.environ.get("JAVA_HOME_CANDIDATES")  # 部署方可自定义
-        if env_java:
-            candidates = [Path(p) for p in env_java.split(";")] + candidates
-        for c in candidates:
-            if (c / "bin").exists():
-                env["JAVA_HOME"] = str(c)
-                env["PATH"] = f"{c / 'bin'};{env.get('PATH', '')}"
-                break
-    return env
+    """Ghidra 12.2 要求 JDK 21+; 通过 JAVA_HOME / PATH 探测, 不依赖单一本机路径."""
+    return penv.java_env() if penv else dict(os.environ)
 
 
 def ghidra_available() -> bool:
-    home = _ghidra_home()
-    return (home / "support").exists()
+    try:
+        penv.ghidra_headless(_ghidra_home()) if penv else None
+        return True
+    except FileNotFoundError:
+        return False
 
 
 def run_ghidra(exe_path: str | Path, out_json: str | Path,
@@ -56,16 +55,13 @@ def run_ghidra(exe_path: str | Path, out_json: str | Path,
     out_json.parent.mkdir(parents=True, exist_ok=True)
 
     home = Path(ghidra_home) if ghidra_home else _ghidra_home()
-    bat = home / "support" / "analyzeHeadless.bat"
-    if not bat.exists():
-        bat = home / "support" / "analyzeHeadless"
-    if not bat.exists():
-        raise FileNotFoundError(f"找不到 analyzeHeadless: {home}/support (检查 GHIDRA_HOME)")
+    prefix, _ = penv.ghidra_headless(home) if penv else (
+        ["cmd", "/c", str(home / "support" / "analyzeHeadless.bat")], None)
 
     proj_dir = out_json.parent / "ghidra_projects" / exe_path.stem
     proj_dir.mkdir(parents=True, exist_ok=True)
 
-    cmd = ["cmd", "/c", str(bat),
+    cmd = prefix + [
            str(proj_dir), exe_path.stem,          # 项目目录 + 项目名(按文件名)
            "-import", str(exe_path),
            "-scriptPath", str(SCRIPT_DIR),

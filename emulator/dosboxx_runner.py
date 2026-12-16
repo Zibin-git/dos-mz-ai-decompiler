@@ -12,12 +12,21 @@ DOSBox-X 为 GPL-2.0, 独立进程使用不构成衍生作品.
 """
 from __future__ import annotations
 
-import os
+import importlib.util
 import re
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
+
+_TOOLS = Path(__file__).resolve().parent.parent / "tools"
+if str(_TOOLS) not in sys.path:
+    sys.path.insert(0, str(_TOOLS))
+if importlib.util.find_spec("platform_env"):
+    import platform_env as penv
+else:  # pragma: no cover
+    penv = None
 
 CONF_TEMPLATE = """[sdl]
 nosound = true
@@ -44,10 +53,13 @@ exit
 
 
 def _dosboxx_exe() -> Path:
+    if penv:
+        return penv.dosboxx_exe()
+    import os
     home = Path(os.environ.get("DOSBOXX_HOME", "D:/tools/dosbox-x"))
     for cand in home.rglob("dosbox-x.exe"):
         return cand
-    raise FileNotFoundError(f"在 {home} 下找不到 dosbox-x.exe (检查 DOSBOXX_HOME)")
+    raise FileNotFoundError(f"在 {home} 下找不到 dosbox-x.exe (检查 DOSBOXX_HOME / DOSBOXX_BIN)")
 
 
 def dosboxx_available() -> bool:

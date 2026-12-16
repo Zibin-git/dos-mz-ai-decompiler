@@ -1,0 +1,14 @@
+# Tier-0 smoke + backend (Python >= 3.10)
+# Cross-platform wheels: Windows x86/x64, Linux x64/ARM64, macOS x64/ARM64.
+unicorn>=2.1.4,<3
+capstone>=5.0.7,<6
+fastapi>=0.110
+uvicorn>=0.27
+pydantic>=2.5
+python-multipart>=0.0.9
+pytest>=8
+pyyaml>=6
+
+# Optional: LLM slots degrade to deterministic rules when key/network is absent.
+# No GPU dependency in this repo; local AI is reached via OpenAI-compatible HTTP
+# (e.g. Ollama at http://127.0.0.1:11434/v1).

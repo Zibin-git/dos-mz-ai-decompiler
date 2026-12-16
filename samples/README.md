@@ -11,9 +11,15 @@
 | `src/snake_demo.c` | C 源码 | 自动演示版贪吃蛇（38 函数 C runtime 程序），用于对比 matrix |
 | `src/clrs_algo_suite.c` | C 源码 | CLRS Ch.2 `INSERTION-SORT` + `BINARY-SEARCH` 联合（ARRAY_ALGORITHM 类），阶段评估协议 v1.0 首份评估样例 |
 
-## 二进制重建
+## 二进制样本（训练/评测资产）
 
-`*.exe` 被 `.gitignore` 忽略（避免大文件入库）。用以下命令重建：
+`samples/oss/*/bin/*.exe` 共 6 个主样本 **已入库**，用于训练/评测与回归；
+另有 `edit/bin_extract/`、`find/src/src/`、`mouse/src/` 下的附带 exe。
+第三方样本按各自上游许可证授权（见根目录 `NOTICE`），**不随平台 Apache-2.0 重新授权**。
+recon C / new.exe 是内部中间产物，不入库、不作为交付物。
+
+`samples/bin/*.exe` 与 `samples/env/*.img` 默认被 `.gitignore` 忽略（避免大文件入库）。
+用以下命令重建：
 
 ```bash
 # 手写汇编样例

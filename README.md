@@ -2,7 +2,21 @@
 
 > DOS 16 位 MZ 可执行文件的 AI 辅助反编译平台 —— 静态反编译 × 克隆环境动态 trace 交叉验证 × 可插拔 LLM 技能层
 
-**状态：设计阶段 / Design Phase（v0.1，未进入编码）**
+**状态：可运行研究原型（P0–P13 阶段检查点已记录；平台自身代码 Apache-2.0）**
+
+## 30 秒 Quickstart（fresh clone，零外部工具）
+
+```bash
+python --version                       # 需要 >= 3.10
+python -m pip install -r requirements.txt
+python -m pytest -q                    # 单元/回归测试
+python tools/smoke_all.py              # 9 个入库 DOS exe 的 unicorn 冒烟
+```
+
+冒烟通过即表示：**clone 后的平台骨架、样本 exe 和 x86-16 执行探针可用**。
+它不要求安装 Ghidra / DOSBox-X / Open Watcom；这些工具只在完整静态导出、
+动态 trace 或 recon 重编译阶段按需调用（见下节）。每版程序的实际运行记录、
+finding 与踩坑见 [`docs/VERSION_RUNLOG.md`](docs/VERSION_RUNLOG.md)。
 
 ## 项目简介
 
@@ -39,14 +53,14 @@
 ├── analysis/           # Ghidra 脚本与静态分析导出器
 ├── emulator/           # DOSBox-X 插桩封装与 trace 归一化器
 ├── skills/             # LLM 技能插槽（提示词模板/Schema/评测）
-├── tools/              # 评估与还原工具：rerun_parity（保底）/ qa_eval / qas_suite（题目集）/ p9_generate（G13, --main-entry 根裁剪 + G23 全局补声明）/ seg_layout（MZ 段表恢复）/ main_entry（G29: 二进制调用图定位 main）/ seg_eval（P12-e: 段表 oracle 比对）/ ctrg_extract / hw_trace_forensics / static_struct_eval
+├── tools/              # 评估与还原工具：smoke_all（跨平台冒烟）/ emu_probe（unicorn x86-16 探针）/ platform_env（外部工具发现）/ rerun_parity（保底）/ qa_eval / qas_suite（题目集）/ p9_generate（G13/G21/G23）/ seg_layout / main_entry / seg_eval / ctrg_extract / hw_trace_forensics / static_struct_eval
 ├── samples/            # 带源码的验证样例（ground truth）+ oss/ 开源语料
 └── scripts/            # 辅助脚本
 ```
 
 ## 环境准备（外部工具）
 
-本仓库**不收录、不随包分发** Ghidra / DOSBox-X / Open Watcom，也不自动下载。克隆或 fork 后需自行安装（或复用本机已有安装）并按下表设置路径。三个工具**按需安装**：只做静态分析可只装 Ghidra；要跑动态 trace / rerun parity 需 DOSBox-X；要重编 recon C 或重编样例才需 Open Watcom。运行时平台均以**独立子进程**调用它们（命令行 + 配置文件），无代码链接。
+本仓库**不收录、不随包分发** Ghidra / DOSBox-X / Open Watcom，也不自动下载。克隆或 fork 后需自行安装（或复用本机已有安装）并按下表设置环境变量；代码会按 Windows / Linux / macOS 自动选择可执行文件名、路径分隔符和宿主 bin 目录。三个工具**按需安装**：只做静态分析可只装 Ghidra；要跑动态 trace / rerun parity 需 DOSBox-X；要重编 recon C 或重编样例才需 Open Watcom。运行时平台均以**独立子进程**调用它们（命令行 + 配置文件），无代码链接、无工具代码修改。
 
 | 工具 | 用途 | 推荐版本 | 获取来源（官方发布页） | 路径与环境变量（括号内为默认） |
 |---|---|---|---|---|
@@ -61,6 +75,17 @@ $env:GHIDRA_HOME = 'D:\tools\ghidra_12.2_PUBLIC'
 $env:DOSBOXX_HOME = 'D:\tools\dosbox-x-vs64\bin\x64\Release'
 $env:WATCOM_HOME = 'D:\WATCOM'
 ```
+
+Linux / macOS 示例（按实际安装位置替换；也可用 PATH 自动发现）：
+
+```bash
+export GHIDRA_HOME=/opt/ghidra_12.2_PUBLIC
+export DOSBOXX_HOME=/opt/dosbox-x          # 或直接 DOSBOXX_BIN=/opt/dosbox-x/bin/dosbox-x
+export WATCOM_HOME=/opt/watcom             # Linux 宿主 bin 目录通常为 binl
+```
+
+`JAVA_HOME` 未设置时按 `JAVA_HOME_CANDIDATES` / PATH / 常见安装目录探测；
+`WORKBUDDY_WORK_DIR` 可覆盖所有临时工作目录（默认系统 temp）。
 
 **许可声明**：这些工具受各自许可证管辖——Ghidra 为 Apache License 2.0，DOSBox-X 为 GPL-2.0，Open Watcom 为 Sybase Open Watcom Public License。本仓库不收录、不再分发这些工具本身，仅以独立进程方式调用；完整第三方声明见 [`NOTICE`](NOTICE)。
 

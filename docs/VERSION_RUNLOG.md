@@ -1,0 +1,31 @@
+# 版本运行台账（VERSION_RUNLOG）
+
+> 目的：记录每版程序**能不能跑**、跑多远、踩了什么坑、对应哪个 gap。
+> recon C / new.exe 是内部中间产物，不入库；本台账和样本 exe、finding 才是交付资产。
+> 所有检查点均为本地提交，未推送。
+
+| 检查点 | 主题 | 运行/验证证据 | finding / 下一步 |
+|---|---|---|---|
+| `04d4b91` | P13-step1 (G23b) 修 4 类伪代码语法 | 5 样本函数体编译存活率 90–96% → 99–100% | Ghidra `undefined`/`CONCAT` 等惯用法需先净化再翻译 |
+| `acbfe22` | P13-step2 (G20) 机器码级 INT21 语义恢复 | 5 样本导出 0 失败；`dos_int21` 增补 attributed/uncovered | 函数归属与终止 INT21 重叠导致误切，转 G30 |
+| `e380957` | P13-step3 (G30) 修函数误切/伪代码丢块 | 5 样本 Ghidra 导出 0 失败；UNC 覆盖缺口显式标记 | 仍有 Watcom 跳表 “Too many branches”，转 G21 |
+| `65096b5` | P13-step4 (G23) 影子 DGROUP + 无 CRT 启动桩 | find shadow recon 运行 68,802 条指令后崩溃；其余 4 样本 300k 预算内无低区写 | 崩溃根因是段 0 large-model far 指针破坏；INT21 占位仍空转，转 G20/G21 |
+| `617d8de` | P13-step5 (G21) Watcom 跳表/字符 switch | 5 样本 7 处 `switch_recovery` 全 ok；find recon 推进到 196,167 条指令；新崩溃在 `f_0b01` 寄存器参数语义 | 越过跳表点；根因归 `mark_loose` ABI 丢失（P2/G20） |
+| P0 检查点 | 仓库可运行 + 跨平台冒烟 | `pytest` 基线 114 passed；`tools/smoke_all.py` 9/9 样本通过（无 CPU 错、无低区写） | 补 Quickstart/requirements/许可证声明；跨平台路径修复；进入 P1 |
+
+## 冒烟样本的当日实测（30,000 指令预算）
+
+| 样本 | done | 指令数 | 低区写 |
+|---|---|---:|---:|
+| `samples/oss/edit/bin/edit.exe` | `int21_63` | 6,479 | 0 |
+| `samples/oss/edit/bin_extract/bin/edit.exe` | `limit` | 30,000 | 0 |
+| `samples/oss/edlin/bin/edlin.exe` | `int21_63` | 18,332 | 0 |
+| `samples/oss/find/bin/find.exe` | `int21_63` | 11,158 | 0 |
+| `samples/oss/find/src/src/find.exe` | `int21_63` | 11,158 | 0 |
+| `samples/oss/mem/bin/mem.exe` | `limit` | 30,000 | 0 |
+| `samples/oss/mode/bin/mode.exe` | `int21_02` | 1,447 | 0 |
+| `samples/oss/mouse/src/com2exe.exe` | `int21_02` | 10 | 0 |
+| `samples/oss/xcopy/bin/xcopy.exe` | `limit` | 30,000 | 0 |
+
+`done=int21_xx` 表示停在尚未实现的 DOS 服务；`done=limit` 表示预算内无异常。
+这只是 clone/fork 的 Tier-0 门槛，不等于行为 parity。

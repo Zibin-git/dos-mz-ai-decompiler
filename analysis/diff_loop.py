@@ -18,7 +18,7 @@ import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys_paths = [str(ROOT / "emulator"), str(ROOT / "backend")]
+sys_paths = [str(ROOT / "emulator"), str(ROOT / "backend"), str(ROOT / "tools")]
 import sys  # noqa: E402
 for p in sys_paths:
     if p not in sys.path:
@@ -26,19 +26,17 @@ for p in sys_paths:
 
 import trace_normalizer as tn            # noqa: E402
 import dosboxx_runner                    # noqa: E402
+import platform_env as penv              # noqa: E402
 
-WATCOM_HOME = Path("D:/WATCOM")          # OpenWatcom 安装目录 (可 env 覆盖)
 MARKER_AH = 0x30
 
 
 def _watcom() -> Path:
-    import os
-    return Path(os.environ.get("WATCOM_HOME", str(WATCOM_HOME)))
+    return penv.watcom_root()
 
 
 def watcom_available() -> bool:
-    w = _watcom()
-    return (w / "binnt" / "wcc.exe").exists() or (w / "binw" / "wcc.exe").exists()
+    return penv.watcom_available()
 
 
 def compile_reconstruction(src: str | Path, out_exe: str | Path,
@@ -53,23 +51,23 @@ def compile_reconstruction(src: str | Path, out_exe: str | Path,
     workdir = Path(workdir or out_exe.parent).resolve()
     workdir.mkdir(parents=True, exist_ok=True)
     w = _watcom()
-    binhost = w / "binnt" if (w / "binnt" / "wcc.exe").exists() else w / "binw"
-    if not (binhost / "wcc.exe").exists():
-        raise RuntimeError(f"OpenWatcom 未安装于 {w} (binnt/binw 无 wcc)")
-    env = {"PATH": f"{binhost};{w / 'binp'};%PATH%",
-           "WATCOM": str(w), "INCLUDE": str(w / "h")}
+    wcc = penv.watcom_bin(w, "wcc")
+    wlink = penv.watcom_bin(w, "wlink")
+    wasm = penv.watcom_bin(w, "wasm")
+    if not wcc.exists():
+        raise RuntimeError(f"OpenWatcom 未安装于 {w} (未找到 wcc; 可用 WATCOM_BIN 指定宿主 bin 目录)")
+    env = penv.watcom_env(w, wcc.parent)
 
     def _run(cmd: list, cwd: Path) -> subprocess.CompletedProcess:
-        import os
         return subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True,
-                              timeout=120, env={**os.environ, **env})
+                              timeout=120, env=env)
 
     if src.suffix.lower() == ".asm":
         obj = workdir / (src.stem + ".obj")
-        r = _run([str(binhost / "wasm.exe"), "-ms", str(src)], workdir)
+        r = _run([str(wasm), "-ms", str(src)], workdir)
         if r.returncode != 0 or not obj.exists():
             raise RuntimeError(f"wasm 失败: {(r.stderr or r.stdout)[-800:]}")
-        lnk = _run([str(binhost / "wlink.exe"), "system", "dos",
+        lnk = _run([str(wlink), "system", "dos",
                     "file", str(obj.with_suffix('')),
                     "name", str(out_exe)], workdir)
         if lnk.returncode != 0 or not out_exe.exists():
@@ -77,10 +75,10 @@ def compile_reconstruction(src: str | Path, out_exe: str | Path,
         return {"tool": "wasm+wlink", "obj_log": (r.stdout or "")[-300:]}
     if src.suffix.lower() == ".c":
         obj = workdir / (src.stem + ".obj")
-        r = _run([str(binhost / "wcc.exe"), "-0", "-ms", "-wx", str(src)], workdir)
+        r = _run([str(wcc), "-0", "-ms", "-wx", str(src)], workdir)
         if r.returncode != 0 or not obj.exists():
             raise RuntimeError(f"wcc 失败: {(r.stderr or r.stdout)[-800:]}")
-        lnk = _run([str(binhost / "wlink.exe"), "system", "dos",
+        lnk = _run([str(wlink), "system", "dos",
                     "file", str(obj.with_suffix('')),
                     "name", str(out_exe)], workdir)
         if lnk.returncode != 0 or not out_exe.exists():

@@ -24,7 +24,7 @@ import sys
 from pathlib import Path
 
 try:
-    from unicorn import (UC_ARCH_X86, UC_HOOK_INTR, UC_HOOK_MEM_WRITE,
+    from unicorn import (UC_ARCH_X86, UC_HOOK_CODE, UC_HOOK_INTR, UC_HOOK_MEM_WRITE,
                          UC_MEM_WRITE, UC_MODE_16, Uc, UcError)
     from unicorn.x86_const import (
         UC_X86_REG_AX, UC_X86_REG_BP, UC_X86_REG_BX, UC_X86_REG_CS,
@@ -74,7 +74,10 @@ def run_exe(exe_path: str | Path, max_insn: int = 300_000) -> dict:
     mu.mem_map(0, 0x100000)
     info = load_mz(mu, data)
     res = {"done": None, "exit": None, "error": None, "low_writes": [],
-           "intrs": [], "max_insn": max_insn}
+           "intrs": [], "max_insn": max_insn, "insn_count": 0}
+
+    def hook_code(uc, addr, size, ud):
+        res["insn_count"] += 1
 
     def hook_mem(uc, access, addr, size, value, ud):
         if access == UC_MEM_WRITE and addr < LOW_MEM_LIMIT and len(res["low_writes"]) < 8:
@@ -112,6 +115,7 @@ def run_exe(exe_path: str | Path, max_insn: int = 300_000) -> dict:
             res["done"] = f"int{intno:02x}"
             uc.emu_stop()
 
+    mu.hook_add(UC_HOOK_CODE, hook_code)
     mu.hook_add(UC_HOOK_MEM_WRITE, hook_mem)
     mu.hook_add(UC_HOOK_INTR, hook_intr)
     mu.reg_write(UC_X86_REG_CS, info["cs"])

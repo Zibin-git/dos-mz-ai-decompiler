@@ -24,6 +24,8 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from llm_adapter import LLMAdapter  # noqa: E402
 
+ROOT = Path(__file__).resolve().parent.parent
+
 
 # ---- 动态行为规格 --------------------------------------------------------
 
@@ -249,11 +251,14 @@ def generate(d: dict, spec: dict) -> dict:
 
 
 if __name__ == "__main__":
+    import argparse
     import json
-    d = json.load(open(
-        "D:/Users/Hezb/WorkBuddy/spaces/2026_12_12_09-17-08/dos-decompiler-platform/"
-        "data/analysis_out/ef485c010d3e5c990998baae45b425b661e4c5bd4cdc5d9af6f8902f5fcd5afb/"
-        "ghidra_export.json", encoding="utf-8"))
+    ap = argparse.ArgumentParser(description="P6 网格状态机还原 demo")
+    ap.add_argument("export_json", nargs="?",
+                    default=str(ROOT / "data" / "analysis_out" / "ghidra_export.json"),
+                    help="Ghidra 导出 JSON 路径 (默认仓库内 data/analysis_out/ghidra_export.json)")
+    a = ap.parse_args()
+    d = json.load(open(a.export_json, encoding="utf-8"))
     spec = {"output_lengths": [27,60,60,60,60,60,60,18], "exit_code": 2,
             "total_bytes": 405, "num_outputs": 8}
     r = generate(d, spec)

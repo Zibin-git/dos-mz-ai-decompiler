@@ -35,9 +35,10 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-for _p in (str(ROOT / "emulator"), str(ROOT / "analysis")):
+for _p in (str(ROOT / "tools"), str(ROOT / "emulator"), str(ROOT / "analysis")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
+import platform_env as penv  # noqa: E402
 
 import dosboxx_runner  # noqa: E402
 
@@ -272,7 +273,7 @@ def main():
     ap = argparse.ArgumentParser(description="Rerun Parity 保底验证器")
     ap.add_argument("original_exe", nargs="?")
     ap.add_argument("recon_source", nargs="?")
-    ap.add_argument("--work-dir", default="D:/tmp/parity_run")
+    ap.add_argument("--work-dir", default=str(penv.work_dir("parity_run")))
     ap.add_argument("--cmdline", default="prog.exe > out.txt")
     ap.add_argument("--compare", nargs=2, metavar=("A_OUT", "B_OUT"),
                     help="只比两份输出文件")

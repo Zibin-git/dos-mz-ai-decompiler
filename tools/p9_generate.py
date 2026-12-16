@@ -33,6 +33,9 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tools"))
+import platform_env as penv  # noqa: E402
 
 PRELUDE = r"""/* P9/G13 通用还原生成物 —— 由 Ghidra 伪代码净化翻译, 保留原控制流.
  * 生成器: tools/p9_generate.py; 每函数保留 orig 符号注释, 可回溯 Ghidra 导出.
@@ -909,14 +912,14 @@ def emit_parts(functions: list[dict], order: list[str], smap: dict[str, str],
 
 
 def watcom_root() -> Path:
-    """OpenWatcom 安装目录: 环境变量 WATCOM_HOME 可覆盖, 默认 D:/WATCOM."""
-    return Path(os.environ.get("WATCOM_HOME", "D:/WATCOM"))
+    """OpenWatcom 安装目录: WATCOM_HOME / WATCOM 可覆盖, 跨平台默认候选探测."""
+    return penv.watcom_root()
 
 
 def compile_cc(c_path: Path, work: Path, timeout: int = 300, model: str = "-ms") -> dict:
     work.mkdir(parents=True, exist_ok=True)
     obj = work / (c_path.stem + ".obj")
-    p = subprocess.run([str(watcom_root() / "binnt" / "wcc.exe"), "-0", model, "-zq", "-w0", "-e100",
+    p = subprocess.run([str(penv.watcom_bin(tool="wcc")), "-0", model, "-zq", "-w0", "-e100",
                         "-fo=" + str(obj), str(c_path)],
                        cwd=str(work), env=wcc_env(), capture_output=True, text=True,
                        errors="replace", timeout=timeout)
@@ -990,7 +993,7 @@ def link_objs(objs: list[str], out_exe: Path, work: Path, timeout: int = 300,
 def _link_once(objs: list[str], out_exe: Path, work: Path, timeout: int) -> dict:
     # wlink 的 file 列表用逗号分隔; 一次传多个裸参数会 E3033
     w = watcom_root()
-    cmd = [str(w / "binnt" / "wlink.exe"), "format", "dos",
+    cmd = [str(penv.watcom_bin(w, tool="wlink")), "format", "dos",
            "libpath", str(w / "lib286" / "dos"), "libpath", str(w / "lib286"),
            "option", "stack=8192", "name", str(out_exe), "file", ",".join(objs)]
     p = subprocess.run(cmd, cwd=str(work), env=wcc_env(), capture_output=True,
@@ -1002,12 +1005,8 @@ def _link_once(objs: list[str], out_exe: Path, work: Path, timeout: int) -> dict
 
 # ---------------------------------------------------------------- L6 编译闭环
 def wcc_env() -> dict:
-    env = dict(os.environ)
     w = watcom_root()
-    env.setdefault("WATCOM", str(w))
-    env["INCLUDE"] = env.get("INCLUDE") or str(w / "h")
-    env["PATH"] = f"{w / 'binnt'};{env.get('PATH', '')}"
-    return env
+    return penv.watcom_env(w)
 
 
 ERR_RE = re.compile(r"\((\d+)\):\s*(?:Error|Fatal)!?\s*(\w+\d+):?\s*(.*)")
@@ -1017,7 +1016,7 @@ def compile_c(c_path: Path, work: Path, timeout: int = 180,
               flags: list[str] | None = None) -> dict:
     work.mkdir(parents=True, exist_ok=True)
     obj = work / (c_path.stem + ".obj")
-    cmd = [str(watcom_root() / "binnt" / "wcc.exe"), "-0", "-ms", "-zq", "-w0", "-e100"]
+    cmd = [str(penv.watcom_bin(tool="wcc")), "-0", "-ms", "-zq", "-w0", "-e100"]
     cmd += list(flags or [])
     cmd += ["-fo=" + str(obj), str(c_path)]
     p = subprocess.run(cmd,
@@ -1262,7 +1261,7 @@ def assemble_shadow(work: Path, asm_text: str, timeout: int = 120) -> dict:
     if obj.exists():
         obj.unlink()
     w = watcom_root()
-    p = subprocess.run([str(w / "binnt" / "wasm.exe"), "-0", asm_path.name],
+    p = subprocess.run([str(penv.watcom_bin(w, tool="wasm")), "-0", asm_path.name],
                        cwd=str(work), env=wcc_env(), capture_output=True, text=True,
                        errors="replace", timeout=timeout)
     txt = (p.stdout or "") + (p.stderr or "")
@@ -1276,7 +1275,7 @@ def link_shadow(start_obj: str, objs: list[str], out_exe: Path, work: Path,
     拉 __U4D 等算术助手, 不会拉 cstart ( _cstart_ 已由 asm 定义 )."""
     w = watcom_root()
     mp = work / "shadow.map"
-    cmd = [str(w / "binnt" / "wlink.exe"), "format", "dos",
+    cmd = [str(penv.watcom_bin(w, tool="wlink")), "format", "dos",
            "libpath", str(w / "lib286" / "dos"), "libpath", str(w / "lib286"),
            "option", "start=_cstart_", "option", f"map={mp}",
            "name", str(out_exe), "file", ",".join([start_obj] + objs)]
