@@ -12,6 +12,8 @@
 | `65096b5` | P13-step4 (G23) 影子 DGROUP + 无 CRT 启动桩 | find shadow recon 运行 68,802 条指令后崩溃；其余 4 样本 300k 预算内无低区写 | 崩溃根因是段 0 large-model far 指针破坏；INT21 占位仍空转，转 G20/G21 |
 | `617d8de` | P13-step5 (G21) Watcom 跳表/字符 switch | 5 样本 7 处 `switch_recovery` 全 ok；find recon 推进到 196,167 条指令；新崩溃在 `f_0b01` 寄存器参数语义 | 越过跳表点；根因归 `mark_loose` ABI 丢失（P2/G20） |
 | P0 检查点 | 仓库可运行 + 跨平台冒烟 | `pytest` 基线 114 passed；`tools/smoke_all.py` 9/9 样本通过（无 CPU 错、无低区写） | 补 Quickstart/requirements/许可证声明；跨平台路径修复；进入 P1 |
+| P1 检查点 | QAS-H 用户定向双跑 | 全量 128 passed；前端 build 通过；双跑 stub 测试覆盖 | 本机 DOSBox-X 实跑受沙箱限制，记录为 gap |
+| P2 检查点 | G20 ABI / G22 / G25 / mode 符号 | 全量 131 passed；find 1,000,000 指令无错误；5 样本 300k 无错误；edit new.exe 30KB；mode stub 0 | INT21 仍占位、recon 0 次中断；行为等价留待下一轮 |
 
 ## 冒烟样本的当日实测（30,000 指令预算）
 

@@ -493,3 +493,39 @@ Ghidra 把 `cs:[di+disp]` 近似成 DS 相对读表 → 读到 0/跳数据区，
 _find_switch_blocks 括号/字符串配对、case 标签行锚定、index 补标签/default_covers/
 partial、多 switch 块按 override 标签定位、address 重标、各边界不改伪代码、
 fix_dangling_labels E1084）；全量 **114 passed**。
+
+### 9.6 P13-step8/9（P0/P1/P2）—— clone 可运行、用户定向评分、语义 gap 收口
+
+**P0（A+C+D）**：README 去“设计阶段”，新增 30 秒 Quickstart；`requirements.txt`、
+`tools/smoke_all.py`、`tools/platform_env.py`、`.github/workflows/smoke.yml`、
+`docs/VERSION_RUNLOG.md`。修 Ghidra Windows/POSIX 启动与 JDK 探测、DOSBox-X
+可执行名搜索、Watcom host bin 目录与后缀、临时目录默认值、`models.yaml`
+缺失回退、p6 demo 绝对路径。NOTICE 增加依赖许可证与 unicorn 授权歧义说明。
+验收：全量 122 passed；9/9 样本冒烟通过；find recon 196,167 指令结果不回退。
+
+**P1（B）**：新增 `/api/probe`（用户条件→原 exe/recon exe 同配置双跑）、
+`/api/probe/feedback`、`/api/qas-h`；`backend/qas_h.py` 写 `data/qas_h.json`
+并计算 `QAS_H`；前端 QAS-H 面板（条件/参数、命令行、输入文件、recon 路径、
+双跑结果、体验差异反馈）。验收：全量 128 passed；前端 build 通过；
+本机真实 DOSBox-X 双跑受沙箱策略拦截，以 stub 单测覆盖路径。
+
+**P2（G20/G22/G25）**：
+- **G20 寄存器 ABI 残留**：`pad_missing_args` 在编译前把“实参数少于形参”的
+  调用点补 0，保留 Ghidra `__regcall` 的 AX/BX/CX/DX 前 N 参语义，避免
+  `mark_loose` 把整个函数改成无形参原型后形参变未初始化局部。find
+  `f_0b01` 从 loose 恢复为 4 参原型；5 样本 compile_ok / shadow link_ok
+  全部保持，find 从 196,167 指令后崩溃变为 1,000,000 指令无错误、无低区写。
+  仍存 gap：INT21 仍是占位，recon 不产出真实 DOS 输出
+  （5 样本 300k 预算内无中断），需要下一阶段建模流/缓冲区与 INT21 服务。
+- **G22**：新增 `tools/string_xref.py`，从机器码 `MOV reg,imm16` 把字符串偏移
+  绑定回函数（find 3 处 3 串），p9 `--string-xrefs` 写入报告并在 recon C
+  以注释保留证据，不强行生成无依据的 C 语句。属取证级部分闭合。
+- **G25**：edit 用 `--prune --main-entry --drop-data-funcs` 生成 4 个 TU，
+  compile_ok / link_ok，pruned 665，new.exe 30KB（容量墙不再阻塞），
+  emu_probe 926 指令后停在 INT21 AH=35，无错误、无低区写。
+- **mode 前导下划线数据符号**：`symbol_map` 增补别名，`apply_symbols` 兼容；
+  mode stub 1→0，compile 1 轮通过。
+
+**测试**：新增 `tests/test_p0_platform_smoke.py` 8 条、
+`tests/test_p1_probe_qash.py` 6 条、`tests/test_p2_g20_g22.py` 3 条；
+全量测试与冒烟见 `docs/STAGE_REVIEW.md` 最终记录。

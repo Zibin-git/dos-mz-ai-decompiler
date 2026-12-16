@@ -54,7 +54,7 @@ finding 与踩坑见 [`docs/VERSION_RUNLOG.md`](docs/VERSION_RUNLOG.md)。
 ├── analysis/           # Ghidra 脚本与静态分析导出器
 ├── emulator/           # DOSBox-X 插桩封装与 trace 归一化器
 ├── skills/             # LLM 技能插槽（提示词模板/Schema/评测）
-├── tools/              # 评估与还原工具：smoke_all（跨平台冒烟）/ emu_probe（unicorn x86-16 探针）/ platform_env（外部工具发现）/ rerun_parity（保底）/ qa_eval / qas_suite（题目集）/ p9_generate（G13/G21/G23）/ seg_layout / main_entry / seg_eval / ctrg_extract / hw_trace_forensics / static_struct_eval
+├── tools/              # 评估与还原工具：smoke_all（跨平台冒烟）/ emu_probe（unicorn x86-16 探针）/ platform_env（外部工具发现）/ rerun_parity（保底）/ qa_eval / qas_suite（题目集）/ p9_generate（G13/G21/G23）/ seg_layout / main_entry / seg_eval / ctrg_extract / string_xref（G22 字符串 xref 取证） / hw_trace_forensics / static_struct_eval
 ├── samples/            # 带源码的验证样例（ground truth）+ oss/ 开源语料
 └── scripts/            # 辅助脚本
 ```

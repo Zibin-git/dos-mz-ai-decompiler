@@ -46,3 +46,33 @@
   - 沙箱策略阻止真实 DOSBox-X 子进程调用，属环境限制而非代码失败；CI 的 Tier-0 不依赖 DOSBox-X。
   - `data/qas_h.json` 是运行数据，被 `.gitignore` 忽略；不会污染仓库。
 - **下一步计划**：进入 P2，优先修 find 的 `mark_loose` 寄存器参数 ABI（G20 残留），再处理 G22/G25。
+
+## P2 — 核心语义 gap 收口（G20 / G22 / G25 / mode 符号）
+
+- **完成状态**：完成可验证部分，保留明确的诚实 gap。
+  - **G20 ABI**：`pad_missing_args` 在编译前按被调方原型补齐缺失实参，保留
+    `__regcall` 前 N 个寄存器参数语义；find 的 `f_0b01` 恢复 4 参原型，
+    loose 函数 69→38。5 样本重建全部 compile_ok / shadow link_ok。
+  - **G22**：`tools/string_xref.py` 通过机器码 `MOV reg,imm16` 绑定字符串，
+    p9 `--string-xrefs` 把证据写入报告与 recon C 注释（find 3 处）。
+  - **G25**：edit 以 `--prune --main-entry --drop-data-funcs` 生成 4 TU，
+    new.exe 30KB，compile/link 通过，容量墙不再阻塞。
+  - **mode 符号**：`_DAT_` 前导下划线别名纳入 `symbol_map` 与 `apply_symbols`，
+    mode stub 从 1 降为 0。
+- **验收标准对比**：
+  - 目标：P2 各 gap 有可复现证据；本机关键验证不回退；冒烟通过。
+  - 实测：全量测试 **131 passed**；`smoke_all` 9/9；前端 build 通过。
+    find recon 从 196,167 指令后非法指令 → **1,000,000 指令无错误、无低区写**；
+    5 样本 300k 预算全部 `done=limit, error=None, low=0`；
+    edit new.exe 30KB、emu_probe 926 指令后停在 INT21 AH=35；mode stub=0。
+  - **Gap**：5 样本 recon 在探针里均 0 次 INT21，说明 `swi(0x21)` 占位与
+    stream/缓冲区模型仍阻断真实 DOS 输出；G22 只绑定了 3/26 条 find 字符串
+    （其余经表/LEA 间接引用，未强行猜测）。真实 DOSBox-X 端到端双跑受沙箱策略限制。
+- **关键问题**：
+  - 补齐实参解决了寄存器参数 ABI 崩溃，但没有把 INT21 服务语义接入生成代码；
+    “能跑不崩”已达成，“行为等价”尚未达成。
+  - 直接修改 `mark_loose` 全局策略曾可能导致类型不匹配；当前只补缺失参数、
+    保留多余参数的保守降级，5 样本验证无回退。
+- **下一步计划**：若继续，优先把 `int21_recover.json` 的 exit/print/write 证据
+  编译进 `__dos_swi_stub` 的分派模型，并扩展 G22 到 LEA/表间接字符串引用；
+  之后再做 QAS-H 真实双跑与 parity 端到端验收。

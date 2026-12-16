@@ -168,6 +168,11 @@ def symbol_map(functions: list[dict]) -> dict[str, str]:
         elif n.startswith("PTR_"):
             m[n] = "p_" + n.split("_")[-1]
     m["entry"] = "entry"
+    # Ghidra 会给与较小符号重叠的全局加前导下划线 (mode `_DAT_0000_0463`),
+    # 原样保留会让 C 编译 E1011 → 整个函数被桩化 (P12/P13 的 1 个稳定 stub).
+    for key, val in list(m.items()):
+        if key.startswith(("FUN_", "DAT_", "LAB_", "UNK_", "PTR_")):
+            m["_" + key] = val
     return m
 
 
@@ -182,7 +187,7 @@ def apply_symbols(text: str, smap: dict[str, str]) -> str:
     def _sub(m):
         pre = PREFIX_MAP.get(m.group(1), "x")
         return f"{pre}_{m.group(2).lower()}"
-    text = re.sub(r"\b(?:thunk_)?(FUN|DAT|LAB|UNK|PTR)_[0-9a-fA-F]+_([0-9a-fA-F]+)_?\b", _sub, text)
+    text = re.sub(r"\b(?:thunk_)?_?(FUN|DAT|LAB|UNK|PTR)_[0-9a-fA-F]+_([0-9a-fA-F]+)_?\b", _sub, text)
     # Ghidra 另一种命名: func_0x000297e3 / thunk_func_0x...
     return re.sub(r"\b(?:thunk_)?func_0x([0-9a-fA-F]+)_?\b",
                   lambda m: "f_" + m.group(1).lower(), text)
@@ -705,11 +710,77 @@ def cast_pointer_args(functions: list[dict]) -> int:
     return changed
 
 
+def pad_missing_args(functions: list[dict]) -> int:
+    """Pad call sites with fewer args than the callee's declared parameters.
+
+    Watcom register-call ABI (Ghidra `__regcall`) passes the first arguments in
+    AX/BX/CX/DX.  Old-style ``long f();`` declarations used by ``mark_loose``
+    drop those register assignments entirely: the caller still sets AX but the
+    callee's ``param_1`` local is compiled from an unrelated register (find's
+    f_0b01 used BX = format-string pointer and corrupted the code segment).
+    Padding missing trailing args with 0 keeps the original prototype, so the
+    first N arguments still travel in the expected registers.  We only pad;
+    extra-arg mismatches are left for ``mark_loose`` to handle conservatively.
+    """
+    sigs: dict[str, int] = {}
+    for f in functions:
+        params = split_params(f.get("params", ""))
+        if params:
+            sigs[f["name"]] = len(params)
+    pat = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+    changed = 0
+    for f in functions:
+        body = f["body"]
+        edits: list[tuple[int, int, str]] = []
+        L = len(body)
+        i = 0
+        while True:
+            m = pat.search(body, i)
+            if not m:
+                break
+            need = sigs.get(m.group(1))
+            if not need:
+                i = m.end()
+                continue
+            j, depth, quote = m.end(), 1, None
+            while j < L and depth:
+                ch = body[j]
+                if quote:
+                    if ch == "\\" and j + 1 < L:
+                        j += 2
+                        continue
+                    if ch == quote:
+                        quote = None
+                elif ch in "\"'":
+                    quote = ch
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                j += 1
+            if depth != 0:
+                break
+            inner = body[m.end():j - 1]
+            args = _split_top_args(inner)
+            n = len(args) if inner.strip() else 0
+            if 0 < n < need:
+                new_inner = ",".join(a.strip() or "0" for a in args)
+                new_inner += "," + ",".join(["0"] * (need - n))
+                edits.append((m.end(), j - 1, new_inner))
+                changed += 1
+            i = j
+        for start, end, text in reversed(edits):
+            body = body[:start] + text + body[end:]
+        f["body"] = body
+    return changed
+
+
 def emit_c(functions: list[dict], order: list[str], smap: dict[str, str],
            stubbed: set[str], main_sym: str | None, strings: list[str] | None = None,
            globals_extra: list[str] | None = None,
            ptr_globals: set[str] | None = None,
-           zero_init_globals: bool = False) -> str:
+           zero_init_globals: bool = False,
+           string_xrefs: dict | None = None) -> str:
     by_name = {f["name"]: f for f in functions}
     out = [PRELUDE, ""]
     # 预声明: 空参声明, 降低调用处参数个数不匹配的硬错误 (C89 无原型兼容)
@@ -729,6 +800,13 @@ def emit_c(functions: list[dict], order: list[str], smap: dict[str, str],
     if strings:
         out.append("/* 字符串常量表: 从 exe 字符串区恢复 (xref 未绑定) */")
         out.extend(strings)
+    if string_xrefs:
+        out.append("/* G22 string xrefs (机器码 MOV reg,imm16 取证, 仅标注不强行改 C) */")
+        for x in (string_xrefs.get("xrefs") or [])[:200]:
+            name = smap.get(x.get("function"), x.get("function", "?"))
+            val = str(x.get("value") or "").replace("\n", "\\n").replace("\r", "\\r").replace("*/", "* /")
+            out.append(f"/* {name} <- {x.get('string')} @{x.get('site')} "
+                       f"{x.get('reg')}: {val[:120]} */")
     out.append("")
     for n in order:
         f = by_name.get(n)
@@ -1309,8 +1387,10 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
           budget_lines: int = 2000, drop_data_funcs: bool = False,
           main_entry: str | None = None, prune_root: str | None = None,
           int21_json: str | None = None, shadow_mem: bool = False,
-          orig_exe: str | None = None) -> dict:
+          orig_exe: str | None = None, string_xrefs_json: str | None = None) -> dict:
     export = json.loads(Path(ghidra_json).read_text(encoding="utf-8"))
+    string_xrefs = (json.loads(Path(string_xrefs_json).read_text(encoding="utf-8"))
+                    if string_xrefs_json and Path(string_xrefs_json).exists() else None)
     shadow_lay = None
     if shadow_mem:
         if not orig_exe:
@@ -1327,6 +1407,7 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
             skipped.append({"orig": name, "why": "no signature match / thunk"})
         else:
             functions.append(tr)
+    arity_padded = pad_missing_args(functions)
     mark_loose(functions)
     # 被引用但 Ghidra 未导出的符号 (thunk/外部): 补桩, 保证链接闭合
     defined = {f["name"] for f in functions}
@@ -1477,7 +1558,7 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         for rnd in range(max_rounds):
             text = emit_c(functions, order, smap, stubbed, main_sym, strings,
                           globals_extra=extra_globals, ptr_globals=ptr_globals,
-                          zero_init_globals=bool(shadow_mem))
+                          zero_init_globals=bool(shadow_mem), string_xrefs=string_xrefs)
             out_path.write_text(text, encoding="utf-8")
             r = compile_c(out_path, work, flags=extra_flags)
             ranges = function_ranges(text)
@@ -1543,6 +1624,11 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         "pointer_globals": sorted(ptr_globals),
         "pointer_arg_casts": arg_casts,
         "loose_params": sorted(f["name"] for f in functions if f.get("loose")),
+        "arity_padded_calls": arity_padded,
+        "string_xrefs": ({"sites": len(string_xrefs.get("xrefs") or []),
+                          "strings_bound": string_xrefs.get("strings_bound"),
+                          "functions": string_xrefs.get("functions_with_xrefs")}
+                         if string_xrefs else None),
         "compiled_body_ratio": round((len(functions) - len(stubbed)) / max(1, len(functions)), 4),
         "body_lines_total": total_lines,
         "body_lines_live": total_lines - stub_lines,
@@ -1603,6 +1689,7 @@ def main():
     ap.add_argument("--main-entry", help="main_entry.json (G29 CRT 签名锁定的 user main 作 prune 根)")
     ap.add_argument("--prune-root", help="显式指定裁剪根 (C 符号 f_xxxx 或 Ghidra 原名 FUN_xxxx)")
     ap.add_argument("--int21-json", help="int21_recover.py 产出的 JSON (G20: 并入报告 dos_int21)")
+    ap.add_argument("--string-xrefs", help="string_xref.py 产出的 JSON (G22: 函数↔字符串取证)")
     ap.add_argument("--shadow-mem", action="store_true",
                     help="G23: 影子 DGROUP 内存镜像 + 自建启动桩 (small model, 无 CRT)")
     ap.add_argument("--orig-exe", help="原始 MZ 可执行文件 (shadow-mem 恢复原 DGROUP 镜像用)")
@@ -1612,7 +1699,7 @@ def main():
                 blocks_out=args.blocks_out, budget_lines=args.budget_lines,
                 drop_data_funcs=args.drop_data_funcs,
                 main_entry=args.main_entry, prune_root=args.prune_root,
-                int21_json=args.int21_json,
+                int21_json=args.int21_json, string_xrefs_json=args.string_xrefs,
                 shadow_mem=args.shadow_mem, orig_exe=args.orig_exe)
     print(json.dumps(rep, ensure_ascii=False, indent=2)[:4000])
     if args.report:
