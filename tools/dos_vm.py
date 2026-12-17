@@ -748,7 +748,8 @@ def main(argv: list[str] | None = None) -> int:
     if a.out_file:
         Path(a.out_file).write_bytes(r["out_bytes"])
     if a.json:
-        slim = {k: v for k, v in r.items() if k not in ("intrs", "files", "out_bytes")}
+        drop = ("intrs", "files", "out_bytes", "console_out", "stderr")
+        slim = {k: v for k, v in r.items() if k not in drop}
         slim["out_preview"] = r["out_bytes"][:200].decode("latin-1", "replace")
         print(json.dumps(slim, ensure_ascii=False, indent=2))
     else:
