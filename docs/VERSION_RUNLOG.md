@@ -45,3 +45,9 @@
 | P1-emu | DOSBox-X 缺失时探针降级 | 全量 137 passed（新增 2 条 P1 降级路径单测）；smoke 9/9 | 端到端 run_probe 仍被沙箱策略拦截（SIGTERM），只以 mock 单测覆盖；不等价 DOSBox-X parity |
 
 | P2-G27c | AH 显式覆盖（findfirst/findnext） | find recon `ah_set 37/40`；1M 指令 `error=None / low_writes=0 / DS=0x822`；AH=4E 55 次 + 30 10 次；全量 138 passed | AH=4E 返回“无匹配”后仍循环，寄存器 ABI/AX:DX 残留；推断值放在可审计 JSON，默认不启用 |
+
+## P1 追加检查点（本地，未推送）
+
+| 检查点 | 主题 | 运行/验证证据 | finding / 下一步 |
+|---|---|---|---|
+| P1-dosvm | 进程内 DOS 虚拟机实现无外部进程的双跑 | `tests/test_p1b_dos_vm.py` 8 条 + `test_p1_probe_qash.py` 8 条；全量 147 passed；smoke 9/9；find 四场景与 edlin 一场景对 DOSBox-X 证据字节/SHA256/退出码 5/5 全等；find 原 exe 对自身 `engine=dos_vm parity=True`；对当前 recon `parity=False`（orig exit0/57B vs recon limit/26B）；外部 DOSBox-X dummy SDL 无头试跑 1 次 hit 输出一致但沙箱仍拦截外部进程 | VM 无 TUI BIOS/端口与真实时钟；mem/mode 被 int12/int2f 截停、xcopy 未校准；下一步修 find recon 启动/返回值语义使双跑转 True，并在非受限环境以 `--engine dosbox-x` 复跑 |

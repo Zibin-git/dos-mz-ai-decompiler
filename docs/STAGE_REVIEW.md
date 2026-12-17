@@ -156,3 +156,55 @@
 - Gap：AH=4E 返回 0x12（无匹配）后 recon 仍循环调用 findfirst，未走到退出；
   这是 Ghidra `__regcall` 返回值/AX:DX 语义未还原的残留，不是 INT21 分派问题。
 - 结论：本轮不再继续猜寄存器 ABI；保留已知 gap 与可复现证据，转入阶段收口。
+
+## P1 追加轮（2）—— 进程内 DOS 虚拟机实现“真机双跑”
+
+- **背景 / 问题**：P1 的“用户定向双跑”依赖外部 DOSBox-X 子进程；本机沙箱会拦截外部模拟器
+  进程启动（SIGTERM），导致“原 exe 与 recon exe 同环境各跑一遍、对比真实输出”这一项
+  无法端到端验收，此前只有降级的最小探针与 mock 单测。
+- **完成状态**：新增 `tools/dos_vm.py`——**进程内 16 位 DOS 执行环境**（不启动外部进程）：
+  - unicorn x86-16 逐条执行原生 MZ 机器码，按 DOS 规则装载 PSP / 重定位；
+  - 实现程序实际用到的 INT 21h 服务：PSP 命令行尾与环境块、`>` `>>` `<` 重定向、
+    虚拟 C: 盘文件打开/创建/读写/关闭/删除/定位/属性、DTA 与 4E/4F 通配符查找、
+    控制台输入输出、设备信息、内存块、退出 4C/00/20；未实现服务与低区写如实记录，
+    日期/时间固定以保证同环境确定性。
+  - **用 DOSBox-X 采样的 ground truth 校准**（`samples/oss/*/qas_evidence.json`）：
+    - `find.exe` 4/4 场景（hit 57B/exit0、miss 27B/exit1、no_args 390B/exit1、
+      bad_switch 390B/exit2）输出字节、SHA256、长度、退出码**全等**，`unimplemented=[]`；
+    - `edlin.exe` `edit_exit` 1/1 场景（含 `< CMDS.TXT > out.txt` 重定向）**全等**（335B/exit0）；
+    - 合计 5/5 文本型场景与 DOSBox-X 实证一致。边界：`mem`（需 BIOS int12/CMOS）、
+      `mode`（需 BIOS/端口）不在 VM 覆盖范围；`xcopy` 输出与 DOSBox-X 有差异（2311 vs 2285B），
+      未纳入校准，不宣称全样本 parity。
+  - `backend/probe_service.py` 引擎选择：`dosbox-x`（外部无头，SDL dummy 驱动）→
+    `dos_vm`（不可用或被拦截时自动回退，支持命令行/文件/重定向/通配符语义）→
+    `emu_probe`（无 unicorn 时最后兜底）；可用 `WORKBUDDY_PROBE_ENGINE` /
+    `WORKBUDDY_DISABLE_DOSBOX` 环境变量或 `/api/probe` 的 `engine` 字段指定。
+    `/api/env` 增加 `probe_engines` 可用性。比对项：out.txt 字节/SHA256/长度、退出码、
+    同环境配置指纹、低区写、CPU 异常、双方是否正常退出。
+  - `tools/rerun_parity.py` 的 `run_capture` 支持 `engine=auto|dosbox-x|dos_vm`，
+    外部 DOSBox-X 失败时自动回退 `dos_vm` 并在结果标注 `fallback_from`；
+    `check_parity` 增加 `same_engine` 检查；CLI 增加 `--engine`。
+- **验收标准对比**：
+  - 目标：“原 exe 与 recon exe 在相同 DOS 环境双跑并对比真实输出/退出码”可端到端执行，
+    不受外部模拟器进程限制，且校准到真实 DOSBox-X 证据。
+  - 实测：
+    - 全量 pytest **147 passed, 11 subtests**（新增 `tests/test_p1b_dos_vm.py` 8 条，
+      `tests/test_p1_probe_qash.py` 更新/新增后共 8 条）；`smoke_all` **9/9**。
+    - `find` 原 exe 对自身双跑：`engine=dos_vm, parity=True`，全 7 项 checks 通过；
+      SHA256 `f0e90f3a…` 与 DOSBox-X 证据一致。
+    - `find` 原 exe 对当前 recon（G27h 构建）双跑：`parity=False`，真实捕获差异
+      （orig exit 0 / 57B 输出；recon 2M 指令预算内 `done=limit` / 26B NUL 输出），
+      说明双跑已能给出有意义的行为差异证据。
+    - 另：本机以 `SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy` 试跑外部 DOSBox-X
+      一次，1.1s 内产出与 evidence 一致的 hit 输出（同 SHA256）；但沙箱随后仍拦截
+      外部模拟器进程启动，故不把可用性建立在外部进程上。
+- **关键问题 / Gap**：
+  - DOSBox-X 端到端主路径在当前代理沙箱内仍无法稳定自动化复跑，只完成 1 次单场景
+    无头实测；`dos_vm` 是受限环境下的可复现替代引擎，不等同完整 DOSBox（无 TUI
+    BIOS/端口、无真实时钟、未覆盖全部 INT21 服务）。
+  - `find` recon 行为仍不正确（循环输出 NUL），双跑结果如实为 `parity=False`；
+    该 gap 属于 G27/寄存器返回值语义，本轮不掩盖。
+- **下一步计划**：继续修 find 启动参数初始化与 loose 返回值语义，让
+  `find` 双跑从 `parity=False` 转为 `True`；如有条件在非受限环境用
+  `--engine dosbox-x` 复跑同一组场景。
+

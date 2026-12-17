@@ -540,3 +540,18 @@ fix_dangling_labels E1084）；全量 **114 passed**。
 - find 实测首次中断 AH=4A（与原 exe 首个服务一致），31/40 站点带 AH；
   新增 `tests/test_p2_g27_int21.py` 4 条；全量 135 passed，smoke 9/9。
 - 剩余 gap：9 站点无静态 AH；深跑 DS 被污染成 2（段语义），尚未到退出/输出。
+
+### 9.8 P1 追加：内置 DOS 虚拟机（真机双跑，无外部进程）
+
+- 新增 `tools/dos_vm.py`：unicorn x86-16 执行原生 MZ + Python 实现的 INT 21h 服务层
+  （PSP/命令行/环境块、`>` `>>` `<` 重定向、虚拟 C: 盘文件、DTA、4E/4F DOS 通配符、
+  控制台 I/O、设备信息、内存块、退出 4C/00/20），不启动任何外部进程。
+- 校准：`find.exe` hit/miss/no_args/bad_switch 四场景与 `edlin.exe` edit_exit
+  共 5/5 场景的 out.txt 字节/SHA256/长度/退出码与 DOSBox-X 采样证据全等。
+- `probe_service.run_probe` 三引擎回退：`dosbox-x` → `dos_vm` → `emu_probe`；
+  `/api/probe` 支持 `engine`；`/api/env` 报 `probe_engines`；
+  `rerun_parity.run_capture` 支持 `engine=auto|dosbox-x|dos_vm` 与 `same_engine` 校验。
+- 实测：全量 147 passed；smoke 9/9；find 原 exe 自身双跑 `parity=True`；
+  find 原 exe vs 当前 recon `parity=False`（真实捕获 57B/exit0 对 26B/limit 的差异）。
+- Gap：VM 不含 TUI BIOS/端口与真实时钟（mem/mode 被 int12/int2f 截停，xcopy 未校准）；
+  DOSBox-X 外部进程在代理沙箱内仍会被拦截，只有 1 次单场景无头试跑成功。

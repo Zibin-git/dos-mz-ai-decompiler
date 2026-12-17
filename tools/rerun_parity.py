@@ -41,6 +41,7 @@ for _p in (str(ROOT / "tools"), str(ROOT / "emulator"), str(ROOT / "analysis")):
 import platform_env as penv  # noqa: E402
 
 import dosboxx_runner  # noqa: E402
+import dos_vm  # noqa: E402
 
 CONF_TEMPLATE = """[sdl]
 nosound = true
@@ -121,16 +122,40 @@ def _dosboxx_exe() -> Path:
     return dosboxx_runner._dosboxx_exe()
 
 
-def run_capture(exe_path: str | Path, out_dir: str | Path,
-                cmdline: str = "prog.exe > out.txt",
+def _capture_vm(exe_path: str | Path, cmdline: str,
                 input_files: dict[str, bytes] | None = None,
-                timeout: int = 120) -> dict:
-    """在隔离目录跑单个 exe, 返回 {out_bytes, sha256, exit_code, trace_path, conf}.
+                max_insn: int = 2_000_000) -> dict:
+    """进程内 DOS 虚拟机跑单个 exe (无外部子进程, 结果结构与 run_capture 对齐)."""
+    r = dos_vm.run_dos(exe_path, cmdline=cmdline,
+                       input_files=input_files or {}, max_insn=max_insn)
+    sig_payload = json.dumps({
+        "engine": "dos_vm", "cmdline": cmdline,
+        "inputs": {k.upper(): sha256_bytes(v) for k, v in (input_files or {}).items()},
+    }, sort_keys=True)
+    return {
+        "out_bytes": r["out_bytes"],
+        "sha256": r["out_sha256"],
+        "length": r["out_len"],
+        "exit_code": r["exit"],
+        "trace_path": None,
+        "conf": None,
+        "conf_signature": sha256_bytes(sig_payload.encode("utf-8")),
+        "dosbox_returncode": None,
+        "stderr_tail": str(r.get("error") or "")[-300:],
+        "engine": "dos_vm",
+        "done": r["done"],
+        "insn_count": r["insn_count"],
+        "low_writes": len(r["low_writes"]),
+        "intr_count": r["intr_count"],
+        "unimplemented": r["unimplemented"],
+    }
 
-    cmdline: autoexec 中执行的主命令行, 默认重定向 stdout 到 out.txt.
-             可用 '; ' 连接多条命令 (如先 type input.txt | prog.exe > out.txt).
-    input_files: 预置到 C: 盘的额外输入文件 {文件名: 字节}.
-    """
+
+def _run_capture_dosboxx(exe_path: str | Path, out_dir: str | Path,
+                         cmdline: str = "prog.exe > out.txt",
+                         input_files: dict[str, bytes] | None = None,
+                         timeout: int = 120) -> dict:
+    """在隔离目录用 DOSBox-X 跑单个 exe, 返回 {out_bytes, sha256, exit_code, trace_path, conf}."""
     exe_path = Path(exe_path).resolve()
     out_dir = Path(out_dir).resolve()
     workdir = out_dir / "c_drive"
@@ -148,8 +173,12 @@ def run_capture(exe_path: str | Path, out_dir: str | Path,
 
     cmd = [str(_dosboxx_exe()), "-conf", str(conf), "-silent",
            "-log-int21", "-log-fileio"]
+    env = dict(os.environ)
+    env.setdefault("SDL_VIDEODRIVER", "dummy")   # 无显示/CI 环境无需真实窗口
+    env.setdefault("SDL_AUDIODRIVER", "dummy")
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                          encoding="utf-8", errors="replace", cwd=str(out_dir))
+                          encoding="utf-8", errors="replace", cwd=str(out_dir),
+                          env=env)
 
     out_file = workdir / "out.txt"
     out_bytes = out_file.read_bytes() if out_file.exists() else b""
@@ -168,7 +197,51 @@ def run_capture(exe_path: str | Path, out_dir: str | Path,
         "conf_signature": sha256_bytes(conf_sig.encode("utf-8")),
         "dosbox_returncode": proc.returncode,
         "stderr_tail": (proc.stderr or "")[-300:],
+        "engine": "dosbox-x",
+        "done": "exit" if exit_code_from_trace(logfile) is not None else "unknown",
+        "insn_count": None,
+        "low_writes": 0,
+        "intr_count": None,
+        "unimplemented": [],
     }
+
+
+def _resolve_capture_engine(engine: str | None) -> str:
+    raw = (engine or os.environ.get("WORKBUDDY_PROBE_ENGINE") or "auto").strip().lower()
+    if raw in ("dos_vm", "dos-vm", "vm"):
+        return "dos_vm"
+    if raw in ("dosbox-x", "dosbox", "dosbox_x"):
+        return "dosbox-x"
+    disabled = os.environ.get("WORKBUDDY_DISABLE_DOSBOX", "").strip().lower() in (
+        "1", "true", "yes", "on")
+    if disabled or not dosboxx_runner.dosboxx_available():
+        return "dos_vm"
+    return "dosbox-x"
+
+
+def run_capture(exe_path: str | Path, out_dir: str | Path,
+                cmdline: str = "prog.exe > out.txt",
+                input_files: dict[str, bytes] | None = None,
+                timeout: int = 120, engine: str | None = None) -> dict:
+    """在相同 DOS 环境下跑单个 exe, 返回 {out_bytes, sha256, exit_code, engine, ...}.
+
+    engine: "auto" (默认) 优先 DOSBox-X 子进程, 不可用或启动失败时回退到进程内
+            DOS 虚拟机 dos_vm; "dosbox-x" 强制外部 DOSBox-X; "dos_vm" 强制内置 VM.
+    cmdline: DOS 主命令行, 默认重定向 stdout 到 out.txt; 支持 `>` `>>` `<`.
+    input_files: 预置到 C: 盘的额外输入文件 {文件名: 字节}.
+    """
+    chosen = _resolve_capture_engine(engine)
+    if chosen == "dosbox-x":
+        try:
+            return _run_capture_dosboxx(exe_path, out_dir, cmdline,
+                                        input_files, timeout)
+        except Exception as e:  # noqa: BLE001 - 外部进程被拦截/不可用时回退
+            if (engine or "").strip().lower() in ("dosbox-x", "dosbox", "dosbox_x"):
+                raise
+            res = _capture_vm(exe_path, cmdline, input_files)
+            res["fallback_from"] = f"dosbox-x: {type(e).__name__}: {e}"[:200]
+            return res
+    return _capture_vm(exe_path, cmdline, input_files)
 
 
 def capture_snapshot(out_dir: str | Path) -> dict:
@@ -202,6 +275,9 @@ def check_parity(orig: dict, recon: dict,
         "exit_code_equal": exit_equal,
         "conf_identical": conf_equal,
     }
+    if orig.get("engine") or recon.get("engine"):
+        checks["same_engine"] = (orig.get("engine") == recon.get("engine")
+                                 and orig.get("engine") is not None)
     if compare_snapshot:
         s1, s2 = snap_orig or capture_snapshot(None), snap_recon or capture_snapshot(None)
         checks["port_trace_equal"] = (s1.get("verdict") == "available" and
@@ -211,6 +287,8 @@ def check_parity(orig: dict, recon: dict,
 
     # 保底判据: stdout + 退出码 + conf 一致. 类 S 若启用快照则一并要求.
     core = checks["stdout_bytes_equal"] and checks["exit_code_equal"] and checks["conf_identical"]
+    if "same_engine" in checks:
+        core = core and checks["same_engine"]
     if compare_snapshot:
         core = core and checks.get("port_trace_equal", False) and checks.get("vram_snapshot_equal", False)
 
@@ -228,7 +306,8 @@ def check_parity(orig: dict, recon: dict,
 def parity_run(original_exe: str | Path, recon_source: str | Path,
                work_dir: str | Path, cmdline: str = "prog.exe > out.txt",
                input_files: dict[str, bytes] | None = None,
-               compile_fn=None, timeout: int = 120) -> dict:
+               compile_fn=None, timeout: int = 120,
+               engine: str | None = None) -> dict:
     """完整保底闭环: 编译 recon → 同环境对跑 → 比对.
 
     compile_fn: 可选 (src, out_exe, workdir) -> dict, 默认用 diff_loop.compile_reconstruction.
@@ -245,8 +324,10 @@ def parity_run(original_exe: str | Path, recon_source: str | Path,
     compile_info = compile_fn(recon_source, recon_exe, work_dir / "build")
 
     # 2. 同环境对跑 (两个隔离目录, 统一 prog.exe 名 + 相同 cmdline/conf)
-    orig_run = run_capture(original_exe, work_dir / "orig", cmdline, input_files, timeout)
-    recon_run = run_capture(recon_exe, work_dir / "recon", cmdline, input_files, timeout)
+    orig_run = run_capture(original_exe, work_dir / "orig", cmdline, input_files,
+                           timeout, engine=engine)
+    recon_run = run_capture(recon_exe, work_dir / "recon", cmdline, input_files,
+                            timeout, engine=engine)
 
     # 3. 比对
     result = check_parity(orig_run, recon_run)
@@ -275,6 +356,9 @@ def main():
     ap.add_argument("recon_source", nargs="?")
     ap.add_argument("--work-dir", default=str(penv.work_dir("parity_run")))
     ap.add_argument("--cmdline", default="prog.exe > out.txt")
+    ap.add_argument("--engine", default="auto",
+                    choices=("auto", "dosbox-x", "dos_vm"),
+                    help="双跑引擎: auto 优先 DOSBox-X, 不可用回退内置 dos_vm")
     ap.add_argument("--compare", nargs=2, metavar=("A_OUT", "B_OUT"),
                     help="只比两份输出文件")
     ap.add_argument("--json")
@@ -289,7 +373,7 @@ def main():
         ap.error("需要 original.exe 与 recon_source (或用 --compare)")
 
     result = parity_run(args.original_exe, args.recon_source,
-                        args.work_dir, args.cmdline)
+                        args.work_dir, args.cmdline, engine=args.engine)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     if args.json:
         Path(args.json).write_text(json.dumps(result, ensure_ascii=False, indent=2),

@@ -1,6 +1,7 @@
 """P1 regression: user-directed dual-run probe and QAS-H feedback scoring."""
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 import unittest
@@ -34,22 +35,46 @@ class ProbeServiceTest(unittest.TestCase):
         self.assertIn("退出码=2", ans)
         self.assertIn("一致", ans)
 
-    def test_run_probe_without_dosbox_falls_back_to_emu(self):
+    def test_run_probe_without_dosbox_uses_inprocess_dos_vm(self):
         with tempfile.TemporaryDirectory() as td:
             exe = Path(td) / "orig.exe"
             exe.write_bytes(b"MZ")
             task = {"id": "t1", "status": "done", "exe_path": str(exe), "mz": {"sha256": "0" * 64}}
-            emu = {"sha256": "a" * 64, "length": 5, "exit_code": 0,
-                   "out_bytes": b"hello", "done": "exit", "insn_count": 42,
-                   "low_writes": 0, "unimplemented": [], "intrs": 1}
-            with patch.object(probe_service.dosboxx_runner, "dosboxx_available", return_value=False), \
-                 patch.object(probe_service, "_emu_run", return_value=emu):
+            vm = {"sha256": "a" * 64, "length": 5, "exit_code": 0,
+                  "out_bytes": b"hello", "conf_signature": "s" * 64, "done": "exit",
+                  "insn_count": 42, "low_writes": 0, "unimplemented": [], "intrs": 1}
+            env = {"WORKBUDDY_DISABLE_DOSBOX": "0"}
+            env.pop("WORKBUDDY_PROBE_ENGINE", None)
+            with patch.dict(os.environ, env, clear=False), \
+                 patch.object(probe_service.dosboxx_runner, "dosboxx_available", return_value=False), \
+                 patch.object(probe_service, "_vm_run", return_value=vm):
                 r = probe_service.run_probe(task, "会输出什么？")
-            self.assertEqual(r["engine"], "emu_probe")
+            self.assertEqual(r["engine"], "dos_vm")
             self.assertIsNotNone(r["orig"])
-            self.assertIn("降级", r["warning"])
+            self.assertIn("内置 DOS 虚拟机", r["warning"])
             self.assertIn("退出码=0", r["answer"])
-            self.assertEqual([e["id"] for e in r["evidence"]], ["P001E"])
+            self.assertEqual([e["id"] for e in r["evidence"]], ["P001V"])
+
+    def test_run_probe_dosbox_failure_falls_back_to_dos_vm(self):
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "orig.exe"
+            exe.write_bytes(b"MZ")
+            task = {"id": "t1", "status": "done", "exe_path": str(exe), "mz": {"sha256": "0" * 64}}
+            vm = {"sha256": "a" * 64, "length": 5, "exit_code": 0,
+                  "out_bytes": b"hello", "conf_signature": "s" * 64, "done": "exit",
+                  "insn_count": 42, "low_writes": 0, "unimplemented": [], "intrs": 1}
+            env = {"WORKBUDDY_DISABLE_DOSBOX": "0"}
+            env.pop("WORKBUDDY_PROBE_ENGINE", None)
+            with patch.dict(os.environ, env, clear=False), \
+                 patch.object(probe_service.dosboxx_runner, "dosboxx_available", return_value=True), \
+                 patch.object(probe_service.rp, "run_capture",
+                              side_effect=RuntimeError("blocked by sandbox")), \
+                 patch.object(probe_service, "_vm_run", return_value=vm):
+                r = probe_service.run_probe(task, "会输出什么？")
+            self.assertEqual(r["engine"], "dos_vm")
+            self.assertIn("回退", r["warning"])
+            self.assertIn("退出码=0", r["answer"])
+            self.assertEqual([e["id"] for e in r["evidence"]], ["P001V"])
 
     def test_emu_comparison_detects_divergence(self):
         a = {"sha256": "a" * 64, "length": 3, "exit_code": 0, "low_writes": 0,
@@ -78,7 +103,7 @@ class ProbeServiceTest(unittest.TestCase):
                         "conf_signature": "c" * 64, "stderr_tail": ""}
             task = {"id": "t2", "status": "done", "exe_path": str(exe),
                     "mz": {"sha256": "1" * 64}, "report": {"obj": str(recon)}}
-            with patch.dict("os.environ", {"WORKBUDDY_WORK_DIR": td}, clear=False), \
+            with patch.dict("os.environ", {"WORKBUDDY_WORK_DIR": td, "WORKBUDDY_DISABLE_DOSBOX": "0"}, clear=False), \
                  patch.object(probe_service.dosboxx_runner, "dosboxx_available", return_value=True), \
                  patch.object(probe_service.rp, "run_capture", side_effect=fake_run), \
                  patch.object(probe_service.rp, "check_parity",

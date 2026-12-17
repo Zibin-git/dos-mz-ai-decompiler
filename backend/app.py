@@ -62,6 +62,7 @@ class ProbeReq(BaseModel):
     input_files: dict[str, str] | None = None
     recon_exe: str | None = None
     timeout: int = 120
+    engine: str | None = None   # auto / dosbox-x / dos_vm / emu_probe
 
 
 class FeedbackReq(BaseModel):
@@ -218,7 +219,8 @@ def probe(req: ProbeReq):
     import probe_service
     try:
         return probe_service.run_probe(
-            t, req.question, req.cmdline, req.input_files, req.recon_exe, req.timeout)
+            t, req.question, req.cmdline, req.input_files, req.recon_exe,
+            req.timeout, req.engine)
     except (ValueError, FileNotFoundError) as e:
         raise HTTPException(400, str(e)) from e
     except Exception as e:  # noqa: BLE001
@@ -241,8 +243,15 @@ def qas_h_status():
 
 @app.get("/api/env")
 def env_check():
+    try:
+        import dos_vm
+        dos_vm_ok = bool(dos_vm._HAS_UC)
+    except Exception:  # noqa: BLE001
+        dos_vm_ok = False
     return {
         "ghidra": ghidra_runner.ghidra_available(),
         "dosboxx": dosboxx_runner.dosboxx_available(),
+        "probe_engines": {"dosbox-x": dosboxx_runner.dosboxx_available(),
+                          "dos_vm": dos_vm_ok},
         "ghidra_home": str(ghidra_runner._ghidra_home()),
     }
