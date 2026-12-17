@@ -29,6 +29,23 @@ class ArityTest(unittest.TestCase):
         G.mark_loose(functions)
         self.assertFalse(functions[1].get("loose"))  # no mismatch after padding
 
+    def test_pad_missing_args_covers_zero_arg_call_sites(self):
+        """Ghidra 常把 __regcall 调用反编译成 f() 而 callee 实际有两个形参;
+        若跳过 n=0, wcc 会 E1014 → 整个 caller 被桩化 (find f_1d18 实例)."""
+        functions = [
+            {"name": "callee", "params": "uint size,undefined2 seg", "body": "{ return; }"},
+            {"name": "caller", "params": "", "body": "{ callee(); }"},
+        ]
+        n = G.pad_missing_args(functions, allow_zero_arg={"callee"})
+        self.assertEqual(n, 1)
+        self.assertIn("callee(0,0)", functions[1]["body"])
+        self.assertNotIn("callee(,", functions[1]["body"])
+        # 无旋钮时不动 f() 调用: 全局盲补会把 find 基线从正常退出变成死循环.
+        plain = [{"name": "callee", "params": "uint size,undefined2 seg", "body": ""},
+                 {"name": "caller", "params": "", "body": "{ callee(); }"}]
+        self.assertEqual(G.pad_missing_args(plain), 0)
+        self.assertIn("callee()", plain[1]["body"])
+
     def test_symbol_map_handles_ghidra_underscore_prefix(self):
         smap = G.symbol_map([{"name": "DAT_0000_0463"}, {"name": "FUN_1000_08ea"}])
         self.assertEqual(smap["DAT_0000_0463"], "g_0463")

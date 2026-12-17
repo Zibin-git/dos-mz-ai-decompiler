@@ -247,3 +247,32 @@
   3. 继续定位 find 固定路径退出的根因（当前 recon 无输出、insn 固定）。
 - **测试**：新增 `tests/test_p13_g29_arl.py` 14 条（含无源码契约、fitness、旋钮、
   E1034 回归）；相关 32 条通过。
+
+## P13-G30 阶段评估（定位 find 零输出的断链：零实参补齐 + 寄存器帧证据）
+
+- **背景**：G29 的 ARL 闭环在 find 上 `no_gradient`。本轮不猜函数名，按真机双跑的
+  指令/中断轨迹反向定位"为什么输出一个字节都没有"。
+- **实测证据链**（全部来自原 exe / recon.exe / Ghidra 导出，不读源码）：
+  1. 基线 recon 四个场景：退出码 0、输出 0 字节、指令数约 57k、只有 4 次 INT21。
+  2. trace 显示 `entry_ → f_1acd(0xff) → f_1e7f() → f_0010()` 的 CRT 链**是通的**；
+     init 记录里的 `f_1ff5` 也通过 Relo 表被间接调用。
+  3. 但 `argc/argv` 单元 `DGROUP:0x2a02/0x2a04` 最终写入 0 —— 根因是堆分配函数
+     `f_1b92(uint,undefined2)` 被降级为无形参 `long f_1b92()`，`f_1f6a` 调它时
+     `param_1` 是未初始化局部 → 分配失败 → argc=0 → `f_0010` 走 no-string 分支。
+  4. ARL 旋钮 `force_unloose:f_1b92` 能恢复形参，但 Ghidra 把另一处调用反编译成
+     `f_1b92()`（零实参），wcc 报 E1014 → caller `f_1d18` 被桩化。
+- **程序能力改进（通用，非样本特例）**：`pad_missing_args` 增加 `allow_zero_arg`
+  白名单，只对 ARL 明确 `force_unloose` 的被调函数补齐零实参调用；避免"全局盲补"
+  把无旋钮基线从正常退出变成死循环（曾实测 baseline fitness 0.1625→0.0，已回退）。
+  新增单测覆盖"补零实参 / 不产生 `f(,0)` 语法错 / 无旋钮时不改 f()"。
+- **仍未闭合的 gap**：
+  - `force_unloose:f_1b92` + `force_unstub:f_0bab` 时编译干净（stub 0 / loose 21），
+    但 recon 在 `f_17eb` 内进入死循环，300k 指令预算内不退出、无输出，fitness=0。
+  - 更深层：Ghidra 把 `__regcall` 的寄存器帧拆成独立局部；例如 `f_0ace` 原机器码
+    在 `[bp-0xd]` 写 AH=2、`[bp-8]` 写字符、`lea ax,[bp-0xe]` 传帧基址给 INT21 助手，
+    但生成的 C 里 `local_11=2` / `local_c=param` 对 C 语义是死代码，wcc 直接删掉。
+    试过把所有取址局部改 `volatile`：写保住了，但栈布局（`AH` 在 frame+4 而非 +1）
+    仍不匹配，不能冒进合入，已回退。下一步需要从机器码恢复**帧内字节偏移**并生成
+    显式帧结构，而不是继续猜寄存器 ABI。
+- **验证**：全量 `pytest` 175 passed / 11 subtests（新增 1 条零实参补齐回归）；
+  ARL 3 轮复跑仍 `no_gradient`（baseline/best 均 0.1625），如实记录。

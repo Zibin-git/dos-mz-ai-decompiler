@@ -718,7 +718,8 @@ def cast_pointer_args(functions: list[dict]) -> int:
     return changed
 
 
-def pad_missing_args(functions: list[dict]) -> int:
+def pad_missing_args(functions: list[dict],
+                     allow_zero_arg: set[str] | None = None) -> int:
     """Pad call sites with fewer args than the callee's declared parameters.
 
     Watcom register-call ABI (Ghidra `__regcall`) passes the first arguments in
@@ -729,6 +730,9 @@ def pad_missing_args(functions: list[dict]) -> int:
     Padding missing trailing args with 0 keeps the original prototype, so the
     first N arguments still travel in the expected registers.  We only pad;
     extra-arg mismatches are left for ``mark_loose`` to handle conservatively.
+    n=0 call sites are padded only for callees in allow_zero_arg: Ghidra often
+    omits register args, but padding every f() blindly changes globals/crt
+    side-effects and can turn a running recon into a loop (find baseline).
     """
     sigs: dict[str, int] = {}
     for f in functions:
@@ -736,6 +740,7 @@ def pad_missing_args(functions: list[dict]) -> int:
         if params:
             sigs[f["name"]] = len(params)
     pat = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+    allow_zero_arg = allow_zero_arg or set()
     changed = 0
     for f in functions:
         body = f["body"]
@@ -771,9 +776,12 @@ def pad_missing_args(functions: list[dict]) -> int:
             inner = body[m.end():j - 1]
             args = _split_top_args(inner)
             n = len(args) if inner.strip() else 0
-            if 0 < n < need:
+            if n < need and (n > 0 or m.group(1) in allow_zero_arg):
                 new_inner = ",".join(a.strip() or "0" for a in args)
-                new_inner += "," + ",".join(["0"] * (need - n))
+                if new_inner:
+                    new_inner += "," + ",".join(["0"] * (need - n))
+                else:
+                    new_inner = ",".join(["0"] * need)
                 edits.append((m.end(), j - 1, new_inner))
                 changed += 1
             i = j
@@ -2395,7 +2403,7 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
     arity_recovered = recover_missing_call_args(functions)
     machine_recovered = recover_args_from_machine(functions, export, abi_decision)
     stack_recovered = promote_stack_args(functions, export, abi_decision)
-    arity_padded = pad_missing_args(functions)
+    arity_padded = pad_missing_args(functions, allow_zero_arg=force_unloose)
     mark_loose(functions)
     # ARL 闭环旋钮: 覆盖降级决策. force_unloose 只把降级方向拨回; 是否真能
     # 编译存活由后续编译轮次决定 (存活则保留完整参数语义, 失败仍会被桩化)。
