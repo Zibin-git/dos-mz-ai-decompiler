@@ -555,3 +555,15 @@ fix_dangling_labels E1084）；全量 **114 passed**。
   find 原 exe vs 当前 recon `parity=False`（真实捕获 57B/exit0 对 26B/limit 的差异）。
 - Gap：VM 不含 TUI BIOS/端口与真实时钟（mem/mode 被 int12/int2f 截停，xcopy 未校准）；
   DOSBox-X 外部进程在代理沙箱内仍会被拦截，只有 1 次单场景无头试跑成功。
+
+### 9.9 工作清单补充：备用 DOS 虚拟机（用户点名）
+
+- 用户要求把"当前沙箱跑不了 DOSBox-X 时，能否改用其它主流虚拟机"列入工作清单。
+- **现状更新（G29 实测）**：DOSBox-X 在本机可用——`rerun_parity.run_capture(engine='dosbox-x')`
+  跑 find hit 场景得到 57B、SHA256 `f0e90f…`，与 qas_evidence 原版证据逐字节一致；
+  SDL "Failed to get window info" 只是无头显示噪声。不需要为 parity 另装虚拟机。
+- **保留的备用路线（按需启用，不默认引入依赖）**：
+  1. `dos_vm`（进程内 unicorn MZ + DOS 服务）已是确定性兜底，5/5 文本场景校准；
+  2. Bochs / QEMU 用于 DOSBox-X 无法覆盖的 BIOS/端口/真实时钟场景（mem/mode/xcopy），
+     只做证据补充，不进 CI 默认路径；
+  3. VirtualBox / VMware 仅在需要完整 DOS 客户机环境时人工启用，自动化流水线不依赖。
