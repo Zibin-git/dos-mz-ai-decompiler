@@ -55,6 +55,24 @@ def run_ghidra(exe_path: str | Path, out_json: str | Path,
     out_json.parent.mkdir(parents=True, exist_ok=True)
 
     home = Path(ghidra_home) if ghidra_home else _ghidra_home()
+    # P13/G28: 不再无条件假定目标是 Watcom。先用编译器指纹从真实机器码
+    # 推出 ABI, 只有高置信度识别为 Watcom 16 位才校准 Ghidra 的 __regcall
+    # (AX,DX,BX,CX)。证据不足时保持 Ghidra 默认, 避免把错误的调用约定
+    # 强加给非 Watcom 样本 (这才是以往"退化降级"的根因)。
+    fingerprint = None
+    try:
+        import compiler_fingerprint as cfp
+        fingerprint = cfp.identify_file(exe_path)
+        abi = cfp.abi_for_ghidra(fingerprint)
+        print(f"[ghidra_runner] 编译器指纹: {fingerprint['conclusion']['compiler']} "
+              f"({fingerprint['conclusion']['confidence']})", file=sys.stderr)
+        if abi["cspec_watcom"]:
+            import ghidra_cspec_watcom
+            ghidra_cspec_watcom.ensure_watcom_regcall(home)
+        else:
+            print("[ghidra_runner] 非 Watcom/证据不足: 跳过 cspec 校准", file=sys.stderr)
+    except Exception as e:  # 不阻断: 指纹/cspec 失败时仍继续默认分析
+        print(f"[ghidra_runner] 编译器指纹/cspec 校准跳过: {e}", file=sys.stderr)
     prefix, _ = penv.ghidra_headless(home) if penv else (
         ["cmd", "/c", str(home / "support" / "analyzeHeadless.bat")], None)
 
@@ -76,4 +94,20 @@ def run_ghidra(exe_path: str | Path, out_json: str | Path,
                         encoding="utf-8", errors="replace")
     if proc.returncode != 0 or not out_json.exists():
         raise RuntimeError(f"Ghidra headless 失败 (exit={proc.returncode}), 日志: {log_path}")
+    # 把指纹与 ABI 决策写入导出 JSON (finding 随产物走, 生成器据此消除降级)
+    if fingerprint is not None:
+        try:
+            import json
+            doc = json.loads(out_json.read_text(encoding="utf-8"))
+            doc["compiler_fingerprint"] = {
+                "conclusion": fingerprint["conclusion"],
+                "abi_decision": __import__("compiler_fingerprint").abi_for_ghidra(fingerprint),
+                "evidence_hits": [
+                    {"rule": d["id"], "hits": [h for h in d["checks"] if h["matched"]]}
+                    for d in fingerprint["details"] if any(h["matched"] for h in d["checks"])
+                ],
+            }
+            out_json.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception as e:
+            print(f"[ghidra_runner] 指纹写入导出 JSON 失败: {e}", file=sys.stderr)
     return out_json

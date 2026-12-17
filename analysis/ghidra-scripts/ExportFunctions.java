@@ -307,6 +307,141 @@ public class ExportFunctions extends GhidraScript {
     }
 
     /**
+     * P13/G31 代码指针表函数恢复.
+     *
+     * 背景: Watcom 16 位启动代码把初始化/清理例程登记在数据段的 6 字节表里
+     * (flag 0..2, priority != 0, near 代码偏移, pad=0), 运行时经函数指针间接调用.
+     * 这些例程没有直接 CALL 引用, Ghidra auto-analysis 不会为它们建函数, 于是
+     * 导出 JSON 缺失它们 (find 实测: argv 解析 0x11ff5/0x11f6a/0x11e8f 缺失,
+     * recon 读到的 argc/argv 为 0).
+     *
+     * 通用判据 (只看结构, 不看地址):
+     *   - 在已初始化块中寻找 >=2 条连续、步长 6 的记录:
+     *       byte0 in {0,1,2}, byte1 != 0, word[k+2] 指向代码块内, word[k+4] == 0;
+     *   - 目标地址尚未被任何函数体覆盖 -> disassemble + CreateFunctionCmd;
+     *   - 对新函数体内的直接 CALL 目标递归补建 (处理 0x11ff5 -> 0x11f6a ->
+     *     0x11e8f 这类内部调用链), 直到没有新目标.
+     * 返回新建函数入口十六进制列表 (写入 JSON pointer_table_functions 供审计).
+     */
+    private List<String> recoverPointerTableFunctions(FunctionManager fm, Memory mem,
+                                                      long loadBase, long imgSize) {
+        List<String> found = new ArrayList<>();
+        AddressSpace space = currentProgram.getAddressFactory().getDefaultAddressSpace();
+        // 代码块 = 已初始化且含有至少一个现有函数入口的块
+        List<MemoryBlock> codeBlocks = new ArrayList<>();
+        for (MemoryBlock blk : mem.getBlocks()) {
+            if (!blk.isInitialized()) continue;
+            boolean hasFn = false;
+            for (Function g : fm.getFunctions(true)) {
+                long e = g.getEntryPoint().getOffset();
+                if (e >= blk.getStart().getOffset() && e <= blk.getEnd().getOffset()) {
+                    hasFn = true; break;
+                }
+            }
+            if (hasFn) codeBlocks.add(blk);
+        }
+        if (codeBlocks.isEmpty()) return found;
+        java.util.function.LongPredicate inCode = (long a) -> {
+            for (MemoryBlock b : codeBlocks) {
+                if (a >= b.getStart().getOffset() && a <= b.getEnd().getOffset()) return true;
+            }
+            return false;
+        };
+        java.util.function.LongPredicate covered = (long a) -> {
+            Address ad = space.getAddress(a);
+            if (fm.getFunctionAt(ad) != null) return true;
+            for (Function g : fm.getFunctions(true)) {
+                if (g.getBody().contains(ad)) return true;
+            }
+            return false;
+        };
+
+        // 1) 在非代码的已初始化块里找 Watcom 6 字节记录表
+        Set<Long> seeds = new LinkedHashSet<>();
+        for (MemoryBlock blk : mem.getBlocks()) {
+            if (!blk.isInitialized() || codeBlocks.contains(blk)) continue;
+            long sizeL = blk.getSize();
+            if (sizeL > (1 << 20)) sizeL = 1 << 20;
+            int size = (int) sizeL;
+            byte[] buf = new byte[size];
+            try {
+                mem.getBytes(blk.getStart(), buf);
+            } catch (Exception e) {
+                continue;
+            }
+            int i = 0;
+            while (i + 12 <= size) {
+                int cnt = 0, j = i;
+                List<Long> local = new ArrayList<>();
+                while (j + 6 <= size) {
+                    int b0 = buf[j] & 0xff;
+                    int b1 = buf[j + 1] & 0xff;
+                    int w = (buf[j + 2] & 0xff) | ((buf[j + 3] & 0xff) << 8);
+                    int pad = (buf[j + 4] & 0xff) | ((buf[j + 5] & 0xff) << 8);
+                    long tgt = loadBase + (long) w;
+                    if (b0 <= 2 && b1 != 0 && pad == 0 && w >= 0x20
+                            && tgt < loadBase + imgSize && inCode.test(tgt)) {
+                        local.add(tgt); cnt++; j += 6;
+                    } else break;
+                }
+                if (cnt >= 2) {
+                    for (Long t : local) if (!covered.test(t)) seeds.add(t);
+                    i = j;
+                } else {
+                    i += 2;
+                }
+            }
+        }
+        if (seeds.isEmpty()) {
+            println("ExportFunctions: pointer-table functions 0 (未发现 6 字节代码指针表)");
+            return found;
+        }
+        // 2) 建函数 + 递归跟进新函数里的直接 CALL 目标
+        java.util.ArrayDeque<Long> queue = new java.util.ArrayDeque<>(seeds);
+        int guard = 0;
+        while (!queue.isEmpty() && guard++ < 64) {
+            long t = queue.poll();
+            if (!inCode.test(t) || covered.test(t)) continue;
+            Address tgt = space.getAddress(t);
+            try {
+                if (currentProgram.getListing().getInstructionAt(tgt) == null) {
+                    new DisassembleCommand(tgt, null, true).applyTo(currentProgram, monitor);
+                }
+                CreateFunctionCmd cc = new CreateFunctionCmd(tgt);
+                boolean ok = cc.applyTo(currentProgram, monitor);
+                if (!ok) {
+                    println("ExportFunctions: pointer-table 函数补建失败 @0x"
+                            + Long.toHexString(t) + ": " + cc.getStatusMsg());
+                    continue;
+                }
+            } catch (Exception e) {
+                println("ExportFunctions: pointer-table 函数补建异常 @0x"
+                        + Long.toHexString(t) + ": " + e.getMessage());
+                continue;
+            }
+            found.add("0x" + Long.toHexString(t));
+            Function nf = fm.getFunctionAt(tgt);
+            println("ExportFunctions: 补建 pointer-table 函数 @0x" + Long.toHexString(t)
+                    + " " + (nf != null ? nf.getName() : "?"));
+            if (nf == null) continue;
+            ghidra.program.model.listing.InstructionIterator it2 =
+                    currentProgram.getListing().getInstructions(nf.getBody(), true);
+            while (it2.hasNext()) {
+                Instruction ins = it2.next();
+                String mn = ins.getMnemonicString().toUpperCase();
+                if (!mn.startsWith("CALL")) continue;
+                for (ghidra.program.model.symbol.Reference ref : ins.getReferencesFrom()) {
+                    long rt = ref.getToAddress().getOffset();
+                    if (inCode.test(rt) && !covered.test(rt)) queue.add(rt);
+                }
+            }
+        }
+        println("ExportFunctions: pointer-table functions " + found.size()
+                + " -> " + found);
+        return found;
+    }
+
+    /**
      * 把终止程序的 INT 21 (AH=4Ch 或 00h) 标为 RETURN 终结流 (G30).
      * Ghidra 把 INT 21 建模成带 fall-through 的 COMPUTED_CALL; 终止调用之后的
      * 字符串/填充 (5 样本共有的 Open Watcom 运行时副本: 版权串紧跟在 INT 21/4C
@@ -798,6 +933,11 @@ public class ExportFunctions extends GhidraScript {
         // 避免跳表目标被误当独立函数切开
         recoverJumpTables(mem, space, loadBase, imgSize);
         createMissingFarTargets(fm, mem, loadBase, imgSize);
+        // P13/G31: 数据段里的代码指针表 (Watcom init/exit 记录等) 指向的函数
+        // 没有直接 CALL 引用, auto-analysis 不会建函数 -> 导出缺失 -> recon 启动
+        // 链 (如 argv 初始化) 整体丢失. 这里按表结构自动发现并补建函数 (含递归
+        // 跟进其直接 CALL 目标), 属于通用能力, 不针对具体样本/地址.
+        List<String> ptrTableFns = recoverPointerTableFunctions(fm, mem, loadBase, imgSize);
         // G30: Ghidra 默认把 MZ 函数建模为 __cdecl16near (参数全在栈上), 而样本是
         // Watcom 16 位代码, 参数经由 AX/BX/CX/DX 寄存器传递. 默认约定下 CALL 的输入
         // 不含这些寄存器: (1) 形如 LEA BX,[BP-x]; CALL helper 的传址调用里, 指针
@@ -875,13 +1015,71 @@ public class ExportFunctions extends GhidraScript {
                     .append("], \"bytes\": \"").append(hex).append("\"}");
             }
 
+            // P13/G28: 调用点寄存器赋值证据。Ghidra 的 __regcall 数据流常丢失
+            // 实参 (find: CALL FUN_1000_0aea 前 MOV AX,DX 却在伪代码里写成
+            // FUN_1000_0aea())。导出每条 CALL 前的寄存器写入, 供生成器按
+            // ABI 恢复参数 —— 通用机制, 不针对具体函数/地址。
+            StringBuilder calls = new StringBuilder();
+            {
+                List<String> callObjs = new ArrayList<>();
+                if (f.getBody() != null) {
+                    InstructionIterator insIt = currentProgram.getListing().getInstructions(f.getBody(), true);
+                    List<Instruction> insns = new ArrayList<>();
+                    while (insIt.hasNext()) insns.add(insIt.next());
+                    for (int ix = 0; ix < insns.size(); ix++) {
+                        Instruction ins = insns.get(ix);
+                        if (!ins.getMnemonicString().toUpperCase().startsWith("CALL")) continue;
+                        StringBuilder regs = new StringBuilder();
+                        java.util.Set<String> seen = new java.util.LinkedHashSet<>();
+                        for (int b = ix - 1; b >= 0 && b >= ix - 10; b--) {
+                            Instruction prev = insns.get(b);
+                            String mn = prev.getMnemonicString().toUpperCase();
+                            if (!mn.equals("MOV") && !mn.equals("LEA") && !mn.equals("XOR")) continue;
+                            if (prev.getNumOperands() < 2) continue;
+                            Object[] dstObjs = prev.getOpObjects(0);
+                            if (dstObjs.length == 0 || !(dstObjs[0] instanceof Register)) continue;
+                            String reg = ((Register) dstObjs[0]).getName();
+                            if (!java.util.Arrays.asList("AX","BX","CX","DX","SI","DI","ES","DS","AL","DL","AH","DH","BL","CL").contains(reg)) continue;
+                            if (!seen.add(reg)) continue; // 每个寄存器只留最近一次写入
+                            String src;
+                            try { src = prev.getOpObjects(1)[0].toString(); }
+                            catch (Exception e) { src = prev.toString(); }
+                            if (regs.length() > 0) regs.append(";");
+                            regs.append(esc(reg)).append("=").append(esc(src));
+                        }
+                        // 栈上传参 (cdecl/varargs): call 前紧邻的连续 PUSH 序列,
+                        // 按机器码顺序记录源操作数 (从右到左的参数顺序)。
+                        StringBuilder stack = new StringBuilder();
+                        for (int b = ix - 1; b >= 0 && b >= ix - 12; b--) {
+                            Instruction prev = insns.get(b);
+                            String mn = prev.getMnemonicString().toUpperCase();
+                            if (!mn.startsWith("PUSH")) break;
+                            String src;
+                            try { src = prev.getOpObjects(0)[0].toString(); }
+                            catch (Exception e) { src = prev.toString(); }
+                            if (stack.length() > 0) stack.append(";");
+                            stack.append(esc(src));
+                        }
+                        String target = "";
+                        Object[] callOps = ins.getOpObjects(0);
+                        if (callOps.length > 0) target = callOps[0].toString();
+                        callObjs.add("{\"at\":\"0x" + Long.toHexString(ins.getAddress().getOffset())
+                            + "\",\"target\":\"" + esc(target)
+                            + "\",\"regs\":\"" + regs
+                            + "\",\"stack\":\"" + stack + "\"}");
+                    }
+                }
+                calls.append("[").append(String.join(",", callObjs)).append("]");
+            }
+
             fnJson.add(new String[]{
                 esc(f.getName()),
                 "0x" + Long.toHexString(f.getEntryPoint().getOffset()),
                 String.valueOf(bodyLen),
                 String.valueOf(f.isThunk()),
                 esc(code),
-                probe.toString()});
+                probe.toString(),
+                calls.toString()});
             fnEntries.add(f.getEntryPoint());
         }
 
@@ -957,6 +1155,13 @@ public class ExportFunctions extends GhidraScript {
         }
         json.append("]},\n");
 
+        json.append("  \"pointer_table_functions\": [");
+        for (int i = 0; i < ptrTableFns.size(); i++) {
+            if (i > 0) json.append(", ");
+            json.append("\"").append(esc(ptrTableFns.get(i))).append("\"");
+        }
+        json.append("],\n");
+
         json.append("  \"switch_recovery\": [\n");
         for (int i = 0; i < switchMetas.size(); i++) {
             SwitchMeta m = switchMetas.get(i);
@@ -986,6 +1191,7 @@ public class ExportFunctions extends GhidraScript {
                 .append("\"size\": ").append(f[2]).append(", ")
                 .append("\"isThunk\": ").append(f[3]).append(", ")
                 .append(f[5]).append(", ")
+                .append("\"calls\": ").append(f[6]).append(", ")
                 .append("\"pseudocode\": \"").append(f[4]).append("\"}");
         }
         json.append("\n  ]\n}\n");

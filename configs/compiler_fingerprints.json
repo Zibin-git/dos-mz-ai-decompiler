@@ -1,0 +1,235 @@
+{
+  "schema": "compiler-fingerprints/1",
+  "description": "编译器指纹规则库。每条规则的 evidence 用『证据类型 + 位置 + 字节/文本模式』描述, 识别器按命中证据的强度累加置信度。来源见 sources。注意: 单一字符串只是线索, 需要两类以上独立证据才构成结论。",
+  "sources": [
+    "Detect It Easy (horsicq) db/MSDOS/compiler_*.4.sg, db/LE/compiler_Watcom_C.4.sg, db/PE/_Microsoft.6.sg, db/PE/EP.MSVC.4.sg — https://github.com/horsicq/Detect-It-Easy",
+    "ReverseEngineering.wiki — Technique:Identifying the toolchain of a binary / Technique:Recognizing compiler-generated code / Tool:MinGW / Fact:ELF identification from comment and notes",
+    "Watcom C/C++ programs: calling convention, runtime and linker quirks — https://tanepiper.github.io/game-frame/knowhow/context-watcom"
+  ],
+  "rules": [
+    {
+      "id": "watcom16",
+      "compiler": "Watcom C/C++ (16-bit DOS)",
+      "family": "watcom",
+      "abi": {
+        "convention": "__watcall",
+        "reg_args": ["AX", "DX", "BX", "CX"],
+        "callee_cleans_stack": true,
+        "cspec": "regcall_watcom",
+        "varargs_style": "caller_pushes_stack",
+        "caller_saved": ["AX", "DX", "BX", "CX", "ES"]
+      },
+      "evidence": [
+        {"kind": "entry_bytes", "weight": 3.0, "pattern": "EB3703002A2A2A204E554C4C2061737369676E6D656E7420646574656374656400", "note": "入口 jmp+03 00 + '*** NULL assignment detected' (find/edlin/mem/mode/xcopy 实测 + DIE compiler_WATCOM.4.sg)"},
+        {"kind": "entry_bytes", "weight": 3.0, "pattern": "EB352A2A2A204E554C4C2061737369676E6D656E7420646574656374656400", "note": "入口 jmp+35 变体 (edit.exe 实测), 同属 Watcom 空指针检查启动链"},
+        {"kind": "string", "weight": 2.5, "pattern": "WATCOM C", "note": "DIE compiler_WATCOM.4.sg: 入口 E9+'WATCOM C' 或前 2048 字节出现"},
+        {"kind": "string", "weight": 2.0, "pattern": "Open Watcom C/C++16 Run-Time system.", "note": "DIE: 入口后 0x300 内的 16 位运行时横幅"},
+        {"kind": "string", "weight": 1.0, "pattern": "Open Watcom", "note": "DIE: 入口后 0x300 内的通用横幅"},
+        {"kind": "entry_bytes", "weight": 2.5, "pattern": "E9$$$$FB", "note": "DIE: E9 相对跳转 + sti 的 Open Watcom 入口骨架"},
+        {"kind": "string", "weight": 1.0, "pattern": "*** NULL assignment detected", "note": "Watcom 空指针赋值检查信息"}
+      ]
+    },
+    {
+      "id": "watcom32_le",
+      "compiler": "Watcom C/C++ 32-bit (LE/DOS4GW)",
+      "family": "watcom",
+      "abi": {
+        "convention": "__watcall",
+        "reg_args": ["EAX", "EDX", "EBX", "ECX"],
+        "callee_cleans_stack": true,
+        "cspec": "watcall",
+        "varargs_style": "caller_pushes_stack",
+        "caller_saved": ["EAX", "EDX", "EBX", "ECX"]
+      },
+      "evidence": [
+        {"kind": "string", "weight": 3.0, "pattern": "WATCOM C/C++32 Run-Time system", "note": "DIE db/LE: 32 位运行时横幅"},
+        {"kind": "string", "weight": 2.5, "pattern": "DOS/4GW Protected Mode Run-time", "note": "DOS/4GW 扩展器 (常与 Watcom 链接)"},
+        {"kind": "string", "weight": 2.0, "pattern": "WATCOM C", "note": "DIE: LE 数据页内 'WATCOM C'"},
+        {"kind": "le_header", "weight": 2.0, "pattern": "LE", "note": "e_lfanew 处的 LE 头 (DOS4GW/PMODE/W)"}
+      ]
+    },
+    {
+      "id": "borland_turbo_c",
+      "compiler": "Borland Turbo C / C++",
+      "family": "borland",
+      "abi": {
+        "convention": "borland_fastcall_or_cdecl",
+        "reg_args": ["AX", "DX", "CX"],
+        "callee_cleans_stack": true,
+        "cspec": "fastcall_borland",
+        "varargs_style": "cdecl_caller_pushes",
+        "caller_saved": ["AX", "BX", "CX", "DX"]
+      },
+      "evidence": [
+        {"kind": "entry_bytes", "weight": 3.0, "pattern": "BA$$2E8916$$$$B430CD218B2E02008B1E2C008EDA", "note": "DIE compiler_Borland_C.4.sg: mov dx,DGROUP / int21 30h / 取 PSP 环境段"},
+        {"kind": "entry_bytes", "weight": 2.5, "pattern": "8CCA2E8916$$$$B430CD218B2E02008B1E2C008EDA", "note": "DIE: TINY 模式 mov dx,cs 变体"},
+        {"kind": "string", "weight": 3.0, "pattern": "Turbo-C - Copyright", "note": "DIE: 数据段版权横幅"},
+        {"kind": "string", "weight": 3.0, "pattern": "Turbo C++ - Copyright", "note": "DIE: Turbo C++ 横幅"},
+        {"kind": "string", "weight": 3.0, "pattern": "Borland C++ - Copyright", "note": "DIE: Borland C++ 横幅"},
+        {"kind": "string", "weight": 2.0, "pattern": "FBOV", "note": "Borland 覆盖管理块 (.OVR)"}
+      ]
+    },
+    {
+      "id": "microsoft_c",
+      "compiler": "Microsoft C / QuickC",
+      "family": "microsoft",
+      "abi": {
+        "convention": "cdecl",
+        "reg_args": [],
+        "callee_cleans_stack": false,
+        "cspec": "cdecl16near",
+        "varargs_style": "cdecl_caller_pushes",
+        "caller_saved": ["AX", "BX", "CX", "DX"]
+      },
+      "evidence": [
+        {"kind": "entry_bytes", "weight": 3.0, "pattern": "B430CD213C027302CD20BF$$$$8B3602002BF781FE00107203BE0010FA8ED781C4$$$$FB", "note": "DIE compiler_Microsoft_C.4.sg: int21 30h + DOS 版本检查 (C 5.1/QuickC)"},
+        {"kind": "entry_bytes", "weight": 2.5, "pattern": "B430CD213C$$73$$33C00650CB", "note": "DIE: int21 30h + retf 远跳 setup 骨架"},
+        {"kind": "string", "weight": 3.0, "pattern": "C Library - (C)Copyright", "note": "DIE getMsCRuntimeVersion: MS C 3.0 横幅"},
+        {"kind": "string", "weight": 3.0, "pattern": "MS Run-Time Library - Copyright (c)", "note": "DIE: MS C 5.1/QuickC 运行时横幅 (带年份校验字节)"},
+        {"kind": "string", "weight": 2.0, "pattern": "__acrtused", "note": "MS C 6.x 强制引入启动代码的哑变量符号"},
+        {"kind": "string", "weight": 1.5, "pattern": "This program cannot be run in DOS mode.", "note": "MS 链接器 DOS stub (PE 场景)"}
+      ]
+    },
+    {
+      "id": "djgpp",
+      "compiler": "DJGPP (GCC for DOS, 32-bit COFF)",
+      "family": "gcc",
+      "abi": {
+        "convention": "cdecl32",
+        "reg_args": [],
+        "callee_cleans_stack": false,
+        "cspec": "cdecl32",
+        "varargs_style": "cdecl_caller_pushes",
+        "caller_saved": ["EAX", "ECX", "EDX"]
+      },
+      "evidence": [
+        {"kind": "file_offset_bytes", "weight": 4.0, "offset": 512, "pattern": "676F333273747562", "note": "DIE compiler_djgpp.4.sg: 偏移 0x200 处 'go32stub' (DJGPP v2)"},
+        {"kind": "string", "weight": 3.0, "pattern": "StubInfoMagic!!", "note": "DIE: DJGPP v1 stubinfo"},
+        {"kind": "string", "weight": 2.0, "pattern": "CWSDPMI.EXE", "note": "DJGPP 默认 DPMI 服务器名"}
+      ]
+    },
+    {
+      "id": "msvc",
+      "compiler": "Microsoft Visual C++ (PE)",
+      "family": "microsoft",
+      "abi": {
+        "convention": "cdecl32",
+        "reg_args": [],
+        "callee_cleans_stack": false,
+        "cspec": "cdecl32",
+        "varargs_style": "cdecl_caller_pushes",
+        "caller_saved": ["EAX", "ECX", "EDX"]
+      },
+      "evidence": [
+        {"kind": "pe_rich_header", "weight": 4.0, "note": "Rich header 各 COFF 对象的 @comp.id → 精确 VS 工具集版本 (DIE db/PE/_Microsoft.6.sg)"},
+        {"kind": "pe_import", "weight": 2.5, "pattern": "MSVCRT", "note": "MSVC 运行时 DLL (MSVCR70..140 / VCRUNTIME / ucrtbase)"},
+        {"kind": "string", "weight": 2.0, "pattern": "This program cannot be run in DOS mode.", "note": "MS DOS stub 默认文本"},
+        {"kind": "string", "weight": 2.5, "pattern": "__security_check_cookie", "note": "MSVC /GS 栈保护"}
+      ]
+    },
+    {
+      "id": "mingw_gcc",
+      "compiler": "GCC / MinGW (PE)",
+      "family": "gcc",
+      "abi": {
+        "convention": "cdecl32",
+        "reg_args": [],
+        "callee_cleans_stack": false,
+        "cspec": "cdecl32",
+        "varargs_style": "cdecl_caller_pushes",
+        "caller_saved": ["EAX", "ECX", "EDX"]
+      },
+      "evidence": [
+        {"kind": "string", "weight": 3.5, "pattern": "GCC: (", "note": "DIE Tool:MinGW: .rdata 内 'GCC: (...)' 明文版本"},
+        {"kind": "string", "weight": 2.5, "pattern": "__gxx_personality", "note": "GCC C++ 异常处理 (v0 SEH / sj0 SJLJ)"},
+        {"kind": "string", "weight": 2.0, "pattern": "libgcc_s", "note": "MinGW libgcc DLL"},
+        {"kind": "string", "weight": 1.5, "pattern": "__stack_chk_fail", "note": "GCC 栈保护"}
+      ]
+    },
+    {
+      "id": "clang_elf",
+      "compiler": "Clang/LLVM (ELF)",
+      "family": "clang",
+      "abi": {
+        "convention": "sysv",
+        "reg_args": [],
+        "callee_cleans_stack": false,
+        "cspec": "sysv",
+        "varargs_style": "sysv",
+        "caller_saved": []
+      },
+      "evidence": [
+        {"kind": "string", "weight": 4.0, "pattern": "clang version", "note": "DIE/Fact: ELF .comment 段 NUL 分隔字符串 'clang version X'"},
+        {"kind": "string", "weight": 2.0, "pattern": "Linker: LLD", "note": ".comment 内 lld 链接标记"}
+      ]
+    },
+    {
+      "id": "gcc_elf",
+      "compiler": "GCC (ELF)",
+      "family": "gcc",
+      "abi": {
+        "convention": "sysv",
+        "reg_args": [],
+        "callee_cleans_stack": false,
+        "cspec": "sysv",
+        "varargs_style": "sysv",
+        "caller_saved": []
+      },
+      "evidence": [
+        {"kind": "string", "weight": 3.0, "pattern": "GCC: (", "note": "DIE/Fact: .comment 'GCC: (...)'; 注意 clang 链接 glibc 也会带入 GCC 串, 需与 'clang version' 交叉判断"},
+        {"kind": "string", "weight": 2.0, "pattern": "GNU gold", "note": ".note.gnu.gold-version"}
+      ]
+    },
+    {
+      "id": "zortech_symantec_c",
+      "compiler": "Zortech / Symantec C++",
+      "family": "zortech",
+      "abi": {
+        "convention": "cdecl",
+        "reg_args": [],
+        "callee_cleans_stack": false,
+        "cspec": "cdecl16near",
+        "varargs_style": "cdecl_caller_pushes",
+        "caller_saved": ["AX", "BX", "CX", "DX"]
+      },
+      "evidence": [
+        {"kind": "string", "weight": 2.5, "pattern": "Zortech", "note": "DIE compiler_Zortech(Symantec)_C.4.sg"},
+        {"kind": "string", "weight": 2.0, "pattern": "Symantec C++", "note": "运行时横幅"}
+      ]
+    },
+    {
+      "id": "lattice_c",
+      "compiler": "Lattice C",
+      "family": "lattice",
+      "abi": {
+        "convention": "cdecl",
+        "reg_args": [],
+        "callee_cleans_stack": false,
+        "cspec": "cdecl16near",
+        "varargs_style": "cdecl_caller_pushes",
+        "caller_saved": ["AX", "BX", "CX", "DX"]
+      },
+      "evidence": [
+        {"kind": "string", "weight": 2.5, "pattern": "Lattice C", "note": "DIE compiler_Lattice_C.4.sg / MS C 2.x 曾共用其运行时"},
+        {"kind": "string", "weight": 2.0, "pattern": "Lattice", "note": "运行时横幅"}
+      ]
+    },
+    {
+      "id": "turbopascal",
+      "compiler": "Borland Turbo Pascal",
+      "family": "borland",
+      "abi": {
+        "convention": "pascal",
+        "reg_args": [],
+        "callee_cleans_stack": true,
+        "cspec": "pascal16near",
+        "varargs_style": "none",
+        "caller_saved": []
+      },
+      "evidence": [
+        {"kind": "string", "weight": 3.0, "pattern": "Turbo Pascal", "note": "DIE compiler_Borland_Pascal.4.sg 横幅"},
+        {"kind": "string", "weight": 2.0, "pattern": "Copyright (c) 1983,88 Borland International", "note": "Turbo Pascal 运行时横幅"}
+      ]
+    }
+  ]
+}

@@ -24,11 +24,18 @@ import p9_generate as pg  # noqa: E402
 
 class CodeTypedefTest(unittest.TestCase):
     def test_code_returns_long(self):
-        self.assertIn("typedef long (*code)();", pg.PRELUDE)
+        # G31b: 必须是函数类型 `typedef long code();`, 不能是函数指针
+        # `typedef long (*code)();` —— 后者让 Watcom 生成多一次解引用, 间接
+        # 调用跳到目标首字(0) → 重入 _cstart_ 形成假死循环。
+        self.assertIn("typedef long code();", pg.PRELUDE)
+        # 注释里会解释"不能写成 typedef long (*code)()", 故只检查实际定义行
+        typedef_lines = [ln for ln in pg.PRELUDE.splitlines()
+                         if ln.strip().startswith("typedef") and " code" in ln]
+        self.assertFalse(any("(*code)" in ln for ln in typedef_lines))
 
     def test_swi_returns_valid_code_ptr(self):
         # G20/P13: swi 必须返回合法 code* 占位, 不能是 0 (否则 (*pcVar)() 跳 0 崩)
-        self.assertIn("static code __dos_swi_ptr = __dos_swi_stub;", pg.PRELUDE)
+        self.assertIn("static code *__dos_swi_ptr = __dos_swi_stub;", pg.PRELUDE)
         self.assertIn("#define swi(n) (&__dos_swi_ptr)", pg.PRELUDE)
 
 

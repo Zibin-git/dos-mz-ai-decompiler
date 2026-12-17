@@ -51,3 +51,13 @@
 | 检查点 | 主题 | 运行/验证证据 | finding / 下一步 |
 |---|---|---|---|
 | P1-dosvm | 进程内 DOS 虚拟机实现无外部进程的双跑 | `tests/test_p1b_dos_vm.py` 8 条 + `test_p1_probe_qash.py` 8 条；全量 147 passed；smoke 9/9；find 四场景与 edlin 一场景对 DOSBox-X 证据字节/SHA256/退出码 5/5 全等；find 原 exe 对自身 `engine=dos_vm parity=True`；对当前 recon `parity=False`（orig exit0/57B vs recon limit/26B）；外部 DOSBox-X dummy SDL 无头试跑 1 次 hit 输出一致但沙箱仍拦截外部进程 | VM 无 TUI BIOS/端口与真实时钟；mem/mode 被 int12/int2f 截停、xcopy 未校准；下一步修 find recon 启动/返回值语义使双跑转 True，并在非受限环境以 `--engine dosbox-x` 复跑 |
+
+## P13-G28 检查点（编译器指纹 + 机器码证据恢复，本地未推送）
+
+| 检查点 | 主题 | 运行/验证证据 | finding / 下一步 |
+|---|---|---|---|
+| P13-G28 | 建立编译器指纹规则库 + 自动识别 | `configs/compiler_fingerprints.json`（12 类编译器，规则源自 Detect It Easy `.sg` / ReverseEngineering.wiki / Watcom ABI 实战）；`tools/compiler_fingerprint.py` 按入口字节/横幅/结构证据打分，两类独立证据才判高置信；6 个 OSS 样本全部 high 识别为 Watcom 16 位，手写汇编 hello/multiseg 正确判 unknown；`tests/test_p13_g28_fingerprint.py` 12 条 | 修正 `entry_offset` 误读 MZ 头（原把 `e_lfarlc` 当 `e_cs`）的 bug；单一字符串只算 medium，不强加 ABI |
+| P13-G28a | 识别结果接入生成流程，去掉硬编码 cspec | `backend/ghidra_runner.py` 改为先识别再决定是否 `ensure_watcom_regcall`，非 Watcom/证据不足跳过；指纹结论与逐条命中证据写入导出 JSON 与 report；重跑 Ghidra 自动触发 Watcom 校准 | 老导出无指纹字段时 report 标 `not_available`，不阻断 |
+| P13-G28b | 机器码证据恢复被 Ghidra 折叠的实参 | ExportFunctions.java 为每个函数导出 CALL 前寄存器写入 + 连续 PUSH 栈参；生成器 `recover_args_from_machine`（寄存器槽映射）与 `promote_stack_args`（栈参数提升为形参 + 类型推断）按指纹 ABI 恢复；find recon `machine_recovered=4 / stack_recovered=14`，`f_0aea` 从 `long f_0aea()` 恢复为带参并补出 `f_0aea(param_2)`，loose 24→22；全量 pytest 158→159 passed | **未闭合 gap**：find recon 四场景仍 0 输出、parity=False。f_0bab（cdecl 变参 printf 包装）虽补出 `(byte*)0x87` 实参，但因其 body 有 `E1151/E1176` 被桩化；更深处是多个既有参数不匹配累积，非单条修复可解 |
+
+**本阶段结论（大白话）**：用户要的"先认出是谁编译的、再按真实机器码对照、减少降级"已经落地成程序能力——编译器指纹有了一本书（12 类）、识别有据可查（每条命中给出字节位置和原文）、不再默认所有 exe 都是 Watcom。find 少丢了 18 处参数，但还没到"输出正确"；差的那一截是变参函数栈上传参的完整语义恢复，留作下一步。

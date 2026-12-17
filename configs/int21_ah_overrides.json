@@ -1,13 +1,15 @@
 {
-  "note": "静态 int21_static 里 ah=null 的站点。依据机器码：FUN_1000_1976 / FUN_1000_13a6 在 INT21 后把 AX/BX/CX/DX 写入 13 字 DTA 结构，符合 DOS findfirst(4E)/findnext(4F) 调用约定。此处为分析推断，不是机器码直接证据；由 CLI --int21-ah-map 显式启用，报告会记录 overrides_applied。",
+  "note": "静态 int21_static 里 ah=null 的站点，但函数本身是通用 intdosx 寄存器帧包装：INT 21h 前从参数帧加载 AX/BX/CX/DX/SI/DI（AX 来自帧首字，AH 由调用方在帧里填好）。这里按机器码回溯唯一调用点填入实际 AH，属分析推断而非 Ghidra 直接证据；由 CLI --int21-ah-map 显式启用，报告记录 overrides_applied。",
   "evidence": {
     "find": {
-      "FUN_1000_1976": "0x11996: int 21h 后写 13-word find 数据块；由 0x10ace 单次调用",
-      "FUN_1000_13a6": "0x113cd: int 21h 后写 13-word find 数据块；由主搜索循环 0x10340 重复调用"
+      "FUN_1000_1976": "0x11996 int 21h；唯一调用点 0x10ae2（putchar 帧）：0x10ad5 写 [bp-0xd]=02h 即 AH=02，DL=字符",
+      "FUN_1000_13a6": "0x113cd int 21h；唯一调用点 0x103b1（find_str NLS 帧）：0x1038c 写 [bp-0x24]=6502h 即 AX=6502h (AH=65h, AL=02h)",
+      "FUN_1000_0ef9": "0x10f02 AH=1A(set DTA) / 0x10f08 AH=4E(findfirst)，静态导出已直接识别，无需覆盖",
+      "FUN_1000_0f0f": "0x10f14 AH=1A(set DTA) / 0x10f18 AH=4F(findnext)，静态导出已直接识别，无需覆盖"
     }
   },
   "functions": {
-    "FUN_1000_1976": [78],
-    "FUN_1000_13a6": [79]
+    "FUN_1000_1976": [2],
+    "FUN_1000_13a6": [101]
   }
 }

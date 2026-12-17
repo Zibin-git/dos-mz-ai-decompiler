@@ -61,10 +61,15 @@ typedef signed char    sbyte;
 typedef unsigned long  ulong;
 typedef double         longdouble;
 typedef unsigned long  uint3;   /* Ghidra 3 字节整型 (mem f_0361) */
-/* Ghidra 的间接调用对象: code 指针指向 "返回 long 的函数" —— 若声明为 void(*)(),
- * 形如 cVar = (*pcVar)() 的取值会报 E1052 (Expression has void type), 令整段函数
- * (含 entry / INT 21 包装函数) 被降级为桩 → recon 启动即空转 (P13/G23b). */
-typedef long (*code)();
+/* Ghidra 的间接调用对象: code 是 "返回 long 的函数类型"(不是函数指针类型).
+ * 必须用函数类型: 若写成 typedef long (*code)(); 则 `(*(code *)*p)()` 在 Watcom
+ * 16 位下会被编译成 `mov bx, *p; call word ptr [bx]` —— 先取 *p 当地址再对
+ * 该地址多解引用一次, 跳到目标函数机器码首字 (常为 0) 而跑飞 (find recon 实测:
+ * 借口令表调用 f_1ff5 时 call [0x2c5d] -> 跳回 _TEXT:0000, 反复重入 _cstart_).
+ * 用函数类型后 `code *` 才是函数指针, `(*(code *)*p)()` 生成 `call word ptr [bx]`
+ * (bx=&指针), 正确跳到 *p.  同时返回 long 也避免 E1052 (void 表达式).
+ * 形如 cVar = (*pcVar)() 的取值需要非 void 返回. */
+typedef long code();
 #define true 1
 #define false 0
 #define CONCAT22(hi, lo) ((unsigned long)(unsigned short)(hi) << 16 | (unsigned short)(lo))
@@ -91,7 +96,7 @@ typedef long (*code)();
  * 地址: `(code *)swi(n)` 仍是合法 `code *`, `(*pcVar)()` 调到占位函数安全返回 0;
  * 同时保留伪代码里的 `swi(0x21)` 文本, 静态探针仍能识别中断号 (P9-L4). */
 static long __dos_swi_stub(void) { return 0; }
-static code __dos_swi_ptr = __dos_swi_stub;
+static code *__dos_swi_ptr = __dos_swi_stub;
 #define swi(n) (&__dos_swi_ptr)
 """
 
@@ -230,7 +235,7 @@ def split_functions(export: dict) -> dict[str, dict]:
     for f in export.get("functions", []):
         pc = f.get("pseudocode") or ""
         out[f["name"]] = {"pc": pc, "entry": f.get("entry"), "size": f.get("size"),
-                          "isThunk": f.get("isThunk")}
+                          "isThunk": f.get("isThunk"), "calls": f.get("calls") or []}
     return out
 
 
@@ -490,7 +495,8 @@ def fix_dangling_labels(text: str) -> str:
     return "".join(out)
 
 
-def translate_function(name: str, pc: str, smap: dict[str, str]) -> dict | None:
+def translate_function(name: str, pc: str, smap: dict[str, str],
+                       info: dict | None = None) -> dict | None:
     m = SIG_RE.search(pc)
     if not m:
         return None
@@ -505,7 +511,9 @@ def translate_function(name: str, pc: str, smap: dict[str, str]) -> dict | None:
     # 统一 long 返回: Ghidra 的 void/指针返回常被其自身用在表达式里 (E1052),
     # 16 位下 long 可容纳近指针; 这是「可编译优先」的显式取舍, 记入 boundary.
     return {"orig": name, "name": fname, "ret": "long", "decl_ret": ret or "void",
-            "params": params, "body": body, "loose": False}
+            "params": params, "body": body, "loose": False,
+            "entry": (info or {}).get("entry"),
+            "calls": (info or {}).get("calls") or []}
 
 
 def split_params(params: str) -> list[str]:
@@ -775,14 +783,645 @@ def pad_missing_args(functions: list[dict]) -> int:
     return changed
 
 
+def trim_extra_args(functions: list[dict]) -> int:
+    """Drop trailing spurious args where a call site passes MORE args than the
+    callee's declared prototype.
+
+    Ghidra's ``__regcall`` recovery sometimes lists live caller registers as
+    extra call arguments (e.g. ``f_1acd(0xff, puVar10)`` for a 1-param callee,
+    ``f_1ab3(pcVar4 + 2, pcVar3, param_1, uVar2)`` for a 1-param callee).  If
+    left alone ``mark_loose`` demotes the callee to ``long f();`` and turns its
+    ``param_1`` into an uninitialised local -- losing the AX/BX/CX/DX binding.
+    Since the declared prototype defines which registers the callee reads, the
+    extra arguments are unused at the ABI level: keep the first N and drop the
+    rest.  This is symmetric to ``pad_missing_args`` and keeps the original
+    prototype (and register ABI) intact.
+    """
+    sigs: dict[str, int] = {}
+    for f in functions:
+        params = split_params(f.get("params", ""))
+        # 0-param functions are also handled (all call args are spurious), but
+        # only when the callee actually declares a prototype we can treat as
+        # authoritative.
+        if f.get("params") is not None:
+            sigs[f["name"]] = len(params)
+    pat = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+    changed = 0
+    for f in functions:
+        body = f["body"]
+        edits: list[tuple[int, int, str]] = []
+        L = len(body)
+        i = 0
+        while True:
+            m = pat.search(body, i)
+            if not m:
+                break
+            name = m.group(1)
+            if name not in sigs:
+                i = m.end()
+                continue
+            need = sigs[name]
+            j, depth, quote = m.end(), 1, None
+            while j < L and depth:
+                ch = body[j]
+                if quote:
+                    if ch == "\\" and j + 1 < L:
+                        j += 2
+                        continue
+                    if ch == quote:
+                        quote = None
+                elif ch in "\"'":
+                    quote = ch
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                j += 1
+            if depth != 0:
+                break
+            inner = body[m.end():j - 1]
+            args = _split_top_args(inner)
+            n = len(args) if inner.strip() else 0
+            if n > need:
+                kept = [a.strip() for a in args[:need]]
+                edits.append((m.end(), j - 1, ",".join(kept)))
+                changed += 1
+            i = j
+        for start, end, text in reversed(edits):
+            body = body[:start] + text + body[end:]
+        f["body"] = body
+    return changed
+
+
+def recover_missing_call_args(functions: list[dict]) -> int:
+    """Ghidra sometimes loses the register argument at ONE branch of an if/else
+    while emitting it at the sibling call (find f_1acd: ``FUN_1000_1a9b()`` in
+    the if branch vs ``FUN_1000_1ab3(pcVar4 + 2, ...)`` in else; machine code
+    does ``lea ax,[si+2]`` before the branch, so both receive the same pointer).
+
+    Repair rule (conservative, evidence-based):
+      - target call has 0 args, callee declares exactly 1 pointer parameter;
+      - inside the same function, other calls to 1-pointer-param callees pass a
+        first argument expression; if there is exactly ONE distinct expression,
+        borrow it.
+    Anything ambiguous is left untouched for ``mark_loose`` / compile loop.
+    """
+    sig: dict[str, list[str]] = {}
+    for f in functions:
+        ps = split_params(f.get("params", ""))
+        if ps:
+            sig[f["name"]] = ps
+    pat = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+    changed = 0
+    for f in functions:
+        body = f["body"]
+        L = len(body)
+        calls: list[tuple[str, int, int, list[str]]] = []
+        i = 0
+        while True:
+            m = pat.search(body, i)
+            if not m:
+                break
+            j, depth, quote = m.end(), 1, None
+            while j < L and depth:
+                ch = body[j]
+                if quote:
+                    if ch == "\\" and j + 1 < L:
+                        j += 2
+                        continue
+                    if ch == quote:
+                        quote = None
+                elif ch in "\"'":
+                    quote = ch
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                j += 1
+            if depth != 0:
+                break
+            inner = body[m.end():j - 1]
+            args = _split_top_args(inner) if inner.strip() else []
+            calls.append((m.group(1), m.start(), j, [a.strip() for a in args]))
+            i = j
+        # donors: calls with >=1 arg to a 1-pointer-param callee
+        donors: set[str] = set()
+        for name, _a, _b, args in calls:
+            ps = sig.get(name)
+            if ps and len(ps) == 1 and "*" in ps[0] and args:
+                donors.add(args[0])
+        if len(donors) != 1:
+            continue
+        expr = next(iter(donors))
+        edits: list[tuple[int, int, str]] = []
+        for name, start, end, args in calls:
+            ps = sig.get(name)
+            if ps and len(ps) == 1 and "*" in ps[0] and not args:
+                # replace `name()` with `name(expr)` (only the paren pair)
+                lp = body.find("(", start)
+                edits.append((lp + 1, end - 1, expr))
+        for a, b, text in reversed(edits):
+            body = body[:a] + text + body[b:]
+            changed += 1
+        f["body"] = body
+    return changed
+
+
+# ---------------------------------------------------------------- G28 机器码证据恢复调用实参
+# Watcom 16 位 __watcall: 前 4 个参数依次走 AX, DX, BX, CX (callee-saved 规则见
+# ghidra_cspec_watcom)。Ghidra 的数据流分析常把调用点的实参折叠掉 (实测 find:
+# CALL 0aea 前 `mov ax,dx`, 伪代码却是 `FUN_1000_0aea()`), 生成一个丢参的调用
+# → mark_loose → 形参降级为未初始化局部 → recon 行为错误。这里用导出脚本
+# (ExportFunctions.java) 附带的"调用前寄存器写入"证据, 按 ABI 槽位映射把实参补回。
+_REG_SLOT_WATCOM16 = {"AX": 0, "DX": 1, "BX": 2, "CX": 3}
+
+
+def _parse_regs_evidence(regs: str) -> dict[str, str]:
+    """解析 'AX=DX;BX=AX' → {'AX': 'DX', 'BX': 'AX'}."""
+    out: dict[str, str] = {}
+    for part in (regs or "").split(";"):
+        if "=" not in part:
+            continue
+        dst, src = part.split("=", 1)
+        out[dst.strip().upper()] = src.strip()
+    return out
+
+
+def recover_args_from_machine(functions: list[dict], export: dict,
+                              abi: dict | None = None) -> int:
+    """用调用点机器码证据恢复被 Ghidra 折叠掉的实参 (通用机制, 非函数特例).
+
+    只处理: 被调函数声明恰好 1 个形参, 伪代码里存在 0 实参调用点, 且该调用点
+    的机器码证据显示 AX 被赋予调用者某个已知参数槽 (AX/DX/BX/CX)。按 ABI 顺序
+    找到调用者对应的形参表达式, 补到调用点。证据不足一律跳过 (保守).
+    """
+    if not abi or not abi.get("enabled") or not abi.get("reg_args"):
+        return 0
+    slots = {r.upper(): i for i, r in enumerate(abi["reg_args"])}
+    if not slots:
+        return 0
+    # 调用目标偏移(低16位) -> 被调函数 (from export entry), 用于把机器码
+    # CALL 目标 (如 '1000:0aea') 映射到 recon 符号 (f_0aea)
+    off2func: dict[int, dict] = {}
+    for ef in export.get("functions", []):
+        try:
+            off = int(str(ef.get("entry", "0x0")).replace("0x", ""), 16) & 0xFFFF
+        except ValueError:
+            continue
+        tr_name = "f_" + ef["name"].split("_")[-1] if ef["name"].startswith("FUN_") else ef["name"]
+        tf = next((x for x in functions if x["name"] == tr_name), None)
+        if tf:
+            off2func[off] = tf
+    # 被调方参数个数 (只看单参, 保守)
+    single_param: dict[str, str] = {}          # callee translated name -> its param expr
+    for f in functions:
+        if len(split_params(f.get("params", ""))) == 1:
+            single_param[f["name"]] = split_params(f["params"])[0]
+    changed = 0
+    for f in functions:
+        body = f["body"]
+        caller_params = split_params(f.get("params", ""))
+        # 调用者各 ABI 槽对应的伪代码形参表达式 (只认简单 param_N 形参)
+        slot_expr: dict[int, str] = {}
+        for reg, idx in slots.items():
+            if idx < len(caller_params):
+                m = re.search(r"\b(param_\d+)\b", caller_params[idx])
+                if m:
+                    slot_expr[idx] = m.group(1)
+        if not slot_expr:
+            continue
+        edits: list[tuple[int, int, str]] = []
+        for call in f.get("calls", []):
+            target = call.get("target", "")
+            regs = _parse_regs_evidence(call.get("regs", ""))
+            if "AX" not in regs:
+                continue
+            # 目标地址 (如 '1000:0aea' / '0x10aea') → 低16位偏移 → 被调函数
+            nums = re.findall(r"[0-9a-fA-F]+", target)
+            if not nums:
+                continue
+            try:
+                off = int(nums[-1], 16) & 0xFFFF
+            except ValueError:
+                continue
+            callee = off2func.get(off)
+            if not callee or callee["name"] not in single_param:
+                continue
+            # AX = <src>; src 若是调用者某槽寄存器 → 用对应形参补参
+            src = regs["AX"].upper()
+            src = re.sub(r"[^A-Z0-9]", "", src)
+            if src not in slots:
+                continue
+            expr = slot_expr.get(slots[src])
+            if not expr:
+                continue
+            # 在伪代码里定位对该 callee 的 0 实参调用, 补上 expr
+            pat = re.compile(r"\b" + re.escape(callee["name"]) + r"\s*\(\s*\)")
+            for cm in pat.finditer(body):
+                edits.append((cm.end() - 1, cm.end() - 1, expr))
+        for start, end, text in sorted(set(edits), reverse=True):
+            body = body[:start] + text + body[end:]
+            changed += 1
+        f["body"] = body
+    return changed
+
+
+# ---------------------------------------------------------------- G28c 栈传参函数恢复
+# Ghidra 对 cdecl/varargs 函数 (如 printf/sprintf 包装) 常漏标形参, 把调用者
+# 栈上的参数表示为函数体内的 `in_stack_0000000N` 伪变量 (N=2,4,6.. 即 [bp+4],
+# [bp+6]..)。这些伪变量在生成的 C 里是未初始化局部 → 输出链断裂。机器码证据
+# (ExportFunctions.java 的 stack/regs) 显示调用点前 `push ax` 且 `mov ax,imm`,
+# 据此把栈参数提升为真正的 C 形参并在调用点补实参 (语义级恢复, 非地址特例)。
+_IN_STACK_RE = re.compile(r"\bin_stack_0000([0-9a-fA-F]{4})\b")
+
+
+def _reg_src_to_expr(src: str) -> str | None:
+    """把机器码源操作数转成可编译 C 表达式 (常量/寄存器名), 否则 None."""
+    s = (src or "").strip()
+    if re.fullmatch(r"0x[0-9a-fA-F]+", s):
+        return s
+    if re.fullmatch(r"[0-9a-fA-F]{1,4}h", s):
+        return "0x" + s[:-1]
+    if re.fullmatch(r"[0-9]+", s):
+        return s
+    if re.fullmatch(r"(AX|BX|CX|DX|SI|DI|BP|AL|DL|AH|DH|BL|CL)", s, re.I):
+        return None                       # 寄存器需调用者上下文, 交给上层
+    return None
+
+
+def promote_stack_args(functions: list[dict], export: dict,
+                         abi: dict | None = None) -> int:
+    """把函数体内未初始化的 `in_stack_*` 伪变量提升为形参, 并在调用点补实参.
+
+    保守条件:
+      - 仅处理被 << 8 位偏移 <= 0x40 的 in_stack (调用者参数, 非深层局部);
+      - 被调函数原本 0 形参 (Ghidra 漏标);
+      - 调用点有 stack 证据 (push), 且 push 源对应 regs 里的常量。
+    返回恢复的调用点数量。
+    """
+    if not abi or not abi.get("enabled"):
+        return 0
+    by_name = {f["name"]: f for f in functions}
+    # 被调函数签名表: name -> [param decl, ...] (用于推断 in_stack 的真实类型)
+    sigs = {fn: split_params(fv.get("params", ""))
+            for fn, fv in by_name.items() if fv.get("params")}
+    changed = 0
+    for f in functions:
+        body = f.get("body") or ""
+        offsets = sorted({int(m.group(1), 16) for m in _IN_STACK_RE.finditer(body)
+                          if int(m.group(1), 16) <= 0x40})
+        if not offsets:
+            continue
+        if split_params(f.get("params", "")):
+            continue                          # 已有形参, 不重复提升
+        # 类型推断: in_stack_N 作为实参传给某 callee 的第 k 个形参时,
+        # 采用该形参的声明类型 (Ghidra 常把指针误标为 undefined2)。
+        inferred: dict[str, str] = {}
+        for var in (f"in_stack_{off:08x}" for off in offsets):
+            for callee, params in sigs.items():
+                for m in re.finditer(r"\b" + re.escape(callee) + r"\s*\(", body):
+                    j, depth = m.end(), 1
+                    while j < len(body) and depth:
+                        if body[j] == "(": depth += 1
+                        elif body[j] == ")": depth -= 1
+                        j += 1
+                    args = _split_top_args(body[m.end():j - 1])
+                    for k, a in enumerate(args):
+                        if a.strip() == var and k < len(params):
+                            decl = re.sub(r"\bparam_\d+\b", "", params[k]).strip()
+                            if decl and "*" in decl:
+                                inferred[var] = decl
+                            break
+        # in_stack_00000002 -> param_1, 00000004 -> param_2 ...
+        rename = {f"in_stack_{off:08x}": f"param_{i + 1}"
+                  for i, off in enumerate(offsets)}
+        for old, new in rename.items():
+            body = re.sub(r"\b" + old + r"\b", new, body)
+            decl = inferred.get(old, "undefined2")
+            rename[old] = (new, decl)          # 复用 rename 存 (新名, 类型)
+        f["body"] = body
+        f["params"] = ",".join(
+            f"{rename[f'in_stack_{off:08x}'][1]} param_{i + 1}"
+            for i, off in enumerate(offsets))
+        f["loose"] = False
+        # 调用点: 每个 caller 内, 按源码顺序收集对该函数的 0 参调用, 与该 caller
+        # 的 calls 证据(按机器码顺序, 同源)一一对应, 用 push 栈参数补实参。
+        nargs = len(offsets)
+        target_sym = f["name"]
+        pat = re.compile(r"\b" + re.escape(target_sym) + r"\s*\(\s*\)")
+        for caller in functions:
+            matches = list(pat.finditer(caller["body"]))
+            if not matches:
+                continue
+            # 该 caller 调用 target_sym 的证据项 (按 calls 顺序)
+            evs = []
+            for c in caller.get("calls", []):
+                nums = re.findall(r"[0-9a-fA-F]+", c.get("target", ""))
+                if not nums:
+                    continue
+                off = int(nums[-1], 16) & 0xFFFF
+                # 目标偏移是否等于本函数 entry 低16位
+                try:
+                    myoff = int(f.get("entry", "0x0"), 16) & 0xFFFF if f.get("entry") else None
+                except (ValueError, TypeError):
+                    myoff = None
+                if myoff is not None and off == myoff:
+                    evs.append(c)
+            if not evs:
+                continue
+            replacements = []
+            for c in evs[:len(matches)]:
+                push_srcs = [p.strip() for p in (c.get("stack") or "").split(";") if p.strip()]
+                regs = _parse_regs_evidence(c.get("regs", ""))
+                args = []
+                callee_params = split_params(f.get("params", ""))
+                for idx, src in enumerate(reversed(push_srcs[:nargs])):  # push 右→左
+                    val = regs.get(src.upper(), src)
+                    # 常量传给指针形参时补强转 (C89 int→pointer 报 E1176)
+                    decl = callee_params[idx] if idx < len(callee_params) else ""
+                    if "*" in decl and re.fullmatch(r"0x[0-9a-fA-F]+|\d+", val):
+                        ctype = re.sub(r"\bparam_\d+\b", "", decl).strip()
+                        val = f"({ctype}){val}"
+                    args.append(val)
+                if len(args) < nargs:
+                    args += ["0"] * (nargs - len(args))
+                replacements.append(f"{target_sym}({','.join(args)})")
+            # 从后往前替换, 避免偏移变化
+            for m, new_call in zip(reversed(matches[:len(replacements)]),
+                                   reversed(replacements)):
+                caller["body"] = caller["body"][:m.start()] + new_call + caller["body"][m.end():]
+                changed += 1
+    return changed
+
+
+FLAG_BITS = {"in_CF": 0, "in_PF": 2, "in_AF": 4, "in_ZF": 6, "in_SF": 7, "in_OF": 11}
+FLAG_DECL_RE = r"^\s*(?:bool|byte|undefined1|char)\s+%s\s*;\s*$"
+
+
+def bind_input_flags(functions: list[dict]) -> int:
+    """Ghidra 在 INT21/算术后的包装函数里把 CPU 标志当成未初始化输入变量
+    (`in_CF`/`in_ZF`...). 生成 C 里它们若留在局部变量就是 UB 随机分支.
+    只在「函数内从未被赋值」时绑定到 `dos_flags` (asm INT21 thunk 捕获的 FLAGS);
+    局部自己赋值的 in_ZF (Ghidra 用变量模拟比较) 保持原样. 返回替换处数.
+    """
+    changed = 0
+    for f in functions:
+        body = f.get("body") or ""
+        for name, bit in FLAG_BITS.items():
+            if not re.search(r"\b" + name + r"\b", body):
+                continue
+            m = re.search(FLAG_DECL_RE % name, body, re.M)
+            if not m:
+                continue
+            # 检查声明之外是否有赋值 (name = / name |= ...)
+            outside = body[:m.start()] + body[m.end():]
+            if re.search(r"\b" + name + r"\s*(?:[|&^+\-]?=)", outside):
+                continue
+            if name == "in_AF":
+                expr = "((dos_flags) & 0xff)"   # Ghidra 用 in_AF & 4 检查 PF 位
+            else:
+                expr = f"(((dos_flags) >> {bit}) & 1)"
+            outside = re.sub(r"\b" + name + r"\b", expr, outside)
+            # 删掉声明行 (保留换行), 再把引用替换为捕获的 FLAGS 位
+            body = re.sub(FLAG_DECL_RE % name + r"\n?", "", body, count=1, flags=re.M)
+            body = re.sub(r"\b" + name + r"\b", expr, body)
+            f["body"] = body
+            changed += 1
+    return changed
+
+
+def _infer_global_width(name: str, bodies: str, ptrs: set[str]) -> str:
+    """影子 DGROUP 别名宽度: 'ptr' / 'word' / 'byte'.
+
+    判据来自生成 C 对符号的实际写法 (赋值常量大小 / 形如 `(byte)` 的截断 /
+    来源变量声明宽度), 不针对具体地址. 默认 1 字节, 只有出现 16 位证据才升 word.
+    """
+    if name in ptrs:
+        return "ptr"
+    # 收集函数内局部变量声明宽度 (byte / word)
+    var_w: dict[str, str] = {}
+    for m in re.finditer(
+            r"\b(byte|char|undefined1|bool)\s+\*?\s*([A-Za-z_]\w*)", bodies):
+        var_w.setdefault(m.group(2), "byte")
+    for m in re.finditer(
+            r"\b(undefined2|int|uint|unsigned|word|ushort|short|long|ulong|code)\s+\*?\s*([A-Za-z_]\w*)",
+            bodies):
+        var_w.setdefault(m.group(2), "word")
+    word_ev = False
+    byte_ev = False
+    for m in re.finditer(r"(?<!\w)" + re.escape(name) + r"(?!\w)", bodies):
+        pre = bodies[max(0, m.start() - 40):m.start()]
+        post = bodies[m.end():m.end() + 160]
+        # 字符字面量比较 / 赋值 -> byte
+        if re.match(r"\s*(?:==|!=)\s*'", post) or re.match(r"\s*=\s*'", post):
+            byte_ev = True
+        if re.search(r"=\s*\((?:byte|char|undefined1)\)", post):
+            byte_ev = True
+        # 赋值表达式
+        am = re.match(r"\s*=(?!=)\s*([^;]+);", post)
+        if am:
+            expr = am.group(1).strip()
+            if re.match(r"^\((?:byte|char|undefined1)\)", expr):
+                byte_ev = True
+            elif re.match(r"^\((?:char\s*\*|undefined2|int|uint|word)\)", expr):
+                word_ev = True
+            elif expr.startswith("'") and len(expr) <= 5:
+                byte_ev = True
+            elif re.match(r"^-?(?:0x[0-9a-fA-F]+|\d+)$", expr):
+                try:
+                    v = int(expr, 0)
+                except ValueError:
+                    v = 0
+                if abs(v) > 0xff or v < 0:
+                    word_ev = True
+            else:
+                if "<<" in expr or ">>" in expr or "(" in expr and ")" in expr:
+                    word_ev = True
+                elif re.match(r"^([A-Za-z_]\w*)", expr):
+                    v = var_w.get(re.match(r"^([A-Za-z_]\w*)", expr).group(1))
+                    if v == "word":
+                        word_ev = True
+                    elif v == "byte":
+                        byte_ev = True
+                if re.search(r"unaff_[A-Z]{2}\b", expr):
+                    word_ev = True
+                if re.match(r"^g_", expr):
+                    word_ev = True
+        # 与 16 位常量比较
+        if re.match(r"\s*(?:==|!=|<=|>=|<|>)\s*(?:0x[0-9a-fA-F]{3,}|\d{4,})", post):
+            word_ev = True
+    if word_ev:
+        return "word"
+    if byte_ev:
+        return "byte"
+    return "byte"
+
+
+def shadow_global_aliases(export: dict, functions: list[dict],
+                          smap: dict[str, str], lay: dict,
+                          ptr_globals: set[str]) -> dict[str, dict]:
+    """G23 影子模式修正: `DAT_12ba_02c0` 等命名全局是**原 DGROUP 里的绝对偏移**,
+    不能生成独立 `_DATA` 变量 (会与 SHADOW 镜像脱节, 启动代码写的标志/指针读不到).
+    这里把每个属于当前 DGROUP 段的命名符号映射到 `*(TYPE *)(offset)` 宏, 直接读写
+    SHADOW 段内对应偏移; 宽度按生成 C 里的赋值/比较证据推断.
+    """
+    load_base = int(str((export.get("program") or {}).get("load_base", "0x0")), 16)
+    dseg_seg = ((load_base + int(lay["dseg_off"])) >> 4) & 0xFFFF
+    bodies = "\n".join(f["body"] for f in functions)
+    out: dict[str, dict] = {}
+    raw_text = "\n".join(f.get("pseudocode") or "" for f in export.get("functions", []))
+    seen: set[str] = set()
+    for m in re.finditer(r"\b(DAT|UNK|PTR)_([0-9a-fA-F]+)_([0-9a-fA-F]+)\b", raw_text):
+        pre, seg_s, off_s = m.group(1), m.group(2), m.group(3)
+        if int(seg_s, 16) != dseg_seg:
+            continue
+        val = {"DAT": "g_", "UNK": "u_", "PTR": "p_"}[pre] + off_s.lower()
+        if val in seen:
+            continue
+        seen.add(val)
+        off = int(off_s, 16)
+        width = _infer_global_width(val, bodies, ptr_globals)
+        ctype = {"ptr": "char *", "word": "unsigned short", "byte": "unsigned char"}[width]
+        out[val] = {"seg": dseg_seg, "off": off, "width": width,
+                    "ctype": ctype, "src": f"{pre}_{seg_s}_{off_s}"}
+    return out
+
+
+_ORIG_IMG_CACHE: dict[str, bytes] = {}
+
+
+def _orig_image_bytes(shadow_lay: dict) -> bytes:
+    """读取原 MZ 镜像 (去掉头部后的 load module 字节). 供重定位时核对目标字节."""
+    path = str(shadow_lay["orig_exe"])
+    cache = _ORIG_IMG_CACHE.get(path)
+    if cache is not None:
+        return cache
+    data = Path(path).read_bytes()
+    if data[:2] != b"MZ":
+        raise ValueError(f"not MZ: {path}")
+    cparhdr = struct.unpack_from("<H", data, 8)[0]
+    img = data[cparhdr * 16:]
+    _ORIG_IMG_CACHE[path] = img
+    return img
+
+
+def _bare_ret_target(img: bytes, off: int) -> bool:
+    """off 处是否为 "什么也不做就返回" 的极小桩 (ret / retf, 允许前导 nop).
+    这类地址常被赋给函数指针 (Watcom 空钩子), Ghidra 不把它当函数入口."""
+    if off < 0 or off >= len(img):
+        return False
+    i = off
+    while i < len(img) and img[i] == 0x90 and i - off < 8:
+        i += 1
+    if i >= len(img):
+        return False
+    return img[i] in (0xC3, 0xCB, 0xC2, 0xCA)
+
+
+def _dgroup_code_ptr_cells(export: dict) -> set[int]:
+    """G31b: 从 Ghidra 伪代码里找 "把 DGROUP 某字当函数指针调用" 的证据.
+
+    Ghidra 对 `call word ptr [0x2b4]` 生成 `(*(code *)*(undefined2 *)0x2b4)()`,
+    其中 0x2b4 是原 DGROUP 偏移. 返回这些单元偏移集合; 只重定位有证据的单元,
+    避免把恰好等于代码偏移的普通数据字也改写."""
+    cells: set[int] = set()
+    pats = [
+        r"\(\s*code\s*\*+\s*\)\s*\*\s*\(\s*(?:undefined2|undefined|word|ushort|short|int|uint)\s*\*\s*\)\s*(0x[0-9a-fA-F]+)",
+        r"\(\s*code\s*\*\*\s*\)\s*(0x[0-9a-fA-F]+)",
+    ]
+    for f in export.get("functions", []):
+        pc = f.get("pseudocode") or ""
+        for pat in pats:
+            for m in re.finditer(pat, pc):
+                cells.add(int(m.group(1), 16))
+    return cells
+
+
+def code_table_relocations(export: dict, functions: list[dict],
+                           shadow_lay: dict) -> tuple[list[dict], list[dict]]:
+    """G31/G31b: 影子 DGROUP 里保存的是**原程序**的代码指针 (near 偏移),
+    重编译后的函数布局与原来不同, 直接间接调用会跳到错误地址。分两类来源:
+      1) Watcom 6 字节 init/exit 记录 (flag, priority, near 代码偏移, pad);
+      2) Ghidra 伪代码里以 `(*(code *)*(undefined2 *)0xNNNN)()` 形态读取的
+         DGROUP 字 (如 find 的 0x2b4/0x2b6 指向空钩子 0xdc6).
+    对每个单元: 值恰好等于某已翻译函数原偏移 -> 指向该符号; 否则若原镜像该
+    偏移是裸 ret 空桩 -> 生成同语义 stub; 其余记入 unresolved 供审计.
+    返回 ([{off, sym, orig, orig_off, kind}], [unresolved...])。
+    """
+    init: bytes = shadow_lay.get("init_bytes") or b""
+    lb = int(str((export.get("program") or {}).get("load_base", "0x0")), 16)
+    off2sym: dict[int, tuple[str, str]] = {}
+    for f in functions:
+        if f.get("orig", "").startswith("(unexported"):
+            continue
+        for ef in export.get("functions", []):
+            if ef.get("name") == f["orig"]:
+                off = int(ef["entry"], 16) - lb
+                if 0 <= off < 0x10000:
+                    off2sym[off] = (f["name"], f["orig"])
+                break
+    img = _orig_image_bytes(shadow_lay) if shadow_lay.get("orig_exe") else b""
+    out: list[dict] = []
+    unresolved: list[dict] = []
+    seen: set[int] = set()
+
+    def add_cell(cell: int, kind: str) -> None:
+        if cell in seen or cell < 0 or cell + 2 > len(init):
+            return
+        w = init[cell] | (init[cell + 1] << 8)
+        if w == 0:
+            return
+        if w in off2sym:
+            sym, orig = off2sym[w]
+        elif img and _bare_ret_target(img, w):
+            sym, orig = f"stub_ret_{w:04x}", f"orig_ret_stub@0x{w:x}"
+        else:
+            unresolved.append({"off": cell, "orig_off": w, "kind": kind})
+            return
+        seen.add(cell)
+        out.append({"off": cell, "sym": sym, "orig": orig,
+                    "orig_off": w, "kind": kind})
+
+    # 1) Watcom 6 字节 init/exit 记录: byte0==0 (近调用), byte1!=0, pad==0
+    for i in range(0, max(0, len(init) - 5), 2):
+        if init[i] != 0:
+            continue
+        if init[i + 1] == 0:
+            continue
+        w = init[i + 2] | (init[i + 3] << 8)
+        pad = init[i + 4] | (init[i + 5] << 8)
+        if pad != 0 or w == 0 or w not in off2sym:
+            continue
+        if (i + 2) in seen:
+            continue
+        sym, orig = off2sym[w]
+        seen.add(i + 2)
+        out.append({"off": i + 2, "sym": sym, "orig": orig,
+                    "orig_off": w, "kind": "init_record"})
+
+    # 2) 伪代码证据: 作为 code 指针读取的 DGROUP 字
+    for cell in sorted(_dgroup_code_ptr_cells(export)):
+        add_cell(cell, "data_code_ptr")
+    return out, unresolved
+
+
 def emit_c(functions: list[dict], order: list[str], smap: dict[str, str],
            stubbed: set[str], main_sym: str | None, strings: list[str] | None = None,
            globals_extra: list[str] | None = None,
            ptr_globals: set[str] | None = None,
            zero_init_globals: bool = False,
-           string_xrefs: dict | None = None) -> str:
+           string_xrefs: dict | None = None,
+           shadow_globals: dict[str, dict] | None = None,
+           code_relocs: list[dict] | None = None) -> str:
     by_name = {f["name"]: f for f in functions}
     out = [PRELUDE, ""]
+    sh = shadow_globals or {}
+    # asm INT21 thunk 捕获的 FLAGS + 影子 DGROUP 命名全局别名
+    out.append("unsigned short dos_flags = 0;")
+    for sym, spec in sorted(sh.items()):
+        out.append(f"#define {sym} (*( {spec['ctype']} *)0x{spec['off']:04x})  "
+                   f"/* {spec['src']} @DGROUP:{spec['off']:04x} */")
+    out.append("")
     # 预声明: 空参声明, 降低调用处参数个数不匹配的硬错误 (C89 无原型兼容)
     for n in order:
         f = by_name.get(n)
@@ -790,9 +1429,30 @@ def emit_c(functions: list[dict], order: list[str], smap: dict[str, str],
             continue
         out.append(f"{f['ret']} {f['name']}({'' if f.get('loose') else f['params']});")
     out.append("")
-    # 全局数据符号 (Ghidra DAT_): 一律给 1 字节实体, 用指针强转访问
+    # G31: 影子 DGROUP 代码指针重定位 (启动桩在 entry_ 之前调用)
+    if code_relocs is not None:
+        stubs = []
+        for r in code_relocs:
+            if r["sym"].startswith("stub_ret_") and r["sym"] not in {x["sym"] for x in stubs}:
+                stubs.append(r)
+        for r in stubs:
+            off = int(r["sym"].split("_")[-1], 16)
+            out.append(f"/* G31b: 原镜像 @0x{off:04x} 为裸 ret 空桩, 生成同语义函数 */")
+            out.append(f"long {r['sym']}(void) {{ return; }}")
+            out.append("")
+        out.append("/* G31 code-pointer relocation (DGROUP -> recon symbols) */")
+        out.append("void relocate_code_tables(void)")
+        out.append("{")
+        for r in code_relocs:
+            out.append(f"    *(unsigned short *)0x{r['off']:04x} = "
+                       f"(unsigned short)(void *){r['sym']};  /* {r['orig']} @0x{r['orig_off']:04x} [{r.get('kind','')}] */")
+        out.append("    return;")
+        out.append("}")
+        out.append("")
+    # 全局数据符号 (Ghidra DAT_): 未落在影子 DGROUP 的才给实体
     gnames = {sym for sym in smap.values() if sym.startswith("g_")}
     gnames |= set(globals_extra or [])
+    gnames -= set(sh)
     ptrs = ptr_globals or set()
     for sym in sorted(gnames):
         init = " = 0" if zero_init_globals else ""
@@ -1374,13 +2034,25 @@ def rewrite_real_int21(functions: list[dict], svc: dict) -> dict:
     直调 (`dos_int21_4a()`) 而不是经 `code *` 函数指针: 函数指针会被 wcc 编译成
     `mov bx,<ptr>; call [bx]`, 破坏 DOS BX 入参; 直调保留全部寄存器, AH 由 thunk
     里的 `mov ah,NN` 设置。数量对不上的函数保留裸 thunk (不设置 AH), 并计入 gap。
+
+    Ghidra 会把 swi 写成多种形态, 必须按站点配对而不是按文本正则盲替:
+      1) `pcVar = (code *)swi(0x21); (*pcVar)();`
+      2) `pcVar = (code *)swi(0x21); v = (*pcVar)();`
+      3) `pcVar = (code *)swi(0x21); v = (*pcVar)(a, b);`
+      4) `swi(0x21);`
+    关键: 只替换 swi(...) 词元会把形态 1/2 变成 `pcVar = (code *)dos_int21_xx();`
+    或留下 `(*pcVar)()`, 让 INT21 返回的 AX 被当成函数指针 call [bx], 跳到随机
+    地址 (find entry 实测 `dos_int21_30()` 返回 3 → call DS:3 → 启动桩重入).
     """
     stats = {"functions": 0, "replaced": 0, "ah_set": 0, "raw": 0,
              "unmapped": []}
     ah_by_fn = svc.get("ah_by_fn") or {}
+    token = "swi(0x21)"
+    ptr_assign_re = re.compile(r"\b(\w+)\s*=\s*\(code \*\)\s*$")
+
     for f in functions:
         body = f.get("body") or ""
-        sites = body.count("swi(0x21)")
+        sites = body.count(token)
         if not sites:
             continue
         stats["functions"] += 1
@@ -1403,33 +2075,106 @@ def rewrite_real_int21(functions: list[dict], svc: dict) -> dict:
             stats["ah_set"] += 1
             return f"dos_int21_{ah:02x}"
 
-        # 形态 A: `pcVar = (code *)swi(0x21); ... (*pcVar)(args);`
-        # 必须连同后续间接调用一起改掉: 只替换 swi 会让 AX 返回值被当成函数指针,
-        # 编译成 `mov bx,ax; call [bx]`, 跳到 DS:AX 的随机代码 (实测重入启动桩).
-        ptrs: dict[str, str] = {}
-
-        def ptr_sub(m: "re.Match") -> str:
+        spans = [m.span() for m in re.finditer(re.escape(token), body)]
+        edits: list[tuple[int, int, str]] = []
+        for pos, (ts, te) in enumerate(spans):
             name = pick()
-            ptrs[m.group(1)] = name
-            return "/* G27: INT21 call site */"
-
-        body = re.sub(r"\b(\w+)\s*=\s*\(code \*\)swi\(0x21\);", ptr_sub, body)
-        for var, name in ptrs.items():
-            body = re.sub(rf"\(\*({re.escape(var)})\)\(([^;]*?)\);",
-                          lambda m, n=name: f"{n}({m.group(2)});", body)
-        # 形态 B:  Ghidra 直接产出 `swi(0x21);`
-        body = re.sub(r"\bswi\(0x21\)", lambda m: pick() + "()", body)
+            head = body[max(0, ts - 80):ts]
+            ma = ptr_assign_re.search(head)
+            var = ma.group(1) if ma else None
+            span = (ts, te)
+            call_span = None
+            call_args = None
+            if var:
+                call_pat = re.compile(r"\(\*\s*" + re.escape(var) + r"\s*\)\s*\(")
+                cm = call_pat.search(body, te)
+                # 同一 var 可能在后续站点被重新赋值; 只绑定到下一个 swi 之前
+                next_swi = spans[pos + 1][0] if pos + 1 < len(spans) else len(body)
+                if cm and cm.start() < next_swi:
+                    call_span = cm.span()
+                    # 找到该间接调用的右括号 (支持嵌套参数)
+                    depth, j = 1, cm.end()
+                    while j < len(body) and depth:
+                        ch = body[j]
+                        if ch == "(":
+                            depth += 1
+                        elif ch == ")":
+                            depth -= 1
+                        j += 1
+                    call_args = body[cm.end():j - 1] if j > cm.end() else ""
+                    trailing = j
+                    semi = ""
+                    if trailing < len(body) and body[trailing] == ";":
+                        trailing += 1
+                        semi = ";"
+                    # 原伪代码里 `(*pcVar)(args)` 的 args 是 Ghidra 补的寄存器伪变量
+                    # (如 unaff_DX/unaff_CX), 不是真实 C 入参; 传给无参 thunk 会
+                    # 破坏寄存器布局, 这里只保留返回值表达式, 参数丢弃.
+                    replacement = f"{name}(){semi}"
+                    edits.append((cm.start(), trailing, replacement))
+            # 指针赋值语句: var = (code *)swi(0x21); 整条移除
+            if var:
+                assign_start = max(0, ts - 80) + ma.start()
+                semi = body.find(";", te)
+                assign_end = semi + 1 if semi != -1 else te
+                if call_span is not None:
+                    # 删掉赋值语句, 保留后续换行/缩进
+                    edits.append((assign_start, assign_end, ""))
+                    continue
+                # 找不到配对调用时保守地只替换词元, 不删赋值 (等待 gap 暴露)
+                edits.append((ts, te, name + "()"))
+                continue
+            edits.append((ts, te, name + "()"))
+        # 从后往前应用, 避免偏移错位
+        for a, b, text in sorted(edits, key=lambda x: x[0], reverse=True):
+            body = body[:a] + text + body[b:]
         f["body"] = body
+    return stats
+
+
+def rewrite_frame_int21(functions: list[dict]) -> dict:
+    """G27b: Watcom 16 位 "寄存器帧" INT 21 包装函数的语义还原.
+
+    原始机器码形态 (find FUN_1000_1976 / 类似 stdio 底层):
+        mov di, ax            ; AX = 帧指针 (帧: AX,BX,CX,DX,SI,DI 六个 word)
+        mov ax,[di] ... mov di,[di+0xa]   ; 从帧装载寄存器
+        clc; int 21h          ; 执行 DOS 服务 (AH 来自帧!)
+        ... mov [di],ax ...   ; 把 AX,BX,CX,DX,SI,DI,CF 写回帧 (CF=0/1)
+    Ghidra 伪代码把这套寄存器装载/写回折叠成 unaff_* 变量, 直接编译后
+    INT 21 入口寄存器 (DL/BX/...) 全是垃圾 (find putchar 实测全输出 NUL).
+    这里识别 "从 param_1 帧读寄存器 + 调用 dos_int21_* + 写回 7 word"
+    形态的函数, 把函数体替换为对 asm 助手 dos_frame_int21(param_1) 的调用:
+    助手按帧装载 AX/BX/CX/DX/SI/DI, clc, int 21h, 再把结果+CF 写回同一帧
+    (Watcom 调用方 AX=DX=同帧指针). AH 由帧内容决定, 不再依赖静态 AH 猜测.
+    只改写单帧指针形态; 带第二参数 (段环境结构) 的变体 (如 13a6) 暂记 skipped.
+    """
+    stats = {"wrapped": [], "skipped": []}
+    call_re = re.compile(r"\bdos_int21_(?:raw|[0-9a-f]{2})\s*\(")
+    for f in functions:
+        body = f.get("body") or ""
+        if not call_re.search(body):
+            continue
+        if not all(re.search(r"param_1\s*\+\s*" + str(off) + r"\b", body)
+                   for off in (2, 4, 8, 10)):
+            continue
+        if re.search(r"\bparam_2\b", (f.get("params") or "") + "\n" + body):
+            stats["skipped"].append({"function": f["name"], "orig": f["orig"],
+                                     "why": "extra_param_seg_frame"})
+            continue
+        f["body"] = "{\n  dos_frame_int21(param_1);\n  return;\n}"
+        stats["wrapped"].append({"function": f["name"], "orig": f["orig"]})
     return stats
 
 
 def real_int21_decls(svc: dict) -> str:
     decls = [f"extern long dos_int21_{a:02x}();" for a in svc.get("ah_values") or []]
     decls.append("extern long dos_int21_raw();")
+    decls.append("extern long dos_frame_int21();")
     return "\n".join(decls)
 
 
-def emit_shadow_asm(lay: dict, svc: dict | None = None) -> str:
+def emit_shadow_asm(lay: dict, svc: dict | None = None,
+                    call_relocs: bool = False) -> str:
     """生成无 CRT 的启动桩汇编 (wasm): 布置 SHADOW 段 + 自建栈 + 调 entry_.
 
     svc 非 None 时追加 INT 21h thunk: 每个 AH 一个近过程, `mov ah,NN; int 21h; ret`.
@@ -1448,6 +2193,10 @@ def emit_shadow_asm(lay: dict, svc: dict | None = None) -> str:
         "_TEXT segment word public 'CODE'",
         "    assume cs:_TEXT, ds:DGROUP, ss:DGROUP",
         "    extrn entry_:near",
+    ]
+    if call_relocs:
+        lines.append("    extrn relocate_code_tables_:near")
+    lines += [
         "    public _cstart_",
         "    public _small_code_",
         "_cstart_ proc near",
@@ -1461,6 +2210,10 @@ def emit_shadow_asm(lay: dict, svc: dict | None = None) -> str:
         "    mov ds, bx",
         "    mov ss, bx",
         f"    mov sp, {lay['stack_top']}",
+    ]
+    if call_relocs:
+        lines.append("    call relocate_code_tables_")
+    lines += [
         "    call entry_",
         "    mov ax, 4c00h",
         "    int 21h",
@@ -1470,17 +2223,42 @@ def emit_shadow_asm(lay: dict, svc: dict | None = None) -> str:
         "    end",
     ]
     if svc:
-        thunks = []
+        thunks = ["    extrn _dos_flags:word"]
+        # 捕获 INT21 后的 FLAGS 到 C 全局 dos_flags (保持 AX/DX 返回值不变):
+        # Ghidra 把 `if (in_CF)` 作为包装函数输入, C 侧无法跨 call 读 CPU CF.
         for ah in svc.get("ah_values") or []:
             thunks.append(f"    public dos_int21_{ah:02x}_")
             thunks.append(f"dos_int21_{ah:02x}_ proc near")
             thunks.append(f"    mov ah,{ah:02x}h")
             thunks.append("    int 21h")
+            thunks.extend(["    push ax", "    pushf", "    pop ax",
+                           "    mov word ptr ds:_dos_flags, ax", "    pop ax"])
             thunks.append("    ret")
             thunks.append(f"dos_int21_{ah:02x}_ endp")
+        # G27b: 寄存器帧 INT21 助手 (AX=帧指针; 帧: AX,BX,CX,DX,SI,DI,CF 七 word)
+        thunks.extend([
+            "    public dos_frame_int21_",
+            "dos_frame_int21_ proc near",
+            "    push bx", "    push cx", "    push dx", "    push si",
+            "    push di", "    push es", "    push ds", "    push bp",
+            "    mov bp, ax",
+            "    mov ax, [bp]", "    mov bx, [bp+2]", "    mov cx, [bp+4]",
+            "    mov dx, [bp+6]", "    mov si, [bp+8]", "    mov di, [bp+10]",
+            "    clc", "    int 21h",
+            "    mov [bp], ax", "    mov [bp+2], bx", "    mov [bp+4], cx",
+            "    mov [bp+6], dx", "    mov [bp+8], si", "    mov [bp+10], di",
+            "    pushf", "    pop ax", "    and ax, 1", "    mov [bp+12], ax",
+            "    mov ax, [bp]",
+            "    pop bp", "    pop ds", "    pop es", "    pop di",
+            "    pop si", "    pop dx", "    pop cx", "    pop bx",
+            "    ret",
+            "dos_frame_int21_ endp",
+        ])
         thunks.append("    public dos_int21_raw_")
         thunks.append("dos_int21_raw_ proc near")
         thunks.append("    int 21h")
+        thunks.extend(["    push ax", "    pushf", "    pop ax",
+                       "    mov word ptr ds:_dos_flags, ax", "    pop ax"])
         thunks.append("    ret")
         thunks.append("dos_int21_raw_ endp")
         # thunk 必须放进 _TEXT 段 (在 _TEXT ends 之前)
@@ -1560,7 +2338,7 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
     smap = symbol_map(export.get("functions", []))
     functions, skipped = [], []
     for name, info in raw.items():
-        tr = translate_function(name, info["pc"], smap)
+        tr = translate_function(name, info["pc"], smap, info)
         if tr is None:
             skipped.append({"orig": name, "why": "no signature match / thunk"})
         else:
@@ -1574,6 +2352,14 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
     svc = (int21_service_map(export, orig_exe, ah_overrides)
            if (real_int21 and shadow_mem) else None)
     int21_rewrite = rewrite_real_int21(functions, svc) if svc else None
+    frame_rewrite = rewrite_frame_int21(functions) if svc else None
+    # P13/G28: 编译器指纹驱动的机器码证据恢复。只有识别出编译器且 ABI 已知
+    # 时才启用; 证据不足的函数保持原样交给后续保守降级。不硬编码具体样本/函数。
+    abi_decision = (export.get("compiler_fingerprint") or {}).get("abi_decision")
+    arity_trimmed = trim_extra_args(functions)
+    arity_recovered = recover_missing_call_args(functions)
+    machine_recovered = recover_args_from_machine(functions, export, abi_decision)
+    stack_recovered = promote_stack_args(functions, export, abi_decision)
     arity_padded = pad_missing_args(functions)
     mark_loose(functions)
     # 被引用但 Ghidra 未导出的符号 (thunk/外部): 补桩, 保证链接闭合
@@ -1654,6 +2440,15 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
     root_info["chosen_main"] = main_sym
     # G23: 被当指针用的 DAT 全局声明为指针型 (裁剪后只分析存活函数).
     ptr_globals = detect_pointer_globals(functions, extra_globals)
+    # P13/G23c: 影子模式下命名 DGROUP 全局 (DAT_/UNK_) 必须直接别名到 SHADOW 偏移,
+    # 否则会生成独立 _DATA 副本, 与原镜像/启动代码读写脱节; in_CF 等输入标志
+    # 绑定到 asm INT21 thunk 捕获的 dos_flags, 否则是未初始化局部 (随机分支).
+    shadow_globals = (shadow_global_aliases(export, functions, smap, shadow_lay, ptr_globals)
+                      if shadow_lay else {})
+    code_relocs, code_ptr_unresolved = (
+        code_table_relocations(export, functions, shadow_lay)
+        if shadow_lay else ([], []))
+    flags_bound = bind_input_flags(functions)
     # P13: 指针实参→指针形参处的类型不匹配 (E1176) 用显式强转修掉, 不桩化函数.
     arg_casts = cast_pointer_args(functions)
 
@@ -1725,7 +2520,8 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         for rnd in range(max_rounds):
             text = emit_c(functions, order, smap, stubbed, main_sym, strings,
                           globals_extra=extra_globals, ptr_globals=ptr_globals,
-                          zero_init_globals=bool(shadow_mem), string_xrefs=string_xrefs)
+                          zero_init_globals=bool(shadow_mem), string_xrefs=string_xrefs,
+                          shadow_globals=shadow_globals, code_relocs=code_relocs)
             if svc:
                 text = text.replace("#include <dos.h>",
                                     real_int21_decls(svc) + "\n#include <dos.h>", 1)
@@ -1744,7 +2540,9 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         if shadow_mem and r["ok"]:
             lay = dict(shadow_lay)
             init_bytes = lay.pop("init_bytes")
-            asm_res = assemble_shadow(work, emit_shadow_asm({**lay, "init_bytes": init_bytes}, svc))
+            asm_res = assemble_shadow(
+                work, emit_shadow_asm({**lay, "init_bytes": init_bytes}, svc,
+                                      call_relocs=bool(code_relocs)))
             link_info = None
             if asm_res["ok"] and r.get("obj"):
                 out_exe = work / "new.exe"
@@ -1779,6 +2577,9 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         }, ensure_ascii=False, indent=2), encoding="utf-8")
     result = {
         "ghidra": str(ghidra_json), "recon_c": str(out_path),
+        # P13/G28: 编译器指纹结论随报告走 (finding 优先于 recon.c)。
+        # 由 ghidra_runner 在导出时写入; 老导出无此字段则标记 not_available。
+        "compiler_fingerprint": export.get("compiler_fingerprint", {"conclusion": {"compiler": "unknown", "confidence": "low"}, "note": "导出未含指纹 (老版本或手工导出)"}),
         "switch_recovery": switch_recovery,
         "functions_total": len(export.get("functions", [])),
         "functions_translated": len(functions), "skipped": len(skipped),
@@ -1793,8 +2594,18 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         "stubbed": sorted(stubbed), "stub_count": len(stubbed),
         "pointer_globals": sorted(ptr_globals),
         "pointer_arg_casts": arg_casts,
+        "shadow_global_aliases": {k: {kk: vv for kk, vv in v.items() if kk != "src"}
+                                  for k, v in sorted(shadow_globals.items())},
+        "input_flags_bound": flags_bound,
+        "code_table_relocations": code_relocs,
+        "code_ptr_unresolved": code_ptr_unresolved,
         "loose_params": sorted(f["name"] for f in functions if f.get("loose")),
         "arity_padded_calls": arity_padded,
+        "arity_trimmed_calls": arity_trimmed,
+        "arity_recovered_calls": arity_recovered,
+        "machine_recovered_calls": machine_recovered,
+        "stack_recovered_calls": stack_recovered,
+        "frame_int21": frame_rewrite,
         "real_int21": ({"enabled": True, "stats": int21_rewrite,
                         "ah_values": svc.get("ah_values"),
                         "aliases": svc.get("aliases"),
