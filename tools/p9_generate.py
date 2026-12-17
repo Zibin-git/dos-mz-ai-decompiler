@@ -1478,6 +1478,24 @@ def emit_c(functions: list[dict], order: list[str], smap: dict[str, str],
         else:
             out.append(f"{f['ret']} {f['name']}({'' if f.get('loose') else f['params']})")
             body = f["body"]
+            # G29/ARL: 形参名与函数体内同名局部声明冲突 → E1034 "Symbol already
+            # defined". 来源: Ghidra 伪代码自带, 或 promote_stack_args 把 in_stack
+            # 提升为形参后 body 里残留旧声明, 或 loose/unloose 往返. 通用修法:
+            # emit 时对**所有**函数, 先剔除 body 里与形参同名的声明行, 保留最外层
+            # (loose 用 params_as_locals, 非 loose 用函数签名) 的那份声明.
+            param_names = []
+            for p in split_params(f["params"]):
+                p = p.strip()
+                m = re.search(r"([A-Za-z_]\w*)\s*(?:\[\s*\])?\s*$", p)  # 末尾标识符=变量名
+                if m:
+                    param_names.append(m.group(1))
+            if param_names:
+                decl_re = re.compile(
+                    r"^[A-Za-z_]\w*(?:\s+[A-Za-z_]\w*|\s*\*\s*)*(?:\s+|\*)("
+                    + "|".join(re.escape(p) for p in param_names)
+                    + r")\s*(?:\[\s*\])?\s*;\s*$")
+                body = "\n".join(ln for ln in body.splitlines()
+                                 if not decl_re.match(ln.strip()))
             if f.get("loose"):
                 decls = params_as_locals(f["params"])
                 if decls:
@@ -2323,7 +2341,22 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
           main_entry: str | None = None, prune_root: str | None = None,
           int21_json: str | None = None, shadow_mem: bool = False,
           orig_exe: str | None = None, string_xrefs_json: str | None = None,
-          real_int21: bool = False, int21_ah_map: str | None = None) -> dict:
+          real_int21: bool = False, int21_ah_map: str | None = None,
+          hints: dict | None = None) -> dict:
+    """hints: 试错闭环注入的通用逆向决策 (无源代码、不针对具体样本).
+        - force_unloose: [sym] 强制函数保留完整形参 (不降级为无形参局部)
+        - force_loose:   [sym] 强制降级为无形参局部 (C89 变参兼容)
+        - force_unstub:  [sym] 禁止把该函数降级成 return 0 空桩
+        - force_stub:    [sym] 强制降级成空桩
+        - abi_override:  dict|None 覆盖指纹给出的 ABI 决策 (切换调用约定)
+    这些开关只改"降级/恢复"的方向, 闭环依据真机双跑差异自行选择, 不含任何
+    具体 exe/函数名的硬编码。
+    """
+    hints = hints or {}
+    force_loose = set(hints.get("force_loose") or [])
+    force_unloose = set(hints.get("force_unloose") or [])
+    force_stub = set(hints.get("force_stub") or [])
+    force_unstub = set(hints.get("force_unstub") or [])
     export = json.loads(Path(ghidra_json).read_text(encoding="utf-8"))
     string_xrefs = (json.loads(Path(string_xrefs_json).read_text(encoding="utf-8"))
                     if string_xrefs_json and Path(string_xrefs_json).exists() else None)
@@ -2356,12 +2389,24 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
     # P13/G28: 编译器指纹驱动的机器码证据恢复。只有识别出编译器且 ABI 已知
     # 时才启用; 证据不足的函数保持原样交给后续保守降级。不硬编码具体样本/函数。
     abi_decision = (export.get("compiler_fingerprint") or {}).get("abi_decision")
+    if hints.get("abi_override") is not None:
+        abi_decision = hints["abi_override"]      # 闭环切换调用约定, 下游恢复器用此值
     arity_trimmed = trim_extra_args(functions)
     arity_recovered = recover_missing_call_args(functions)
     machine_recovered = recover_args_from_machine(functions, export, abi_decision)
     stack_recovered = promote_stack_args(functions, export, abi_decision)
     arity_padded = pad_missing_args(functions)
     mark_loose(functions)
+    # ARL 闭环旋钮: 覆盖降级决策. force_unloose 只把降级方向拨回; 是否真能
+    # 编译存活由后续编译轮次决定 (存活则保留完整参数语义, 失败仍会被桩化)。
+    applied_unloose: list[str] = []
+    if force_unloose or force_loose:
+        for f in functions:
+            if f["name"] in force_unloose and f.get("loose"):
+                f["loose"] = False
+                applied_unloose.append(f["name"])
+            elif f["name"] in force_loose:
+                f["loose"] = True
     # 被引用但 Ghidra 未导出的符号 (thunk/外部): 补桩, 保证链接闭合
     defined = {f["name"] for f in functions}
     refs = set()
@@ -2452,7 +2497,7 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
     # P13: 指针实参→指针形参处的类型不匹配 (E1176) 用显式强转修掉, 不桩化函数.
     arg_casts = cast_pointer_args(functions)
 
-    stubbed: set[str] = set()
+    stubbed: set[str] = set(force_stub)      # ARL 旋钮: 初始强制桩化集合
     out_path = Path(out_c)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     work = out_path.parent / "build"
@@ -2506,6 +2551,7 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
             if not bad:
                 break
             stubbed |= bad
+            stubbed -= force_unstub           # ARL 旋钮: 禁止桩化的函数始终剔除
         ok = bool(link_info and link_info["ok"])
         obj_path = str(work / "new.exe") if ok else None
         r = {"ok": ok, "errors": [], "obj": obj_path}
@@ -2537,6 +2583,7 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
             if not bad:
                 break
             stubbed |= set(bad)
+            stubbed -= force_unstub           # ARL 旋钮: 禁止桩化的函数始终剔除
         if shadow_mem and r["ok"]:
             lay = dict(shadow_lay)
             init_bytes = lay.pop("init_bytes")
@@ -2605,6 +2652,15 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         "arity_recovered_calls": arity_recovered,
         "machine_recovered_calls": machine_recovered,
         "stack_recovered_calls": stack_recovered,
+        # ARL 试错闭环: 本轮注入并实际生效的旋钮 (可追溯, 不含源码信息)
+        "applied_hints": {
+            "force_unloose": sorted(applied_unloose),
+            "force_loose": sorted(f["name"] for f in functions
+                                  if f["name"] in force_loose and f.get("loose")),
+            "force_stub": sorted(force_stub & stubbed),
+            "force_unstub": sorted(force_unstub - stubbed),
+            "abi_override": bool(hints.get("abi_override") is not None),
+        },
         "frame_int21": frame_rewrite,
         "real_int21": ({"enabled": True, "stats": int21_rewrite,
                         "ah_values": svc.get("ah_values"),

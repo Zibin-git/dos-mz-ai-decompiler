@@ -1,0 +1,25 @@
+{
+  "note": "ARL 闭环真机测试场景 —— 只含命令行与虚拟 C 盘输入文件, 不含任何源代码. 场景值参照 samples/oss/find/qas_evidence.json 的公开运行证据构造, 本身不是源码.",
+  "scenarios": [
+    {
+      "name": "hit",
+      "cmdline": "prog.exe FINDME DATA.TXT > out.txt",
+      "input_files": {"DATA.TXT": "FINDME hello\r\nother line\r\nFINDME again\r\n"}
+    },
+    {
+      "name": "miss",
+      "cmdline": "prog.exe ABSENT DATA.TXT > out.txt",
+      "input_files": {"DATA.TXT": "FINDME hello\r\nother line\r\nFINDME again\r\n"}
+    },
+    {
+      "name": "no_args",
+      "cmdline": "prog.exe > out.txt",
+      "input_files": {}
+    },
+    {
+      "name": "bad_switch",
+      "cmdline": "prog.exe /Z x DATA.TXT > out.txt",
+      "input_files": {"DATA.TXT": "FINDME hello\r\nother line\r\nFINDME again\r\n"}
+    }
+  ]
+}

@@ -208,3 +208,42 @@
   `find` 双跑从 `parity=False` 转为 `True`；如有条件在非受限环境用
   `--engine dosbox-x` 复跑同一组场景。
 
+
+## P13-G29 阶段评估（无源码自适应逆向闭环 / 真机双跑转主力）
+
+- **背景与目标**：用户指出训练阶段手握 exe 源码，真机双跑只是辅助；真实逆向没有源码时，
+  "真机双跑 + 循环逼近"必须是主力。要求把这件事做成程序自身能力（试错适应），
+  并追问 DOSBox-X 沙箱问题的替代方案。
+- **完成状态**：
+  1. **ARL 闭环（`analysis/adaptive_reverse_loop.py`）**：构造函数**不含任何源码参数**，
+     内部不读 `src/`（有测试守门）。证据只来自两部分——Ghidra 静态导出（纯机器码）
+     + `dos_vm` 同环境双跑的逐字节输出/退出码差异。闭环把"降级方向"做成可搜索旋钮
+     （force_unloose / force_unstub / force_stub / abi_override），单变量爬山，
+     症状驱动候选优先级（recon 输出全空时优先恢复空桩），逐轮可追溯 decision trail。
+  2. **生成器旋钮（`p9_generate.build(hints=...)`）**：上述旋钮注入点；report 新增
+     `applied_hints`，老调用方完全兼容。
+  3. **通用 E1034 修复**：emit_c 对**所有**函数剔除与形参同名的 body 局部声明
+     （Ghidra 自带 / in_stack 提升残留 / loose-unloose 往返都会触发），修掉
+     "Symbol 'param_1' already defined"。find 的空桩 f_0bab 因此能编译存活
+     （force_unstub 从 compile_ok=False 变 True，stub 2→0）。
+  4. **DOSBox-X 真相核实**：实测 `rerun_parity.run_capture(engine='dosbox-x')` 跑
+     find.exe，**out_len=57、SHA256 f0e90f… 与 qas_evidence 原版证据逐字节一致**，
+     日志含完整 CON 输出与正常 shutdown。结论：**真机 DOSBox-X 一直可用**，
+     此前"沙箱禁止外部模拟器进程"是过时的保守判断；SDL "Failed to get window info"
+     是无头显示噪声，不影响模拟。
+- **与验收标准的 gap**：
+  - ARL 闭环机制与旋钮已落地并可复现，但 find 上跑出 `no_gradient`：baseline fitness
+    0.1625（全部来自"没崩溃+部分退出码"白送分），恢复空桩后输出仍全空、指令数固定
+    ~57k，说明断链根因不在"降级方向旋钮"可及范围内。诚实记为未闭合。
+  - 真机双跑已具备可用引擎（DOSBox-X 实测通过），但 CLI/主控仍默认 auto→dos_vm；
+    尚未把 dosbox-x 提升为显式首选（工具层在启动外部 exe 的命令收尾处偶发安全拦截提示，
+    但脚本结果已完整返回，属提示非失败）。
+- **关键问题**：find recon 输出全空的深层断链（固定指令路径退出）未定位；
+  这是"改程序自身能力"的下一步主攻点，而非加特例。
+- **下一步计划**：
+  1. 把真机 DOSBox-X 设为 parity 首选引擎并保留 dos_vm 兜底，让"真机对比"成为默认主路径。
+  2. 增强 ARL 旋钮覆盖范围（如继续放宽 force_unstub 的编译存活、引入基于机器码的
+     实参候选），目标是让 find 的 fitness 出现真实梯度。
+  3. 继续定位 find 固定路径退出的根因（当前 recon 无输出、insn 固定）。
+- **测试**：新增 `tests/test_p13_g29_arl.py` 14 条（含无源码契约、fitness、旋钮、
+  E1034 回归）；相关 32 条通过。
