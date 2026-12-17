@@ -36,3 +36,7 @@ Thumbs.db
 .DS_Store
 data/
 frontend/node_modules/
+
+# Local validation artifacts
+validation.json
+smoke.json

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import platform
 import re
 import subprocess
 import sys
@@ -81,7 +82,10 @@ def run_all(max_insn: int = 30_000, samples: list[Path] | None = None) -> dict:
     passed = sum(1 for r in records if r["ok"])
     return {"ok": passed == len(records) and bool(records),
             "passed": passed, "total": len(records),
-            "max_insn": max_insn, "samples": records}
+            "max_insn": max_insn,
+            "host": {"os": platform.system(), "machine": platform.machine(),
+                     "python": platform.python_version()},
+            "samples": records}
 
 
 def main(argv: list[str] | None = None) -> int:

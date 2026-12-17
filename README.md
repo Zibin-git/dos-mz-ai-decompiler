@@ -2,21 +2,37 @@
 
 > DOS 16 位 MZ 可执行文件的 AI 辅助反编译平台 —— 静态反编译 × 克隆环境动态 trace 交叉验证 × 可插拔 LLM 技能层
 
-**状态：可运行研究原型（P0–P13 阶段检查点已记录；平台自身代码 Apache-2.0）**
+![smoke](https://github.com/Zibin-git/dos-mz-ai-decompiler/actions/workflows/smoke.yml/badge.svg?branch=feat/p13-semantic-recovery)
+
+**状态：可运行研究原型（P0–P13 最新进展在 `feat/p13-semantic-recovery` 分支；尚未合并 `main`）**
+
+当前发布分支：`feat/p13-semantic-recovery` —— 编译器指纹识别 + 机器码证据恢复 + 无源码自适应逆向闭环（ARL）
++ 进程内 DOS 虚拟机（真机双跑）+ 真实 DOSBox-X 双跑已实测。验证分层与跨系统矩阵见
+[`docs/VALIDATION.md`](docs/VALIDATION.md)，各版运行记录见 [`docs/VERSION_RUNLOG.md`](docs/VERSION_RUNLOG.md)。
 
 ## 30 秒 Quickstart（fresh clone，零外部工具）
 
 ```bash
+git clone -b feat/p13-semantic-recovery https://github.com/Zibin-git/dos-mz-ai-decompiler.git
+cd dos-mz-ai-decompiler
 python --version                       # 需要 >= 3.10
 python -m pip install -r requirements.txt
-python -m pytest -q                    # 单元/回归测试
-python tools/smoke_all.py              # 9 个入库 DOS exe 的 unicorn 冒烟
+python tools/validate_all.py           # 一键：pytest + 9 样本冒烟 + FIND 行为基线 + 可选工具探测
+python -m pytest -q                    # 只跑单元/回归测试 (180 passed / 11 subtests)
+python tools/smoke_all.py              # 只跑 9 个入库 DOS exe 的 unicorn 冒烟
 ```
 
-冒烟通过即表示：**clone 后的平台骨架、样本 exe 和 x86-16 执行探针可用**。
+冒烟通过即表示：**clone 后的平台骨架、样本 exe、x86-16 执行探针与进程内 DOS 服务层可用**。
 它不要求安装 Ghidra / DOSBox-X / Open Watcom；这些工具只在完整静态导出、
-动态 trace 或 recon 重编译阶段按需调用（见下节）。每版程序的实际运行记录、
-finding 与踩坑见 [`docs/VERSION_RUNLOG.md`](docs/VERSION_RUNLOG.md)。
+动态 trace 或 recon 重编译阶段按需调用（见下节与 [`docs/VALIDATION.md`](docs/VALIDATION.md)）。
+每版程序的实际运行记录、finding 与踩坑见 [`docs/VERSION_RUNLOG.md`](docs/VERSION_RUNLOG.md)。
+
+**fork 跟随上游**：
+
+```bash
+git remote add upstream https://github.com/Zibin-git/dos-mz-ai-decompiler.git
+git fetch upstream && git rebase upstream/feat/p13-semantic-recovery
+```
 
 ## 项目简介
 

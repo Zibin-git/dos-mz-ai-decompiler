@@ -276,3 +276,21 @@
     显式帧结构，而不是继续猜寄存器 ABI。
 - **验证**：全量 `pytest` 175 passed / 11 subtests（新增 1 条零实参补齐回归）；
   ARL 3 轮复跑仍 `no_gradient`（baseline/best 均 0.1625），如实记录。
+
+## P13-G31 阶段评估（发布分支 + Tier-0 一键验证 + 跨系统矩阵）
+
+- **完成状态**：
+  - 新增 `tools/validate_all.py`：一条命令跑 pytest + 9 样本冒烟 + 进程内 DOS 虚拟机行为基线
+    （find hit 对 DOSBox-X 采样证据的字节数/SHA256/退出码全等）+ Ghidra/DOSBox-X/Watcom 可选探测，
+    输出 `validation.json`（含 OS/架构/Python/依赖版本）。
+  - `tools/smoke_all.py` 报告增加 `host`（os/machine/python），CI artifact 可看出运行环境。
+  - `.github/workflows/smoke.yml` 扩为 3 OS（windows/ubuntu/macos）× 3 Python（3.10/3.12/3.13），
+    统一调用 `validate_all.py`，`if: always()` 上传 `validation.json`；加 `permissions`/`concurrency`。
+  - 新增 `docs/VALIDATION.md`（分层、矩阵、fork 跟随、已知边界）；README 更新分支状态与 Quickstart。
+  - 本地实测（Windows 11 ARM64，Python 3.13.14，unicorn 2.1.4 / capstone 5.0.9）：
+    **180 passed / 11 subtests**、smoke 9/9、behavior 57 字节 sha256 `f0e90f3a…` 一致。
+  - 分支 `feat/p13-semantic-recovery` 推送 GitHub，**不合并 main**。
+- **Gap**：Linux/macOS 由 GitHub Actions 首次实跑确认（本地无对应宿主）；Tier-2
+  （带 Ghidra/DOSBox-X/Watcom 全链路）不进 CI 默认矩阵，仍在本机执行并记录在阶段评估。
+- **下一步**：(1) 给 ARL 增加更多可修复毛病种类（扩大操作空间）；(2) 细化 fitness，
+  能指出第一处差异位置；(3) find 与 edit 都用最新车间试跑并记录。

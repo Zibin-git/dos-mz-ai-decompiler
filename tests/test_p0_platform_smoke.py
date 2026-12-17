@@ -15,6 +15,7 @@ for _p in (str(ROOT / "tools"), str(ROOT / "skills")):
 
 import platform_env as penv  # noqa: E402
 import smoke_all  # noqa: E402
+import validate_all  # noqa: E402
 from llm_adapter import _load_config  # noqa: E402
 
 
@@ -94,6 +95,45 @@ class SmokeTest(unittest.TestCase):
         samples = smoke_all.discover_samples()
         self.assertGreaterEqual(len(samples), 6)
         self.assertTrue(any(p.name == "find.exe" for p in samples))
+
+    def test_run_all_records_host_matrix(self):
+        rep = smoke_all.run_all(samples=[])
+        self.assertEqual(set(rep["host"]), {"os", "machine", "python"})
+        self.assertFalse(rep["ok"])  # 空样本列表不应被判通过
+
+
+class ValidateAllTest(unittest.TestCase):
+    """Tier-0 一键验证入口 (tools/validate_all.py) 的冒烟与汇总语义."""
+
+    def test_host_info_reports_platform_and_packages(self):
+        h = validate_all.host_info()
+        for key in ("os", "machine", "python", "packages"):
+            self.assertTrue(h.get(key), key)
+        self.assertIn("unicorn", h["packages"])
+
+    def test_tool_status_is_informational_and_never_raises(self):
+        tools = validate_all.tool_status()
+        self.assertEqual(set(tools), {"ghidra", "dosbox_x", "open_watcom"})
+        for v in tools.values():
+            self.assertIsInstance(v.get("available"), bool)
+
+    def test_collect_flags_failed_smoke(self):
+        with patch.object(validate_all.smoke_all, "run_all",
+                          return_value={"ok": False, "passed": 0, "total": 1}), \
+             patch.object(validate_all, "behavior_smoke", return_value={"ok": True}):
+            rep = validate_all.collect(skip_pytest=True)
+        self.assertFalse(rep["ok"])
+        self.assertTrue(rep["checks"]["behavior"]["ok"])
+        self.assertNotIn("pytest", rep["checks"])
+
+    def test_collect_passes_when_all_checks_pass(self):
+        with patch.object(validate_all.smoke_all, "run_all",
+                          return_value={"ok": True, "passed": 1, "total": 1}), \
+             patch.object(validate_all, "behavior_smoke", return_value={"ok": True}), \
+             patch.object(validate_all, "run_pytest", return_value={"ok": True}):
+            rep = validate_all.collect(skip_pytest=False)
+        self.assertTrue(rep["ok"])
+        self.assertEqual(set(rep["checks"]), {"smoke", "behavior", "pytest"})
 
 
 if __name__ == "__main__":

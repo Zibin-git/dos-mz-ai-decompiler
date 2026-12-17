@@ -70,3 +70,11 @@
 | P13-G30a | find 零输出断链定位 | 指令/INT21 轨迹确认 CRT init 链通；`f_1b92` loose → `argc=0` → no-string 分支；恢复后 `f_17eb` 死循环；`f_0ace` 寄存器帧写被 wcc 当死代码删除 | 下一步从机器码恢复帧内字节偏移并生成显式帧结构；不是继续猜函数特例 |
 
 **大白话**：这轮把 find 为什么"什么都不打印"往前查了一大截：启动流程其实跑到了，问题是命令行参数个数在半路变成了 0，程序以为用户没给搜索词；把参数恢复后又在另一个函数里绕圈。还发现一个更底层的原因：老程序把中断参数直接写在内存帧的固定位置，翻译成 C 后被编译器当成没用的赋值删掉了。修复这个要恢复"帧里第几个字节是什么"，是下一步的主攻点。
+
+## P13-G31 检查点（发布分支 + 一键验证 + 跨系统矩阵，已推送分支）
+
+| 检查点 | 主题 | 运行/验证证据 | finding / 下一步 |
+|---|---|---|---|
+| P13-G31 | 分支发布与验证完善 | `tools/validate_all.py` 一键 pytest+smoke+DOS-VM 行为基线+工具探测；CI 3 OS × 3 Python；`docs/VALIDATION.md`；本地 Win11 ARM64 py3.13：180 passed / 11 subtests、smoke 9/9、find hit 57B sha256 `f0e90f3a…`；推送 `feat/p13-semantic-recovery` 未合并 main | Linux/macOS 由 Actions 首次实跑；下一步：ARL 多操作种类 + first-divergence 细尺 + find/edit 试跑 |
+
+**大白话**：这次把当前成果放上 GitHub 的一个独立分支，别人可以照着说明 clone、fork、跑一键验证；同时给循环“多几只手”、把打分尺子“刻细”是接下来的活。
