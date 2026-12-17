@@ -1,0 +1,15 @@
+{
+  "note": "ARL 闭环 edit 测试场景 —— 只含命令行与虚拟 C 盘输入文件, 不含任何源代码. edit 是全屏 TUI (int 10h 停住), 这两个场景用于比较原版/重建版启动阶段的中断序列第一处分歧.",
+  "scenarios": [
+    {
+      "name": "start",
+      "cmdline": "prog.exe > out.txt",
+      "input_files": {}
+    },
+    {
+      "name": "with_file",
+      "cmdline": "prog.exe T.TXT > out.txt",
+      "input_files": {"T.TXT": "hello\r\nworld\r\n"}
+    }
+  ]
+}

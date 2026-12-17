@@ -1413,6 +1413,38 @@ def code_table_relocations(export: dict, functions: list[dict],
     return out, unresolved
 
 
+_LOCAL_DECL_RE = re.compile(
+    r"^(\s*)((?:unsigned|signed|char|short|int|long|byte|word|dword|bool|code|void"
+    r"|undefined[124]?|uint|ushort|uchar|ulong|sbyte|uint3)"
+    r"(?:\s+[A-Za-z_]\w*|\s*\*\s*)*?)\s*(local_[0-9a-fA-F]+)\s*(\[[^\]]*\])?\s*;\s*$")
+
+
+def postprocess_locals(body: str, zero_init: bool = False, volatile: bool = False) -> str:
+    """ARL 修复动作: 对伪代码局部变量做保守、可审计的源码级变换.
+
+    - zero_init: 未初始化的 local_* 标量声明补 `= 0` (消除翻译后读垃圾值/随机分支);
+    - volatile:  含取地址局部变量的函数里, 给 local_* 加 volatile, 阻止 wcc 把
+      "寄存器帧按固定偏移写入" 当作死代码删除 (f_0ace 类缺陷的源码级修复).
+    """
+    if not (zero_init or volatile):
+        return body
+    lines: list[str] = []
+    for ln in body.splitlines():
+        m = _LOCAL_DECL_RE.match(ln)
+        if m:
+            indent, typ, name, arr = (m.group(1), m.group(2).strip(),
+                                      m.group(3), m.group(4) or "")
+            sep = "" if typ.endswith("*") else " "
+            if volatile:
+                lines.append(f"{indent}volatile {typ}{sep}{name}{arr};")
+                continue
+            if zero_init and not arr:
+                lines.append(f"{indent}{typ}{sep}{name} = 0;")
+                continue
+        lines.append(ln)
+    return "\n".join(lines)
+
+
 def emit_c(functions: list[dict], order: list[str], smap: dict[str, str],
            stubbed: set[str], main_sym: str | None, strings: list[str] | None = None,
            globals_extra: list[str] | None = None,
@@ -1420,7 +1452,9 @@ def emit_c(functions: list[dict], order: list[str], smap: dict[str, str],
            zero_init_globals: bool = False,
            string_xrefs: dict | None = None,
            shadow_globals: dict[str, dict] | None = None,
-           code_relocs: list[dict] | None = None) -> str:
+           code_relocs: list[dict] | None = None,
+           zero_init_locals: bool = False,
+           volatile_locals: set[str] | None = None) -> str:
     by_name = {f["name"]: f for f in functions}
     out = [PRELUDE, ""]
     sh = shadow_globals or {}
@@ -1508,6 +1542,9 @@ def emit_c(functions: list[dict], order: list[str], smap: dict[str, str],
                 decls = params_as_locals(f["params"])
                 if decls:
                     body = "{\n  " + "\n  ".join(decls) + "\n" + body.lstrip().lstrip("{")
+            _vol = bool(volatile_locals and f["name"] in volatile_locals)
+            if zero_init_locals or _vol:
+                body = postprocess_locals(body, zero_init=zero_init_locals, volatile=_vol)
             out.append(body)
         out.append("")
     if main_sym and main_sym in by_name:
@@ -1619,7 +1656,9 @@ def emit_parts(functions: list[dict], order: list[str], smap: dict[str, str],
                target_lines: int = 2000,
                groups: list[list[str]] | None = None,
                seg_names: list[str] | None = None,
-               ptr_globals: set[str] | None = None) -> list[str]:
+               ptr_globals: set[str] | None = None,
+               zero_init_locals: bool = False,
+               volatile_locals: set[str] | None = None) -> list[str]:
     """大程序分片发射: 每个 TU 只定义 chunk 个函数, 其余用 extern 声明.
 
     groups/seg_names 给出时按二级制的段表分组, 每片打 `#pragma code_seg`
@@ -1663,6 +1702,9 @@ def emit_parts(functions: list[dict], order: list[str], smap: dict[str, str],
                     decls = params_as_locals(f["params"])
                     if decls:
                         body = "{\n  " + "\n  ".join(decls) + "\n" + body.lstrip().lstrip("{")
+                _vol = bool(volatile_locals and f["name"] in volatile_locals)
+                if zero_init_locals or _vol:
+                    body = postprocess_locals(body, zero_init=zero_init_locals, volatile=_vol)
                 out.append(body)
             out.append("")
         if idx == 0:
@@ -2357,6 +2399,11 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         - force_unstub:  [sym] 禁止把该函数降级成 return 0 空桩
         - force_stub:    [sym] 强制降级成空桩
         - abi_override:  dict|None 覆盖指纹给出的 ABI 决策 (切换调用约定)
+        - pad_zero_calls: [sym] 仅对这些被调函数补齐零实参调用点 (不改变 loose)
+        - zero_init_locals: bool 所有 local_* 标量声明初始化为 0 (去未初始化垃圾值)
+        - volatile_locals: [sym] 给这些函数里的 local_* 加 volatile (保住寄存器帧写入)
+        - prune / drop_data_funcs / entry_from_jmp / main_entry / prune_root:
+          整程序结构类修复动作 (裁剪不可达 / 丢弃数据段假函数 / 入口跟随 jmp 等)
     这些开关只改"降级/恢复"的方向, 闭环依据真机双跑差异自行选择, 不含任何
     具体 exe/函数名的硬编码。
     """
@@ -2365,6 +2412,19 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
     force_unloose = set(hints.get("force_unloose") or [])
     force_stub = set(hints.get("force_stub") or [])
     force_unstub = set(hints.get("force_unstub") or [])
+    pad_zero_calls = set(hints.get("pad_zero_calls") or [])
+    zero_init_locals = bool(hints.get("zero_init_locals"))
+    volatile_locals = set(hints.get("volatile_locals") or [])
+    if hints.get("prune") and not prune:
+        prune = True
+    if hints.get("drop_data_funcs") and not drop_data_funcs:
+        drop_data_funcs = True
+    if hints.get("entry_from_jmp") and not entry_from_jmp:
+        entry_from_jmp = True
+    if hints.get("main_entry") and not main_entry:
+        main_entry = hints["main_entry"]
+    if hints.get("prune_root") and not prune_root:
+        prune_root = hints["prune_root"]
     export = json.loads(Path(ghidra_json).read_text(encoding="utf-8"))
     string_xrefs = (json.loads(Path(string_xrefs_json).read_text(encoding="utf-8"))
                     if string_xrefs_json and Path(string_xrefs_json).exists() else None)
@@ -2403,7 +2463,7 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
     arity_recovered = recover_missing_call_args(functions)
     machine_recovered = recover_args_from_machine(functions, export, abi_decision)
     stack_recovered = promote_stack_args(functions, export, abi_decision)
-    arity_padded = pad_missing_args(functions, allow_zero_arg=force_unloose)
+    arity_padded = pad_missing_args(functions, allow_zero_arg=force_unloose | pad_zero_calls)
     mark_loose(functions)
     # ARL 闭环旋钮: 覆盖降级决策. force_unloose 只把降级方向拨回; 是否真能
     # 编译存活由后续编译轮次决定 (存活则保留完整参数语义, 失败仍会被桩化)。
@@ -2528,7 +2588,9 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
             parts = emit_parts(functions, order, smap, stubbed, main_sym,
                                string_table(export), globals_extra=extra_globals,
                                groups=groups, seg_names=seg_names,
-                               ptr_globals=ptr_globals)
+                               ptr_globals=ptr_globals,
+                               zero_init_locals=zero_init_locals,
+                               volatile_locals=volatile_locals)
 
             if len(part_paths) != len(parts):
                 part_paths = [out_path.with_name(f"{out_path.stem}_p{i + 1}.c")
@@ -2575,7 +2637,9 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
             text = emit_c(functions, order, smap, stubbed, main_sym, strings,
                           globals_extra=extra_globals, ptr_globals=ptr_globals,
                           zero_init_globals=bool(shadow_mem), string_xrefs=string_xrefs,
-                          shadow_globals=shadow_globals, code_relocs=code_relocs)
+                          shadow_globals=shadow_globals, code_relocs=code_relocs,
+                          zero_init_locals=zero_init_locals,
+                          volatile_locals=volatile_locals)
             if svc:
                 text = text.replace("#include <dos.h>",
                                     real_int21_decls(svc) + "\n#include <dos.h>", 1)
@@ -2668,7 +2732,17 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
             "force_stub": sorted(force_stub & stubbed),
             "force_unstub": sorted(force_unstub - stubbed),
             "abi_override": bool(hints.get("abi_override") is not None),
+            "pad_zero_calls": sorted(pad_zero_calls & {f["name"] for f in functions}),
+            "zero_init_locals": bool(zero_init_locals),
+            "volatile_locals": sorted(volatile_locals & {f["name"] for f in functions}),
+            "structure": {"prune": bool(prune), "drop_data_funcs": bool(drop_data_funcs),
+                          "entry_from_jmp": bool(entry_from_jmp),
+                          "main_entry": main_entry, "prune_root": prune_root,
+                          "pruned_count": len(pruned), "dropped_data_funcs": len(dropped_data)},
         },
+        # 含取地址局部变量 (&local_*) 的函数: 寄存器帧写入可能被优化掉的候选集
+        "frame_functions": sorted(f["name"] for f in functions
+                                  if re.search(r"&\s*local_[0-9a-fA-F]+", f.get("body") or "")),
         "frame_int21": frame_rewrite,
         "real_int21": ({"enabled": True, "stats": int21_rewrite,
                         "ah_values": svc.get("ah_values"),

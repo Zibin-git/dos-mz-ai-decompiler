@@ -78,3 +78,14 @@
 | P13-G31 | 分支发布与验证完善 | `tools/validate_all.py` 一键 pytest+smoke+DOS-VM 行为基线+工具探测；CI 3 OS × 3 Python；`docs/VALIDATION.md`；本地 Win11 ARM64 py3.13：180 passed / 11 subtests、smoke 9/9、find hit 57B sha256 `f0e90f3a…`；推送 `feat/p13-semantic-recovery` 未合并 main | Linux/macOS 由 Actions 首次实跑；下一步：ARL 多操作种类 + first-divergence 细尺 + find/edit 试跑 |
 
 **大白话**：这次把当前成果放上 GitHub 的一个独立分支，别人可以照着说明 clone、fork、跑一键验证；同时给循环“多几只手”、把打分尺子“刻细”是接下来的活。
+
+## P13-G32 检查点（多几只手 + 细尺 + find/edit 试跑）
+
+| 检查点 | 主题 | 运行/验证证据 | finding / 下一步 |
+|---|---|---|---|
+| P13-G32a | 循环新增修复动作 | `build(hints)` 新增 `pad_zero_calls` / `zero_init_locals` / `volatile_locals` / 结构类 `prune` / `drop_data_funcs` / `entry_from_jmp` / `main_entry` / `prune_root`；report 增 `frame_functions` 与 `applied_hints` 新键；`tests/test_p13_g32_arl_ext.py` 10 条 | 全量 189 passed / 11 subtests；`validate_all --skip-pytest` PASS |
+| P13-G32b | 细尺：第一处差异 | `first_diff`（输出字节位置/字节值/长度差）+ `trace_signature`/`first_seq_diff`/`trace_similarity`（INT21 AH 序列公共前缀，带轨迹时 value 含 0.30 权重）+ `divergence_text`/`diff_summary` 写入 trail；`rerun_parity.int21_seq_from_trace` 解析 DOSBox-X 日志，`_run_one` 透传 intrs | find baseline：`out diverges at byte 0 (57 vs 0); int21 diverges at step 3 (ah 63 vs 00; 54 vs 4 calls)`；第 4 次 INT21 来自 `dos_frame_int21_`（cs:ip 0xb63:0x12b，帧 AX=0） |
+| P13-G32c | find 试跑（最新 ARL，dos_vm） | 3 轮 × 12 候选：verdict `no_gradient`，baseline=best=0.0983；`unloose:f_1b92` 0.0107（3 次中断后长循环）、`unloose+unstub` 未改善；volatile/zerolocals/padzero/prune/entryjmp 单步均不改变 fitness | 断点在寄存器帧字节布局，非单步动作可及；下一步做机器码帧布局模型 |
+| P13-G32d | edit 试跑（最新车间） | 重导出 Ghidra（Watcom high / 826 函数 / 1070 调用证据）；`seg_layout+main_entry+prune+drop_data_funcs` 构建 compile_ok / 4 分片 / 150 函数 / 17 桩 / 45 loose / stack_recovered=33 / new.exe 27,446B；行为：原版 int10 停住 9672 指令、序列 `4a 30 4a 63 4a 4a 38`，重建版 exit0 1438 指令、序列 `4a 30 35 25 25 4c`；第一处差异 `int21 step 2 (4a vs 35; 7 vs 6 calls)`；ARL 2×6：baseline 0.6357，`no_gradient`（unstub 单函数编译失败→0） | 新增 `configs/arl_scenarios_edit.json` 与 ARL CLI 结构参数；edit 与 find 一样卡在启动段语义恢复 |
+
+**大白话**：这轮给循环加了几种新的“修理动作”（补零实参调用、局部清零、保住寄存器帧写入、整程序裁剪/丢数据段假函数/入口跟随跳转），并把打分的尺子刻细了——不光看输出一不一样，还能说出“第一个不一样的字节在第几位、第几步中断开始分岔”。随后拿最新车间把 find 和 edit 都试跑了一遍：find 的第一次分岔点被钉死在第 3 步中断（该调 63h 却打成 0，发生在寄存器帧助手内，根子是帧内字节偏移没还原）；edit 也能编译运行，第一次分岔在第 2 步中断。两者目前都还是“没有梯度”，下一步得把“机器码帧布局”做成真正的修复动作。

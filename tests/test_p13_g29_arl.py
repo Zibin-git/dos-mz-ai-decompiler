@@ -95,16 +95,23 @@ def test_merge_hints_unions_lists():
 
 
 def test_candidates_are_single_variable_and_generic():
-    report = {"loose_params": ["f_a", "f_b"], "stubbed": ["f_c"]}
+    report = {"loose_params": ["f_a", "f_b"], "stubbed": ["f_c"],
+              "frame_functions": ["f_d"], "roots": {"effective_roots": ["entry"]},
+              "segments": [{"seg": "B0"}], "entry": {"followed_jmp": False},
+              "applied_hints": {"structure": {}}}
     cands = arl.AdaptiveReverseLoop.candidates(report)
     labels = [c[0] for c in cands]
     assert any(l == "unloose:f_a" for l in labels)
     assert any(l == "unstub:f_c" for l in labels)
-    # 每个候选只带一个旋钮 key (单变量, 便于归因)
+    assert any(l == "volatile:f_d" for l in labels)      # G32 新修复动作
+    assert any(l == "zerolocals" for l in labels)
+    assert any(l == "prune" for l in labels)
+    # 每个候选只带一个旋钮 key (单变量, 便于归因); list 值只含 1 个元素
     for label, knob in cands:
         assert isinstance(knob, dict) and len(knob) == 1
-        assert isinstance(list(knob.values())[0], list)
-        assert len(list(knob.values())[0]) == 1
+        v = list(knob.values())[0]
+        if isinstance(v, list):
+            assert len(v) == 1
 
 
 def test_selftest_smoke():

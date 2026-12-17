@@ -105,6 +105,7 @@ def _run_one(exe: str | Path, scenario: dict, max_insn: int,
                                  timeout=120, engine="dosbox-x")
             return {"out": bytes(cap["out_bytes"]), "exit": cap["exit_code"],
                     "done": cap["done"], "insn": None,
+                    "intrs": cap.get("intr_log") or [],
                     "error": cap.get("stderr_tail"), "engine": "dosbox-x"}
         except Exception as e:  # noqa: BLE001 - 外部模拟器失败则回退内置 VM
             pass                                   # 落到下面的 dos_vm
@@ -115,6 +116,7 @@ def _run_one(exe: str | Path, scenario: dict, max_insn: int,
         "exit": r["exit"],
         "done": r["done"],
         "insn": r["insn_count"],
+        "intrs": r.get("intrs") or [],
         "error": r.get("error"),
         "engine": "dos_vm",
     }
@@ -137,17 +139,123 @@ def byte_similarity(a: bytes, b: bytes) -> float:
     return max(prefix_ratio, seq_ratio)
 
 
+def first_diff(a: bytes, b: bytes) -> dict:
+    """第一处逐字节差异的位置 (index=None 表示完全相同).
+
+    kind: identical / byte (同长度某字节不同) / length (公共前缀后长度不同).
+    """
+    n = min(len(a), len(b))
+    i = 0
+    while i < n and a[i] == b[i]:
+        i += 1
+    if i == n and len(a) == len(b):
+        return {"index": None, "kind": "identical", "prefix": len(a),
+                "orig_len": len(a), "recon_len": len(b),
+                "orig_byte": None, "recon_byte": None}
+    return {"index": i, "kind": "byte" if i < n else "length", "prefix": i,
+            "orig_len": len(a), "recon_len": len(b),
+            "orig_byte": a[i] if i < len(a) else None,
+            "recon_byte": b[i] if i < len(b) else None}
+
+
+def trace_signature(run: dict) -> list[str] | None:
+    """INT 21h AH 调用序列; 引擎未记录轨迹时返回 None (不参与打分)."""
+    intrs = run.get("intrs")
+    if intrs is None:
+        return None
+    out = []
+    for e in intrs:
+        if isinstance(e, dict):
+            ah = e.get("ah")
+            out.append(f"{ah:02x}" if isinstance(ah, int) else str(ah))
+        else:
+            out.append(str(e))
+    return out
+
+
+def first_seq_diff(a: list, b: list) -> dict:
+    """两个调用序列的第一处分歧 (index / 两侧的值)."""
+    n = min(len(a), len(b))
+    i = 0
+    while i < n and a[i] == b[i]:
+        i += 1
+    if i == n and len(a) == len(b):
+        return {"index": None, "kind": "identical", "prefix": len(a),
+                "orig": None, "recon": None, "orig_len": len(a), "recon_len": len(b)}
+    return {"index": i, "kind": "byte" if i < n else "length", "prefix": i,
+            "orig": a[i] if i < len(a) else None,
+            "recon": b[i] if i < len(b) else None,
+            "orig_len": len(a), "recon_len": len(b)}
+
+
+def trace_similarity(orig_sig: list, recon_sig: list) -> float:
+    """公共前缀比: 重建程序的中断序列吻合到第几步, 给"输出全空"场景提供梯度."""
+    if not orig_sig and not recon_sig:
+        return 1.0
+    if not orig_sig or not recon_sig:
+        return 0.0
+    n = min(len(orig_sig), len(recon_sig))
+    i = 0
+    while i < n and orig_sig[i] == recon_sig[i]:
+        i += 1
+    return i / max(len(orig_sig), len(recon_sig))
+
+
 def scene_fitness(orig: dict, recon: dict) -> dict:
     sim = byte_similarity(orig["out"], recon["out"])
     exit_ok = 1.0 if (orig["exit"] == recon["exit"] and orig["exit"] is not None) else 0.0
     done_ok = 1.0 if recon["done"] in EXIT_OK else 0.0
-    value = 0.65 * sim + 0.25 * exit_ok + 0.10 * done_ok
+    o_sig, r_sig = trace_signature(orig), trace_signature(recon)
+    trace = None
+    if o_sig is not None and r_sig is not None:
+        ts = trace_similarity(o_sig, r_sig)
+        # 细尺: 输出/退出/结束之外, 中断序列吻合到第几步也计入梯度 (输出全空时仍可爬山)
+        value = 0.50 * sim + 0.15 * exit_ok + 0.05 * done_ok + 0.30 * ts
+        trace = {"sim": round(ts, 4), "orig_len": len(o_sig), "recon_len": len(r_sig),
+                 "first_diff": first_seq_diff(o_sig, r_sig)}
+    else:
+        value = 0.65 * sim + 0.25 * exit_ok + 0.10 * done_ok
     return {"value": round(value, 4), "byte_sim": round(sim, 4),
             "exit_ok": bool(exit_ok), "done_ok": bool(done_ok),
+            "first_diff": first_diff(orig["out"], recon["out"]),
+            "trace": trace,
             "orig_len": len(orig["out"]), "recon_len": len(recon["out"]),
             "exit_orig": orig["exit"], "exit_recon": recon["exit"],
             "sha_orig": hashlib.sha256(orig["out"]).hexdigest(),
             "sha_recon": hashlib.sha256(recon["out"]).hexdigest()}
+
+
+def divergence_text(f: dict) -> str:
+    """把 scene_fitness 结果压成一行人话: 第一处差异在哪里."""
+    parts = []
+    fd = f.get("first_diff") or {}
+    if fd.get("kind") == "identical":
+        parts.append(f"out identical ({fd.get('orig_len')}B)")
+    elif fd.get("kind") == "length":
+        parts.append(f"out diverges at byte {fd.get('index')} (len {fd.get('orig_len')}"
+                     f" vs {fd.get('recon_len')})")
+    elif fd.get("index") is not None:
+        parts.append(f"out diverges at byte {fd.get('index')} "
+                     f"({fd.get('orig_byte')} vs {fd.get('recon_byte')})")
+    if f.get("exit_orig") != f.get("exit_recon"):
+        parts.append(f"exit {f.get('exit_orig')} vs {f.get('exit_recon')}")
+    tr = f.get("trace") or {}
+    td = tr.get("first_diff") or {}
+    if td.get("kind") == "identical":
+        parts.append(f"int21 seq identical ({td.get('orig_len')})")
+    elif td.get("index") is not None:
+        parts.append(f"int21 diverges at step {td.get('index')} "
+                     f"(ah {td.get('orig')} vs {td.get('recon')}; "
+                     f"{td.get('orig_len')} vs {td.get('recon_len')} calls)")
+    return "; ".join(parts) if parts else "no diff"
+
+
+def diff_summary(result: dict) -> dict:
+    """每个场景的第一处差异摘要 (写进 ARL trail, 人能看懂往哪改)."""
+    out = {}
+    for name, f in (result.get("scenes") or {}).items():
+        out[name] = {"fitness": f.get("value"), "text": divergence_text(f)}
+    return out
 
 
 def _check_parity(orig: dict, recon: dict) -> bool:
@@ -241,24 +349,46 @@ class AdaptiveReverseLoop:
         result["scenes"] = scenes
         return result
 
-    # ---- 候选旋钮: 只依据 report 里程序自己发现的 gap, 不含硬编码函数名 ----
+    # ---- 候选动作: 只依据 report 里程序自己发现的 gap, 不含硬编码函数名 ----
     @staticmethod
-    def candidates(report: dict, recon_outputs_zero: bool = False) -> list[tuple[str, dict]]:
-        """按 gap 类型生成单变量候选.
+    def candidates(report: dict, recon_outputs_zero: bool = False,
+                   compile_ok: bool = True) -> list[tuple[str, dict]]:
+        """按 gap 类型生成候选修复动作 (只依据 report 自身发现的 gap, 无硬编码函数名).
 
-        recon_outputs_zero: 真机双跑发现 recon 输出全空. 此时"被降级成 return 0
-        的空桩"最可能是断链根因, 优先恢复空桩 (unstub); 否则优先恢复参数 (unloose).
-        这是**症状驱动的通用启发式**, 不含任何具体 exe/函数名.
+        动作分两类:
+          * 函数级旋钮: unloose / unstub / restub / padzero / volatile (单 key);
+          * 程序级修复: zerolocals (局部零初始化) / prune / dropdata / entryjmp.
+        顺序按症状排: 编译失败先修程序结构; 输出全空先恢复空桩与寄存器帧写入;
+        否则先恢复参数. 这是**症状驱动的通用启发式**, 不含任何具体 exe/函数名.
         """
-        cands: list[tuple[str, dict]] = []
         loose = sorted(report.get("loose_params", []))
         stub = sorted(report.get("stubbed", []))
         unloose = [(f"unloose:{n}", {"force_unloose": [n]}) for n in loose[:16]]
         unstub = [(f"unstub:{n}", {"force_unstub": [n]}) for n in stub[:16]]
         restub = [(f"stub:{n}", {"force_stub": [n]}) for n in loose[:4]]
-        # 输出全空 → 空桩恢复优先; 否则参数恢复优先.
-        return (unstub + unloose + restub) if recon_outputs_zero \
-            else (unloose + unstub + restub)
+        # G32 新动作 1: 只补零实参调用点 (不强行保留形参; 可能直接消掉 loose 成因)
+        padzero = [(f"padzero:{n}", {"pad_zero_calls": [n]}) for n in loose[:8]]
+        # G32 新动作 2: 寄存器帧写入保活 (对含取地址局部变量的函数加 volatile)
+        frame = sorted(report.get("frame_functions") or [])
+        vol = [(f"volatile:{n}", {"volatile_locals": [n]}) for n in frame[:8]]
+        # G32 新动作 3: 局部变量零初始化 (消除翻译后未初始化局部读垃圾值)
+        zero = [("zerolocals", {"zero_init_locals": True})]
+        # G32 新动作 4: 整程序结构 (裁剪不可达 / 丢数据段假函数 / 入口跟随 jmp)
+        ap = report.get("applied_hints") or {}
+        st = ap.get("structure") or {}
+        struct: list[tuple[str, dict]] = []
+        if not st.get("prune") and (report.get("roots") or {}).get("effective_roots"):
+            struct.append(("prune", {"prune": True}))
+        if report.get("segments") and not st.get("drop_data_funcs"):
+            struct.append(("dropdata", {"drop_data_funcs": True}))
+        entry = report.get("entry") or {}
+        if entry and not entry.get("followed_jmp"):
+            struct.append(("entryjmp", {"entry_from_jmp": True}))
+        if not compile_ok:
+            return struct + unloose + unstub + zero + vol + restub + padzero
+        if recon_outputs_zero:
+            return unstub + vol + zero + unloose + struct + restub + padzero
+        return unloose + unstub + zero + vol + restub + padzero + struct
 
     # ---- 主闭环: 单变量爬山 + 保留最优 ----
     def run(self, max_iters: int = 4, candidates_per_iter: int = 10) -> dict:
@@ -282,7 +412,8 @@ class AdaptiveReverseLoop:
         explored: set[str] = set()       # 已试过的旋钮标签, 避免无提升时空转
         for it in range(1, max_iters + 1):
             tried = []
-            pool = [c for c in self.candidates(report, recon_outputs_zero=zero_out)
+            pool = [c for c in self.candidates(report, recon_outputs_zero=zero_out,
+                                                compile_ok=baseline.get("compile_ok", True))
                     if json.dumps(_merge_hints(cur_hints, c[1]), sort_keys=True) not in explored]
             for label, knob in pool[:candidates_per_iter]:
                 merged = _merge_hints(cur_hints, knob)
@@ -305,8 +436,9 @@ class AdaptiveReverseLoop:
             trail.append({"iter": it, "best_this_iter": top_label,
                           "best_fit": top_fit, "improved": improved,
                           "kept_hints": dict(cur_hints),
-                          "all_tried": [{"label": l, "fitness": f}
-                                        for f, l, _, _ in tried]})
+                          "all_tried": [{"label": l, "fitness": f,
+                                         "diff": diff_summary(r)}
+                                        for f, l, _, r in tried]})
             if best["result"].get("parity") or not tried:
                 break
 
@@ -317,9 +449,11 @@ class AdaptiveReverseLoop:
                    "improved" if gradient else "no_gradient")
         return {"verdict": verdict, "best_fitness": best["fitness"],
                 "best_hints": best["hints"], "baseline_fitness": baseline["fitness"],
+                "baseline_diffs": diff_summary(baseline),
+                "best_diffs": diff_summary(best["result"]),
                 "trail": trail, "best_report": best["result"].get("report"),
                 "work_dir": str(self.work_dir),
-                "boundary": "fitness 来自 dos_vm 逐字节双跑差异, 无源码输入; parity 为必要条件非充分条件."}
+                "boundary": "fitness 来自 dos_vm 逐字节双跑差异 + INT21 调用序列第一处分歧; 无源码输入; parity 为必要条件非充分条件."}
 
 
 def _merge_hints(base: dict, knob: dict) -> dict:
@@ -358,6 +492,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--shadow-mem", action="store_true")
     ap.add_argument("--int21-ah-map")
     ap.add_argument("--real-int21", action="store_true")
+    ap.add_argument("--seg-layout", help="seg_layout.py 产出的 segments.json (大程序分段)")
+    ap.add_argument("--main-entry", help="main_entry.py 产出的入口 JSON")
+    ap.add_argument("--prune", action="store_true", help="只保留根可达函数")
+    ap.add_argument("--drop-data-funcs", action="store_true", help="丢弃数据段假函数")
+    ap.add_argument("--prune-root", default=None, help="显式裁剪根符号")
     args = ap.parse_args(argv)
 
     scenarios = load_scenarios(args.scenarios)
@@ -369,6 +508,16 @@ def main(argv: list[str] | None = None) -> int:
         bk["real_int21"] = True
     if args.int21_ah_map:
         bk["int21_ah_map"] = args.int21_ah_map
+    if args.seg_layout:
+        bk["seg_layout"] = args.seg_layout
+    if args.main_entry:
+        bk["main_entry"] = args.main_entry
+    if args.prune:
+        bk["prune"] = True
+    if args.drop_data_funcs:
+        bk["drop_data_funcs"] = True
+    if args.prune_root:
+        bk["prune_root"] = args.prune_root
 
     arl = AdaptiveReverseLoop(args.orig_exe, args.ghidra_json, scenarios,
                               args.work_dir, build_kwargs=bk,

@@ -294,3 +294,46 @@
   （带 Ghidra/DOSBox-X/Watcom 全链路）不进 CI 默认矩阵，仍在本机执行并记录在阶段评估。
 - **下一步**：(1) 给 ARL 增加更多可修复毛病种类（扩大操作空间）；(2) 细化 fitness，
   能指出第一处差异位置；(3) find 与 edit 都用最新车间试跑并记录。
+
+## P13-G32 阶段评估（循环多几只手 + 细尺 + find/edit 试跑）
+
+- **完成状态**：
+  - **多几只手（新修复动作，全部由 `build(hints=...)` 通用开关驱动，无样本硬编码）**：
+    - `pad_zero_calls`：只给指定被调函数补零实参调用点（不强制保留形参）；
+    - `zero_init_locals`：所有 `local_*` 标量声明初始化为 0（消除未初始化局部读垃圾值）；
+    - `volatile_locals`：对含 `&local_*` 的函数给局部变量加 `volatile`（保住寄存器帧写入）；
+    - 结构类：`prune` / `drop_data_funcs` / `entry_from_jmp` / `main_entry` / `prune_root`
+      可经 hints 注入；report 增 `frame_functions`，`applied_hints` 记录新动作与结构配置。
+  - **细尺（第一处差异）**：
+    - `first_diff` 输出字节第一个不同位置（identical / byte / length + 两侧字节值）；
+    - `trace_signature` / `first_seq_diff` / `trace_similarity` 比较 INT 21h AH 调用序列的
+      公共前缀（输出全空时也有梯度）；`scene_fitness` 带轨迹时
+      `value = 0.50*输出相似 + 0.15*退出码 + 0.05*正常结束 + 0.30*中断序列前缀比`；
+    - `divergence_text` / `diff_summary` 写入 ARL trail（每个候选、baseline、best 都带
+      “第一处差异”人话摘要）；`rerun_parity.int21_seq_from_trace` 支持从真机 DOSBox-X
+      日志解析中断序列，`_run_one` 把 `intrs` 透传给拟合器。
+  - **find 试跑（最新车间，dos_vm 引擎，3 轮 × 12 候选）**：verdict `no_gradient`，
+    baseline=best=0.0983；baseline 第一处差异：`out diverges at byte 0 (len 57 vs 0);
+    int21 diverges at step 3 (ah 63 vs 00; 54 vs 4 calls)`。定位第 4 次 INT21 来自
+    `dos_frame_int21_` 助手（cs:ip 0xb63:0x12b），帧里 AX=0 而非原版 63h ——
+    与 G30 的“寄存器帧字节布局”缺口一致。`unloose:f_1b92` 单步仍把 fitness 拉低
+    （0.0107，3 次中断后进入长循环），组合 `unloose+unstub` 亦未改善。
+  - **edit 试跑（最新车间）**：用最新 `ExportFunctions.java` + `ghidra_runner` 重导出
+    （Watcom 16 位 high、826 函数、1070 个调用点带寄存器/PUSH 证据）。配置
+    `seg_layout + main_entry + prune + drop_data_funcs` 构建：`compile_ok=True`、4 个分片、
+    150 函数、17 桩、45 loose、`machine_recovered=1`、`stack_recovered=33`、new.exe 27,446 B。
+    行为对比：原版 `int10` 停住、9672/9920 指令、INT21 序列 `4a 30 4a 63 4a 4a 38`；
+    重建版 1438/1446 指令、`exit 0`、序列 `4a 30 35 25 25 4c`；第一处差异 =
+    `int21 diverges at step 2 (ah 4a vs 35; 7 vs 6 calls)`。ARL 2 轮 × 6 候选：
+    baseline=best=0.6357，`no_gradient`（un-stub 单个函数即编译失败 → fitness 0）。
+  - 新增 `configs/arl_scenarios_edit.json` 与 ARL CLI 的 `--seg-layout/--main-entry/--prune/
+    --drop-data-funcs/--prune-root`；新增 `tests/test_p13_g32_arl_ext.py` 10 条；全量
+    `pytest` 189 passed / 11 subtests；`validate_all.py --skip-pytest` 通过。
+- **仍未闭合的 gap**：
+  - 新动作让循环“能改的种类”变多，但 find/edit 当前断链点（寄存器帧字节偏移、启动阶段
+    中断链）不在单步动作可及范围，两者仍 `no_gradient`；细尺已能把断点钉到具体
+    INT21 步号/字节位置，下一步要补“机器码帧布局模型”（把 `[bp±X]` 偏移还原成显式帧
+    结构），并让搜索允许跨越编译失败的中间态组合。
+- **下一步**：(1) 写“训练阶段源码对照差异清单”流程（P0），用源码确认帧布局规则；
+  (2) 从机器码恢复帧内字节偏移并在生成器生成显式帧结构；(3) 让 ARL 支持少量组合/
+  两阶段候选。

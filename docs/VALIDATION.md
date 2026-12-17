@@ -24,7 +24,7 @@ python tools/validate_all.py --json validation.json
 
 通过标准（与平台、CPU 架构无关）：
 
-- `pytest`：**180 passed, 11 subtests passed**（本地 Windows 11 ARM64 / Python 3.13 实测）
+- `pytest`：**189 passed, 11 subtests passed**（本地 Windows 11 ARM64 / Python 3.13 实测）
 - `smoke`：**9/9 passed**
 - `behavior`：`len=57`、`sha256=f0e90f3a771a…`、`exit=0`，与 `samples/oss/find/qas_evidence.json` 一致
 - 退出码 0 即整体 PASS
@@ -47,7 +47,7 @@ Tier-0 不保证“反编译全链路通”，只保证**仓库骨架、样本�
 
 | 系统 / 硬件 | Python | 状态 |
 |---|---|---|
-| Windows 11 ARM64 | 3.13 | 本地实测通过（180 passed / 9-of-9 smoke / behavior 一致） |
+| Windows 11 ARM64 | 3.13 | 本地实测通过（189 passed / 9-of-9 smoke / behavior 一致） |
 | Windows x64 | 3.10 / 3.12 / 3.13 | GitHub Actions `tier0` 矩阵覆盖 |
 | Linux x64 | 3.10 / 3.12 / 3.13 | GitHub Actions `tier0` 矩阵覆盖 |
 | macOS（Intel / Apple Silicon） | 3.10 / 3.12 / 3.13 | GitHub Actions `tier0` 矩阵覆盖 |

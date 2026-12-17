@@ -118,6 +118,27 @@ def exit_code_from_trace(log_path: str | Path) -> int | None:
     return code
 
 
+def int21_seq_from_trace(log_path: str | Path, limit: int = 400) -> list[dict]:
+    """Extract the ordered INT 21h (AH/AL) call sequence from a DOSBox-X trace.
+
+    Used by ARL's fine-grained fitness: even when both outputs are empty the
+    interrupt sequence still shows *where* the reconstructed program first
+    diverges from the original.  Returns ``[{"ah": int, "al": int}, ...]``.
+    """
+    try:
+        text = Path(log_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    pat = re.compile(r"interrupt\s+21,\s*ah=([0-9a-fA-F]{1,2})(?:,\s*al=([0-9a-fA-F]{1,2}))?")
+    out: list[dict] = []
+    for m in pat.finditer(text):
+        out.append({"ah": int(m.group(1), 16),
+                    "al": int(m.group(2), 16) if m.group(2) else 0})
+        if len(out) >= limit:
+            break
+    return out
+
+
 def _dosboxx_exe() -> Path:
     return dosboxx_runner._dosboxx_exe()
 
@@ -148,6 +169,7 @@ def _capture_vm(exe_path: str | Path, cmdline: str,
         "low_writes": len(r["low_writes"]),
         "intr_count": r["intr_count"],
         "unimplemented": r["unimplemented"],
+        "intr_log": r.get("intrs") or [],
     }
 
 
@@ -203,6 +225,7 @@ def _run_capture_dosboxx(exe_path: str | Path, out_dir: str | Path,
         "low_writes": 0,
         "intr_count": None,
         "unimplemented": [],
+        "intr_log": int21_seq_from_trace(logfile) if logfile.exists() else [],
     }
 
 
