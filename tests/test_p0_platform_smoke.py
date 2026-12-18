@@ -126,6 +126,18 @@ class ValidateAllTest(unittest.TestCase):
         self.assertTrue(rep["checks"]["behavior"]["ok"])
         self.assertNotIn("pytest", rep["checks"])
 
+    def test_run_pytest_records_failed_case_names(self):
+        class _Fake:
+            returncode = 1
+            stdout = ("FFFFFF\nFAILED tests/test_x.py::TestA::test_b - AssertionError: boom\n"
+                      "1 failed\n")
+            stderr = ""
+        with patch.object(validate_all.subprocess, "run", return_value=_Fake()):
+            r = validate_all.run_pytest(["-q"])
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["failed"], ["FAILED tests/test_x.py::TestA::test_b - AssertionError: boom"])
+        self.assertEqual(r["summary"][-1], "1 failed")
+
     def test_collect_passes_when_all_checks_pass(self):
         with patch.object(validate_all.smoke_all, "run_all",
                           return_value={"ok": True, "passed": 1, "total": 1}), \

@@ -127,11 +127,13 @@ def run_pytest(extra: list[str] | None = None, timeout: int = 900) -> dict:
         return {"ok": False, "returncode": None, "command": " ".join(cmd),
                 "summary": [], "stderr_tail": [f"{type(e).__name__}: {e}"]}
     lines = [ln for ln in (p.stdout or "").splitlines() if ln.strip()]
+    failed = [ln.strip() for ln in lines if ln.lstrip().startswith(("FAILED ", "ERROR "))]
     return {
         "ok": p.returncode == 0,
         "returncode": p.returncode,
         "command": " ".join(cmd),
         "summary": lines[-3:],
+        "failed": failed[:20],
         "stderr_tail": (p.stderr or "").splitlines()[-5:],
     }
 

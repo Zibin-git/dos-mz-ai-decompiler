@@ -22,9 +22,15 @@ import seg_layout as sl          # noqa: E402
 import p9_generate as p9         # noqa: E402
 
 EDIT = ROOT / "samples" / "oss" / "edit" / "bin" / "edit.exe"
-CLRS = (ROOT / "data" / "analysis_out"
-        / "1b1726b2458611273222b8c357a7e946f3c6cebd6d2a2b40d76d14106577cd71"
-        / "dyn_run1" / "c_drive" / "clrs.exe")
+CLRS_CANDIDATES = (
+    ROOT / "data" / "analysis_out"
+    / "1b1726b2458611273222b8c357a7e946f3c6cebd6d2a2b40d76d14106577cd71"
+    / "dyn_run1" / "c_drive" / "clrs.exe",
+    ROOT / "samples" / "bin" / "clrs.exe",
+)
+CLRS = next((p for p in CLRS_CANDIDATES if p.exists()), CLRS_CANDIDATES[0])
+CLRS_MISSING = ("缺少 clrs.exe 样本 (data/analysis_out 未入库, samples/bin/clrs.exe 也被 gitignore); "
+                "本地由 samples/src/clrs_algo_suite.c 重新编译或跑流水线生成")
 
 
 def _mz(image: bytes, relocs: list[tuple[int, int]], cs: int = 0, ip: int = 0) -> bytes:
@@ -68,12 +74,14 @@ class TestSegLayout(unittest.TestCase):
         self.assertEqual(e["true_ip"], 0x0135)
         self.assertEqual(e["in_segment"]["name"], "CODE_2")
 
+    @unittest.skipUnless(CLRS.exists(), CLRS_MISSING)
     def test_clrs_matches_ghidra_blocks(self):
         """clrs: 段表读数 == Ghidra memory_blocks (CODE_0 1824 / CODE_1 198)."""
         lay = sl.layout_file(CLRS)
         self.assertEqual([s["size"] for s in lay["segments"]], [1824, 198])
         self.assertEqual(lay["entry"]["kind"], "jmp_short")
 
+    @unittest.skipUnless(CLRS.exists(), CLRS_MISSING)
     def test_assign_functions_to_segments(self):
         """函数地址 → 段号: load_base 偏移要正确扣除 (clrs CODE_1 起于镜像 1824)."""
         lay = sl.layout_file(CLRS)
