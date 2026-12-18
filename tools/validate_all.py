@@ -170,6 +170,18 @@ def _print_summary(report: dict, out: Path | None) -> None:
         else:
             detail = ""
         print(f"[{'OK' if c.get('ok') else 'FAIL'}] {name:<8} {detail}")
+        if not c.get("ok"):
+            if name == "pytest":
+                for f in c.get("failed") or []:
+                    print(f"    {f}")
+                for ln in c.get("stderr_tail") or []:
+                    print(f"    stderr: {ln}")
+            elif name == "smoke":
+                for s in c.get("samples") or []:
+                    if not s.get("ok"):
+                        print(f"    {s.get('sample')}: {';'.join(s.get('problems') or [])}")
+            elif name == "behavior" and c.get("error"):
+                print(f"    {c['error']}")
     t = report["external_tools"]
     print("optional tools: " + ", ".join(
         f"{k}={'yes' if v.get('available') else 'no'}" for k, v in t.items()))

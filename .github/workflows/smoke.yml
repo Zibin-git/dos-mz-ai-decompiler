@@ -29,6 +29,34 @@ jobs:
         run: python -m pip install --upgrade pip && python -m pip install -r requirements.txt
       - name: Validation (pytest + smoke + DOS-VM behavior + optional tools)
         run: python tools/validate_all.py --json validation.json
+      - name: Failure summary (public check-run annotations)
+        if: failure()
+        shell: python
+        run: |
+          import json
+          from pathlib import Path
+          p = Path("validation.json")
+          if not p.exists():
+              print("::error title=validation::validation.json was not written")
+              raise SystemExit(0)
+          rep = json.loads(p.read_text(encoding="utf-8"))
+          for name, c in (rep.get("checks") or {}).items():
+              if c.get("ok"):
+                  continue
+              if name == "pytest":
+                  parts = list(c.get("failed") or []) or ["stdout tail: " + " | ".join(c.get("summary") or [])]
+                  if c.get("stderr_tail"):
+                      parts.append("stderr: " + " | ".join(c["stderr_tail"]))
+              elif name == "smoke":
+                  bad = [s for s in (c.get("samples") or []) if not s.get("ok")]
+                  parts = [f"{s.get('sample')}: {';'.join(s.get('problems') or []) or s.get('error')}" for s in bad[:5]]
+                  if not parts:
+                      parts = [f"{c.get('passed')}/{c.get('total')} passed"]
+              else:
+                  parts = [str(c.get("error") or c)]
+              msg = ("; ".join(parts) or "failed").replace("\n", " ").replace("\r", " ")[:900]
+              print(f"::error title={name} failed::{msg}")
+          raise SystemExit(0)
       - uses: actions/upload-artifact@v4
         if: always()
         with:
