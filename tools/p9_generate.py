@@ -1725,10 +1725,15 @@ def watcom_root() -> Path:
 def compile_cc(c_path: Path, work: Path, timeout: int = 300, model: str = "-ms") -> dict:
     work.mkdir(parents=True, exist_ok=True)
     obj = work / (c_path.stem + ".obj")
-    p = subprocess.run([str(penv.watcom_bin(tool="wcc")), "-0", model, "-zq", "-w0", "-e100",
-                        "-fo=" + str(obj), str(c_path)],
-                       cwd=str(work), env=wcc_env(), capture_output=True, text=True,
-                       errors="replace", timeout=timeout)
+    try:
+        p = subprocess.run([str(penv.watcom_bin(tool="wcc")), "-0", model, "-zq", "-w0", "-e100",
+                            "-fo=" + str(obj), str(c_path)],
+                           cwd=str(work), env=wcc_env(), capture_output=True, text=True,
+                           errors="replace", timeout=timeout)
+    except (FileNotFoundError, OSError) as e:
+        # Tier-0 fork 用户可能没装 Open Watcom: 生成器仍产出 recon.c, 只报告未编译
+        return {"ok": False, "returncode": None, "errors": [], "obj": None,
+                "tool_missing": True, "raw_tail": f"wcc unavailable: {e}"[:300]}
     lines = (p.stdout or "") + (p.stderr or "")
     errs = []
     for line in lines.splitlines():
@@ -1822,12 +1827,16 @@ def compile_c(c_path: Path, work: Path, timeout: int = 180,
               flags: list[str] | None = None) -> dict:
     work.mkdir(parents=True, exist_ok=True)
     obj = work / (c_path.stem + ".obj")
-    cmd = [str(penv.watcom_bin(tool="wcc")), "-0", "-ms", "-zq", "-w0", "-e100"]
-    cmd += list(flags or [])
-    cmd += ["-fo=" + str(obj), str(c_path)]
-    p = subprocess.run(cmd,
-                       cwd=str(work), env=wcc_env(), capture_output=True, text=True,
-                       errors="replace", timeout=timeout)
+    try:
+        cmd = [str(penv.watcom_bin(tool="wcc")), "-0", "-ms", "-zq", "-w0", "-e100"]
+        cmd += list(flags or [])
+        cmd += ["-fo=" + str(obj), str(c_path)]
+        p = subprocess.run(cmd,
+                           cwd=str(work), env=wcc_env(), capture_output=True, text=True,
+                           errors="replace", timeout=timeout)
+    except (FileNotFoundError, OSError) as e:
+        return {"ok": False, "returncode": None, "errors": [], "obj": None,
+                "tool_missing": True, "raw_tail": f"wcc unavailable: {e}"[:300]}
     lines = (p.stdout or "") + (p.stderr or "")
     errs = []
     for line in lines.splitlines():
@@ -2234,6 +2243,188 @@ def rewrite_frame_int21(functions: list[dict]) -> dict:
     return stats
 
 
+def apply_frame_layout(functions: list[dict],
+                       frame_callees: set[str] | None = None,
+                       frame_bytes: int = 14) -> dict:
+    """G33: 把调用方传给寄存器帧助手的 ``&local_XX`` 改写为显式字节帧.
+
+    原始机器码 (find FUN_1000_0ace 实测):
+        sub sp, 0xe
+        mov byte ptr [bp-0xd], 2      ; AH=2 -> 帧 +1
+        mov byte ptr [bp-8], al       ; DL   -> 帧 +6
+        lea dx/ax, [bp-0xe]           ; 帧基址
+        call FUN_1000_1976            ; dos_frame_int21 助手 (帧内布局: AX,BX,CX,DX,SI,DI,CF 共 7 word)
+    Ghidra 把帧拆成独立标量 local_12/local_11/local_c; 生成的 C 只把
+    ``&local_12`` 传给助手, 编译器 (Watcom) 会重排栈布局并把对 local_11/local_c
+    的写入当死代码删掉 -> 助手读到 AX=0, DOS 服务号错乱.
+    本函数只依赖 Ghidra 局部名里保留的帧内相对偏移
+    (``local_XX`` 的十六进制后缀; 内存地址越低后缀越大, 因此帧内字节位置 = 基址后缀 - 变量后缀),
+    把整块帧改写成连续数组 ``undefined1 frame[frame_bytes] = {0};``:
+    所有落在帧范围内的标量局部读写改成按偏移访问, 取地址改成 ``&frame[p]``.
+    只处理能确定布局/大小且调用了已识别帧助手的函数; 其余记 skipped 不改.
+    """
+    stats: dict = {"rewritten": [], "skipped": []}
+    callees = set(frame_callees or ())
+    if not callees:
+        return stats
+    callee_re = re.compile(r"\b(" + "|".join(sorted(map(re.escape, callees), key=len, reverse=True))
+                           + r")\s*\(")
+    decl_re = re.compile(
+        r"^(\s*)((?P<type>[A-Za-z_][A-Za-z0-9_ ]*?)\s*(?P<ptr>\*)?)\s*"
+        r"(?P<name>local_[0-9a-fA-F]+)\s*(?P<arr>\[[^\]]*\])?\s*;\s*$")
+    type_size = {"undefined1": 1, "undefined": 1, "byte": 1, "char": 1, "bool": 1,
+                 "bool_t": 1, "undefined2": 2, "word": 2, "ushort": 2, "short": 2,
+                 "int": 2, "uint": 2, "undefined4": 4, "long": 4, "ulong": 4}
+
+    def _scalar_size(t: str) -> int | None:
+        toks = t.split()
+        if not toks:
+            return None
+        key = toks[-1]
+        if key in ("int", "short", "long", "char") and len(toks) > 1 and toks[-2] in ("unsigned", "signed"):
+            pass
+        return type_size.get(key)
+
+    def _call_first_args(body: str) -> list[str]:
+        out: list[str] = []
+        for m in callee_re.finditer(body):
+            i, depth, quote = m.end(), 1, None
+            while i < len(body) and depth:
+                ch = body[i]
+                if quote:
+                    if ch == "\\" and i + 1 < len(body):
+                        i += 2
+                        continue
+                    if ch == quote:
+                        quote = None
+                elif ch in "\"'":
+                    quote = ch
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                i += 1
+            if depth:
+                continue
+            args = _split_top_args(body[m.end():i - 1])
+            if args:
+                out.append(args[0])
+        return out
+
+    for f in functions:
+        name = f.get("name") or ""
+        if name in callees:
+            continue
+        body = f.get("body") or ""
+        first_args = _call_first_args(body)
+        if not first_args:
+            continue
+        bases: list[str] = []
+        for arg in first_args:
+            m = re.search(r"&\s*(local_[0-9a-fA-F]+)\b", arg)
+            if m:
+                bases.append(m.group(1))
+        bases = sorted(set(bases))
+        if not bases:
+            continue
+        if len(bases) > 1:
+            stats["skipped"].append({"function": name, "why": "multiple_frame_bases",
+                                     "bases": bases})
+            continue
+        base = bases[0]
+        bm = re.match(r"local_([0-9a-fA-F]+)$", base)
+        if not bm:
+            continue
+        off_base = int(bm.group(1), 16)
+        lines = body.splitlines(keepends=True)
+        decls: dict[str, dict] = {}
+        decl_line: dict[str, int] = {}
+        parse_failed = False
+        for idx, ln in enumerate(lines):
+            raw = ln.rstrip("\r\n")
+            dm = decl_re.match(raw)
+            if not dm:
+                continue
+            vname = dm.group("name")
+            if vname in decls:
+                parse_failed = True
+                break
+            is_ptr = bool(dm.group("ptr")) or "*" in dm.group("type")
+            arr = dm.group("arr")
+            size = None if (is_ptr or arr) else _scalar_size(dm.group("type"))
+            decls[vname] = {"line": idx, "type": dm.group("type").strip(),
+                            "ptr": is_ptr, "arr": arr, "size": size,
+                            "indent": dm.group(1)}
+            decl_line[vname] = idx
+        if parse_failed or base not in decls:
+            stats["skipped"].append({"function": name, "why": f"base_not_declared:{base}"})
+            continue
+        # 帧范围内局部: 位置 p = off_base - 变量后缀; 占 [p, p+size)
+        mapping: dict[str, dict] = {}
+        used: dict[int, str] = {}
+        bad_why = None
+        for vname, d in decls.items():
+            vm = re.match(r"local_([0-9a-fA-F]+)$", vname)
+            if not vm:
+                continue
+            p = off_base - int(vm.group(1), 16)
+            if d["size"] is None:
+                if 0 <= p < frame_bytes:
+                    bad_why = f"unknown_size_in_frame:{vname}"
+                    break
+                continue
+            if p + d["size"] <= 0 or p >= frame_bytes:
+                continue                      # 帧外的相邻局部, 保持原样
+            if p < 0 or p + d["size"] > frame_bytes:
+                bad_why = f"frame_boundary_overlap:{vname}"
+                break
+            for q in range(p, p + d["size"]):
+                if q in used:
+                    bad_why = f"frame_slot_collision:{used[q]}:{vname}"
+                    break
+                used[q] = vname
+            if bad_why:
+                break
+            mapping[vname] = {"pos": p, "size": d["size"], "type": d["type"]}
+        if bad_why:
+            stats["skipped"].append({"function": name, "why": bad_why})
+            continue
+        if len(mapping) < 2:
+            stats["skipped"].append({"function": name, "why": "no_frame_fields"})
+            continue
+        arr_name = "frame"
+        while re.search(r"\b" + arr_name + r"\b", body):
+            arr_name += "_0"
+        nbytes = max([frame_bytes] + [v["pos"] + v["size"] for v in mapping.values()])
+        first_line = min(decls[v]["line"] for v in mapping)
+        new_lines: list[str | None] = list(lines)
+        for vname in mapping:
+            idx = decls[vname]["line"]
+            if idx == first_line:
+                new_lines[idx] = (decls[vname]["indent"] + f"undefined1 {arr_name}[{nbytes}] = {{0}};"
+                                  + ("\n" if lines[idx].endswith("\n") else ""))
+            else:
+                new_lines[idx] = None
+        body = "".join(ln for ln in new_lines if ln is not None)
+        # 先替换取地址, 再替换值读写 (长名优先避免前缀误伤, 用 \b 边界)
+        for vname in sorted(mapping, key=len, reverse=True):
+            info = mapping[vname]
+            p, sz, typ = info["pos"], info["size"], info["type"]
+            addr_expr = f"&{arr_name}[{p}]"
+            val_expr = (f"{arr_name}[{p}]" if sz == 1
+                        else f"(*( {typ} *)(&{arr_name}[{p}]))")
+            # 先处理 &name, 再处理裸 name
+            body = re.sub(r"&\s*\b" + re.escape(vname) + r"\b",
+                          f"({typ} *)(&{arr_name}[{p}])", body)
+            body = re.sub(r"\b" + re.escape(vname) + r"\b", val_expr, body)
+        f["body"] = body
+        stats["rewritten"].append({
+            "function": name, "base": base, "frame_bytes": nbytes,
+            "fields": {k: v["pos"] for k, v in sorted(mapping.items(),
+                                                       key=lambda kv: kv[1]["pos"])}})
+    return stats
+
+
 def real_int21_decls(svc: dict) -> str:
     decls = [f"extern long dos_int21_{a:02x}();" for a in svc.get("ah_values") or []]
     decls.append("extern long dos_int21_raw();")
@@ -2454,6 +2645,9 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
            if (real_int21 and shadow_mem) else None)
     int21_rewrite = rewrite_real_int21(functions, svc) if svc else None
     frame_rewrite = rewrite_frame_int21(functions) if svc else None
+    frame_layout = (apply_frame_layout(functions,
+                                       {w["function"] for w in frame_rewrite.get("wrapped") or []})
+                    if (frame_rewrite and hints.get("frame_layout", True)) else None)
     # P13/G28: 编译器指纹驱动的机器码证据恢复。只有识别出编译器且 ABI 已知
     # 时才启用; 证据不足的函数保持原样交给后续保守降级。不硬编码具体样本/函数。
     abi_decision = (export.get("compiler_fingerprint") or {}).get("abi_decision")
@@ -2744,6 +2938,7 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         "frame_functions": sorted(f["name"] for f in functions
                                   if re.search(r"&\s*local_[0-9a-fA-F]+", f.get("body") or "")),
         "frame_int21": frame_rewrite,
+        "frame_layout": frame_layout,
         "real_int21": ({"enabled": True, "stats": int21_rewrite,
                         "ah_values": svc.get("ah_values"),
                         "aliases": svc.get("aliases"),

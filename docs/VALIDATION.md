@@ -24,10 +24,12 @@ python tools/validate_all.py --json validation.json
 
 通过标准（与平台、CPU 架构无关）：
 
-- `pytest`：**189 passed, 11 subtests passed**（本地 Windows 11 ARM64 / Python 3.13 实测）
+- `pytest`：**197 passed, 11 subtests passed**（本地 Windows 11 ARM64 / Python 3.13 实测）
 - `smoke`：**9/9 passed**
 - `behavior`：`len=57`、`sha256=f0e90f3a771a…`、`exit=0`，与 `samples/oss/find/qas_evidence.json` 一致
 - 退出码 0 即整体 PASS
+- 全新克隆/无外部工具时的预期：`clrs.exe` 样本未入库时 2 条段布局测试自动跳过；
+  未安装 Open Watcom 时生成器仍产出 `recon.c`，仅 `compile_ok=false`（不抛异常）
 
 如果只想起草验证，`python tools/validate_all.py --skip-pytest` 可跳过 pytest（约 3 秒），
 只跑 smoke + behavior；也可单独跑 `python tools/smoke_all.py`。
@@ -47,7 +49,7 @@ Tier-0 不保证“反编译全链路通”，只保证**仓库骨架、样本�
 
 | 系统 / 硬件 | Python | 状态 |
 |---|---|---|
-| Windows 11 ARM64 | 3.13 | 本地实测通过（189 passed / 9-of-9 smoke / behavior 一致） |
+| Windows 11 ARM64 | 3.13 | 本地实测通过（197 passed / 9-of-9 smoke / behavior 一致） |
 | Windows x64 | 3.10 / 3.12 / 3.13 | GitHub Actions `tier0` 矩阵覆盖 |
 | Linux x64 | 3.10 / 3.12 / 3.13 | GitHub Actions `tier0` 矩阵覆盖 |
 | macOS（Intel / Apple Silicon） | 3.10 / 3.12 / 3.13 | GitHub Actions `tier0` 矩阵覆盖 |

@@ -18,7 +18,7 @@ cd dos-mz-ai-decompiler
 python --version                       # 需要 >= 3.10
 python -m pip install -r requirements.txt
 python tools/validate_all.py           # 一键：pytest + 9 样本冒烟 + FIND 行为基线 + 可选工具探测
-python -m pytest -q                    # 只跑单元/回归测试 (189 passed / 11 subtests)
+python -m pytest -q                    # 只跑单元/回归测试 (197 passed / 11 subtests)
 python tools/smoke_all.py              # 只跑 9 个入库 DOS exe 的 unicorn 冒烟
 ```
 

@@ -337,3 +337,35 @@
 - **下一步**：(1) 写“训练阶段源码对照差异清单”流程（P0），用源码确认帧布局规则；
   (2) 从机器码恢复帧内字节偏移并在生成器生成显式帧结构；(3) 让 ARL 支持少量组合/
   两阶段候选。
+
+## P13-G33 阶段评估（机器码寄存器帧布局恢复 + CI 真实失败收口）
+
+- **背景**：G32 把 find 第一处分歧钉到第 4 次 INT21（助手 `dos_frame_int21_` 读到帧 AX=0），
+  G30 已指出 `f_0ace` 原机器码在 `[bp-0xd]` 写 AH=2、`[bp-8]` 写字符、`lea ax,[bp-0xe]` 传帧基址，
+  但 Ghidra 拆成独立 `local_12/local_11/local_c`，wcc 把写入当死代码删除。
+- **机器码核对（capstone 反汇编原 exe `0x0ace`）**：
+  `sub sp,0xe; mov byte [bp-0xd],2; mov byte [bp-8],al; lea dx,[bp-0xe]; lea ax,[bp-0xe]; call 0x1976`。
+  Ghidra 局部名后缀保留帧内相对位置：字节位置 = 基址后缀(0x12) - 变量后缀
+  （local_12→0、local_11→1、local_c→6），与机器码 `bp-0xe`/`bp-0xd`/`bp-8` 逐字节吻合。
+- **程序能力（通用，非样本特例）**：新增 `apply_frame_layout(functions, frame_callees, frame_bytes=14)`：
+  只对调用了已识别 `dos_frame_int21` 助手的调用方，按后缀恢复帧内偏移，把帧局部改写成
+  连续 `undefined1 frame[14] = {0};`（标量读写→`frame[p]`，取地址→`(type *)(&frame[p])`）；
+  帧外相邻局部保持原样；未知大小/越界/多基址/槽位冲突一律保守跳过并记入 report `frame_layout`。
+  `build()` 默认启用（`hints.frame_layout=False` 可关），report 增 `frame_layout`。
+- **实测效果（find，dos_vm 同环境）**：
+  - 修复前：`f_0ace` 的 `local_11=2 / local_c=param_1` 被删，第 4 次 INT21 帧 AX=0 → AH=00，
+    输出 0 字节、4 次中断、均分 fitness 0.0983。
+  - 修复后：生成 `frame[1]=2; frame[6]=param_1; f_1976((undefined1*)&frame[0]);`，编译通过；
+    第 4 次 INT21 AH=02（正是帧里写的服务号），输出 247 字节（FreeDOS Find 横幅/用法），
+    均分 fitness **0.2734**（hit 0.2374 / miss 0.0691 / no_args 0.3936 / bad_switch 0.3936）。
+  - ARL 复跑（2 轮 × 10 候选，dos_vm）：`no_gradient`，baseline=best=0.2734；
+    第一处差异 `out diverges at byte 0 (45 vs 70); int21 diverges at step 3 (ah 63 vs 02; 54 vs 200 calls)`。
+    下一断点：原版第 4 次是 `f_29b6` 的 AH=63（启动期初始化），还原版先走了输出路径；
+    怀疑 `f_2792` 中 Ghidra 输出寄存器伪变量 `extraout_DX` 未恢复（启动初始化分支走错）。
+- **CI 真实失败收口**（GitHub Actions 在 Windows/Linux/macOS 全部红）：
+  1. 全新克隆缺未入库的 `clrs.exe` → `test_p12_seg_layout` 2 条失败：缺样本自动跳过；
+  2. 工作流增加失败摘要步骤，把失败用例名/烟雾问题写到公开 check-run annotation（无需登录读日志）；
+  3. 4 条 build 测试在无 Open Watcom 的 runner 上 `FileNotFoundError`：
+     `compile_cc/compile_c` 捕获缺工具，生成器仍产出 recon.c 并返回 `compile_ok=false`（Tier-0 fork 友好）。
+- **验证**：新增 `tests/test_p13_g33_frame_layout.py` 7 条（帧改写/多字节/跳过分支/缺 Watcom 降级）；
+  全量 `pytest` **197 passed / 11 subtests**；`validate_all.py --skip-pytest` PASS（smoke 9/9、behavior 一致）。

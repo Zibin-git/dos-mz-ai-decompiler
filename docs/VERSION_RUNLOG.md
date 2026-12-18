@@ -89,3 +89,13 @@
 | P13-G32d | edit 试跑（最新车间） | 重导出 Ghidra（Watcom high / 826 函数 / 1070 调用证据）；`seg_layout+main_entry+prune+drop_data_funcs` 构建 compile_ok / 4 分片 / 150 函数 / 17 桩 / 45 loose / stack_recovered=33 / new.exe 27,446B；行为：原版 int10 停住 9672 指令、序列 `4a 30 4a 63 4a 4a 38`，重建版 exit0 1438 指令、序列 `4a 30 35 25 25 4c`；第一处差异 `int21 step 2 (4a vs 35; 7 vs 6 calls)`；ARL 2×6：baseline 0.6357，`no_gradient`（unstub 单函数编译失败→0） | 新增 `configs/arl_scenarios_edit.json` 与 ARL CLI 结构参数；edit 与 find 一样卡在启动段语义恢复 |
 
 **大白话**：这轮给循环加了几种新的“修理动作”（补零实参调用、局部清零、保住寄存器帧写入、整程序裁剪/丢数据段假函数/入口跟随跳转），并把打分的尺子刻细了——不光看输出一不一样，还能说出“第一个不一样的字节在第几位、第几步中断开始分岔”。随后拿最新车间把 find 和 edit 都试跑了一遍：find 的第一次分岔点被钉死在第 3 步中断（该调 63h 却打成 0，发生在寄存器帧助手内，根子是帧内字节偏移没还原）；edit 也能编译运行，第一次分岔在第 2 步中断。两者目前都还是“没有梯度”，下一步得把“机器码帧布局”做成真正的修复动作。
+
+## P13-G33 检查点（机器码寄存器帧布局 + CI 失败收口）
+
+| 检查点 | 主题 | 运行/验证证据 | finding / 下一步 |
+|---|---|---|---|
+| P13-G33a | 寄存器帧显式字节布局 | capstone 反汇编 find `0x0ace` 核对 `bp-0xd/bp-8/bp-0xe`；`apply_frame_layout` 按 `local_XX` 后缀恢复偏移（base 0x12: local_12→0 / local_11→1 / local_c→6），生成 `undefined1 frame[14]={0}`；report 增 `frame_layout`；`tests/test_p13_g33_frame_layout.py` 7 条 | 帧内写入不再被 wcc 删除；未知大小/越界/多基址保守跳过 |
+| P13-G33b | find 修复前后双跑 | 修复前 0 字节 / 4 次 INT21（第4次 AH=00）/ fitness 0.0983；修复后第4次 AH=02、输出 247B、fitness 0.2734（hit 0.2374 / miss 0.0691 / no_args+bad_switch 0.3936）；ARL 2×10 仍 `no_gradient` baseline=best=0.2734 | 第一处差异变为 `int21 step 3 (ah 63 vs 02; 54 vs 200 calls)`；原版第4次是 f_29b6(AH=63) 启动初始化，疑似 f_2792 的 `extraout_DX` 输出寄存器未恢复；下一步做寄存器输出恢复/启动 init 顺序 |
+| P13-G33c | CI 全红收口 | 全新克隆缺 clrs → 2 条跳过；失败摘要写 check-run annotation；`compile_cc/compile_c` 缺 wcc 不抛异常、build 返回 compile_ok=false | 本地全量 197 passed / 11 subtests；validate_all --skip-pytest PASS；修复提交后待 3 OS CI 复验 |
+
+**大白话**：这一轮把上轮钉死的“帧里第几个字节”真的补上了：原来老程序往内存帧的固定位置塞了“服务号 2”和“字符”，翻译成 C 后被编译器当成没用的赋值删掉，所以调 DOS 时读到 0。现在按机器码里的相对位置改成一个连续的小数组，编译器不敢再删。find 从“一个字节都不输出”变成能打印横幅和用法说明，得分从 0.098 升到 0.273。下一次分岔也看清了：原版启动时先调了个 63h 的初始化，还原版漏了它，接下来去补这种“函数输出寄存器”的恢复。另外把 GitHub CI 为啥全红也查清修好了：一是全新仓库缺本地样本，二是有几处测试假设机器上装了 Watcom 编译器；现在没装工具也能跑完验证。
