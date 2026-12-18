@@ -99,3 +99,19 @@
 | P13-G33c | CI 全红收口 | 全新克隆缺 clrs → 2 条跳过；失败摘要写 check-run annotation；`compile_cc/compile_c` 缺 wcc 不抛异常、build 返回 compile_ok=false | 本地全量 197 passed / 11 subtests；validate_all --skip-pytest PASS；修复提交后待 3 OS CI 复验 |
 
 **大白话**：这一轮把上轮钉死的“帧里第几个字节”真的补上了：原来老程序往内存帧的固定位置塞了“服务号 2”和“字符”，翻译成 C 后被编译器当成没用的赋值删掉，所以调 DOS 时读到 0。现在按机器码里的相对位置改成一个连续的小数组，编译器不敢再删。find 从“一个字节都不输出”变成能打印横幅和用法说明，得分从 0.098 升到 0.273。下一次分岔也看清了：原版启动时先调了个 63h 的初始化，还原版漏了它，接下来去补这种“函数输出寄存器”的恢复。另外把 GitHub CI 为啥全红也查清修好了：一是全新仓库缺本地样本，二是有几处测试假设机器上装了 Watcom 编译器；现在没装工具也能跑完验证。
+
+## P13-G34/G36 检查点（机器码实参恢复 + 尾调用 + 寄存器输入提升，未达 parity）
+
+| 检查点 | 主题 | 运行/验证证据 | finding / 下一步 |
+|---|---|---|---|
+| P13-G34a | extraout 寄存器绑定 | `bind_extraout_regs` 绑定 18 处 / 提升 1 个形参 / 2 处记 unknown；find 第 4 次 INT21 恢复 63h | `f_2919` 的 `extraout_DX` 仍不可判定（self/0） |
+| P13-G34b | INT21 实参恢复 | `rewrite_int21_args` 恢复 28 处；AX 低字节强转修复 wcc E1079；`f_1c8a` 的 3d 调用正确传入 `param_1` 文件名指针 | `f_0f22` 因 0 形参无法表达槽参数，交给 G36 |
+| P13-G36a | 寄存器输入提升 | `promote_register_inputs` 提升 9 个函数；必须早于 `trim_extra_args`；report 增 `register_inputs` | `f_0f22` 的 3b 调用生成 `dos_int21_3b((mach_in_1&0xff),mach_in_1)` |
+| P13-G36b | 尾调用站点 | `ImageFlow.known_entries` + `tails`；`fill_args_from_machine` 用尾调用站点补参；loose 6→3 | `f_0bcb`/`f_1de3`/`f_2258` 仍 loose |
+| P13-G36c | find 双跑 | hit 0.0301 / miss 0.0302（baseline 0.0299/0.0301）；no_args/bad_switch 0.006 无回归；compile_ok / stubbed=[]；202 passed | 第一处分歧 `out byte 17 (68 vs 63); int21 step 14 (ah 44 vs 40)`；`?s` 根因是 `f_0bcb` 栈参数丢失 |
+
+**大白话**：这轮又给车间加了两只手：一是把“调用之后留在寄存器里的值”按机器码绑回 C 变量（find 启动时的 63h 初始化因此回来了）；
+二是把“明明传了参数却被写成 `void` 的函数”按调用点证据恢复成形参，还认出了函数末尾的“尾跳”其实是一次调用。
+尺子上的第一处分歧往前推到了第 14 步中断，输出从横幅走到了 `---------------- ?s`。剩下的 `?s` 不是瞎猜：
+老程序有个函数用的是**栈上参数**，而 Ghidra 把那次调用漏记了，我们的生成器就按空参调用发出去，格式解析因此拿不到字符串。
+下一轮要让车间也能看见“switch 跳转表里藏着的 CALL 和它压栈的参数”。得分只涨了一点点（0.0299→0.0301），没有假称已对齐。

@@ -369,3 +369,28 @@
      `compile_cc/compile_c` 捕获缺工具，生成器仍产出 recon.c 并返回 `compile_ok=false`（Tier-0 fork 友好）。
 - **验证**：新增 `tests/test_p13_g33_frame_layout.py` 7 条（帧改写/多字节/跳过分支/缺 Watcom 降级）；
   全量 `pytest` **197 passed / 11 subtests**；`validate_all.py --skip-pytest` PASS（smoke 9/9、behavior 一致）。
+
+## P13-G34/G36 阶段评估（extraout 寄存器 + 机器码实参 + 尾调用）
+
+- **问题链**：G33 后 find 第一处分歧从「第 4 次 INT21 收到 63h」变成「第 14 次 INT21 原版 44h、还原版 40h」，
+  输出停在 `---------------- ?s`。沿 INT21 序列往前追，第 13 次 `3d` 打开文件时还原版 `DX=0`（文件名指针丢失），
+  再往前第 12 次 `3b` 的 `AL/DX` 也是残留值。
+- **通用修复（全部基于机器码证据，不针对样本地址）**：
+  1. `bind_extraout_regs()`：`extraout_DX/DL/DH/_00` 按「首次出现前的调用点」寄存器值绑定为常量/形参/字节拼装；
+     槽位不足时提升形参；推不出则自赋值并记入 `report.extraout_binding.unknown`。find 中 `f_2792` 绑定为 0，
+     第 4 次 INT21 恢复成 63h。
+  2. `rewrite_int21_args()`：对每个 `dos_int21_XX()` 空参调用，用 ImageFlow 求 INT21 站点 AX/DX/BX/CX 并补
+     watcall 4 槽实参（AX 只取低字节，避免 wcc E1079）；find 恢复 28 处。
+  3. `promote_register_inputs()`（G36）：原型写 `void` 但所有调用点一致传 N 个实参时提升 N 个寄存器入参槽，
+     且必须在 `trim_extra_args` 之前跑，否则真实实参会被当「多余」删掉。find 提升 9 个函数（含 `f_0f22`）。
+  4. ImageFlow 记录尾调用站点：函数末尾 `jmp <已知函数入口>` 视为调用站点保留寄存器；`fill_args_from_machine`
+     在没有 CALL 证据时用尾调用站点补参。find 的 loose 由 6 降到 3。
+- **实测（find，dos_vm 同环境）**：baseline 0.0299 → G36 0.0301(hit)/0.0302(miss)，
+  `no_args`/`bad_switch` 均 0.006（无回归）；`compile_ok=true`、`stubbed=[]`；
+  第一处分歧仍是 `out byte 17 (68 vs 63); int21 step 14 (ah 44 vs 40)`。
+- **仍未闭合**：`---------------- ?s` 来自 `f_0bcb`——该函数原型被 Ghidra 标 `__regcall`，但机器码
+  `mov ax,[bp+8]; mov dx,[bp+0xa]` 实读**栈参数**；调用点 `0xce9` 有 4 次 push，而 Ghidra `calls` 证据漏记该站点，
+  生成器仍输出 `f_0bcb()`，栈参数全丢。需要把「间接跳转 switch 内的 CALL + push 栈参数」纳入机器码证据，
+  属于下一轮工作。`pad_zero_calls` 给这些站点补 0 会让还原版 13 步后进入输出循环（fitness 反而降到 0.0722 且输出 0 字节），
+  不能当修法。
+- **验证**：新增 `tests/test_p13_g34_g36_machine_args.py` 5 条；全量 `pytest` 202 passed / 11 subtests。

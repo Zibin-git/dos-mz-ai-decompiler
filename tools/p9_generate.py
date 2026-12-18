@@ -1166,6 +1166,623 @@ FLAG_BITS = {"in_CF": 0, "in_PF": 2, "in_AF": 4, "in_ZF": 6, "in_SF": 7, "in_OF"
 FLAG_DECL_RE = r"^\s*(?:bool|byte|undefined1|char)\s+%s\s*;\s*$"
 
 
+# ---------------------------------------------------------------- G34 extraout 寄存器输出恢复
+# Ghidra 伪代码里的 `extraout_DX`/`extraout_DL` 是「调用返回后仍留在该寄存器里的
+# 值」的伪变量, 生成 C 后变成未初始化局部 -> 随机分支 (find: f_2792 因此跳过
+# INT21 AH=63h 启动初始化). 机器码证据 (machine_flow.ImageFlow):
+#   - 被调函数保留该寄存器 (push/pop 或未写) => 它等于调用点前寄存器的值;
+#   - 用抽象解释求出该值是常量 / 函数入口 ABI 槽参数 (AX,DX,BX,CX) / 未知;
+#   - 槽参数超出已声明形参 (Ghidra 漏标寄存器形参, 如 f_1b24 读 DL) => 提升形参;
+#   - 推不出时 (循环变量等): `v = extraout_R;` 视为自赋值用 v 替换, 否则 0.
+# 纯机器码证据, 不针对样本/地址.
+_EXTRAOUT_DECL_RE = re.compile(
+    r"^\s*(?:unsigned\s+|signed\s+)?[A-Za-z_]\w*\s*\**\s*(extraout_[A-Za-z0-9_]+)\s*;\s*$")
+_C_KEYWORDS = {"if", "for", "while", "switch", "return", "sizeof", "else", "do",
+               "goto", "case", "break", "continue"}
+
+
+def _extraout_parent(name: str) -> tuple[str, str] | None:
+    """extraout_DX / extraout_DL / extraout_DX_00 -> (父寄存器, 字节部分)."""
+    base = name.split("_", 1)[1] if "_" in name else ""
+    base = base.split("_")[0].upper()
+    m = re.fullmatch(r"(A|B|C|D)([XLH])|(SI|DI)", base)
+    if m:
+        if m.group(3):
+            return m.group(3), "w"
+        parent = m.group(1) + "X"
+        part = {"X": "w", "L": "l", "H": "h"}[m.group(2)]
+        return parent, part
+    return None
+
+
+def _fmt_imm16(v: int) -> str:
+    """16 位常量字面量 (高半区用有符号写法, 与原 `== -1` 比较一致)."""
+    if v >= 0x8000:
+        return str(v - 0x10000)
+    return f"0x{v:x}" if v > 9 else str(v)
+
+
+def _scan_body_calls(body: str, known: set[str]) -> list[dict]:
+    """按源码顺序收集 body 里对已知函数/dos_int21 的调用 (start=名, end=')')."""
+    out = []
+    i, n = 0, len(body)
+    pat = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+    while i < n:
+        m = pat.search(body, i)
+        if not m:
+            break
+        name = m.group(1)
+        if name in _C_KEYWORDS or name not in known:
+            i = m.end()
+            continue
+        j, depth, quote = m.end(), 1, None
+        while j < n and depth:
+            ch = body[j]
+            if quote:
+                if ch == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if ch == quote:
+                    quote = None
+            elif ch in "\"'":
+                quote = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            j += 1
+        if depth != 0:
+            break
+        out.append({"name": name, "start": m.start(), "end": j})
+        i = j
+    return out
+
+
+def bind_extraout_regs(functions: list[dict], export: dict,
+                       orig_exe: str | None = None) -> dict:
+    """G34: 用机器码寄存器数据流绑定 extraout_* 伪变量 (返回统计/审计信息)."""
+    res = {"enabled": False, "bound": 0, "promoted_params": {},
+           "unknown": [], "bindings": {}}
+    if not orig_exe or not Path(orig_exe).exists():
+        res["gap"] = "no orig_exe"
+        return res
+    try:
+        from machine_flow import ImageFlow, UNK
+    except Exception as e:                                    # pragma: no cover
+        res["gap"] = f"import machine_flow: {type(e).__name__}: {e}"
+        return res
+    load_base = int(str((export.get("program") or {}).get("load_base", "0x10000")), 16)
+    off2sym: dict[int, str] = {}
+    for ef in export.get("functions", []):
+        try:
+            off = int(str(ef.get("entry", "0x0")), 16) - load_base
+        except ValueError:
+            continue
+        nm = ("f_" + ef["name"].split("_")[-1]
+              if ef["name"].startswith("FUN_") else ef["name"])
+        off2sym[off] = nm
+    known = {f["name"] for f in functions}
+    for f in functions:
+        known |= set(re.findall(r"\bdos_int21_[A-Za-z0-9_]+\b", f.get("body") or ""))
+    fl = ImageFlow(orig_exe)
+    for f in functions:
+        body = f.get("body") or ""
+        if "extraout_" not in body:
+            continue
+        try:
+            entry_off = int(str(f.get("entry") or "0x0"), 16) - load_base
+        except ValueError:
+            entry_off = -1
+        if entry_off < 0 or entry_off >= len(fl.img):
+            # 用 export 函数表按 orig 名兜底
+            entry_off = next((o for o, s in off2sym.items() if s == f["name"]), -1)
+        if entry_off < 0:
+            res["unknown"].append({"func": f["name"], "why": "no entry offset"})
+            continue
+        # 源码调用序列 ↔ 机器码 calls / int21 序列对齐.
+        # C 伪代码分支布局顺序与机器码线性地址顺序可能不同 (if/else 重排),
+        # 所以按「同名被调函数的出现次序」匹配, 不按全局顺序指针.
+        body_calls = _scan_body_calls(body, known)
+        by_name_mcalls: dict[str, list[int]] = {}
+        for c in f.get("calls") or []:
+            try:
+                at = int(str(c.get("at", "0x0")), 16) - load_base
+            except ValueError:
+                continue
+            tgt = None
+            nums = re.findall(r"[0-9a-fA-F]+", str(c.get("target", "")))
+            if nums:
+                try:
+                    raw_t = int(nums[-1], 16)
+                    toff = raw_t - load_base if raw_t > 0xFFFF else (raw_t & 0xFFFF)
+                    tgt = off2sym.get(toff)
+                except ValueError:
+                    pass
+            if tgt:
+                by_name_mcalls.setdefault(tgt, []).append(at)
+        used: dict[str, int] = {}
+        i21 = 0
+        for bc in body_calls:
+            if bc["name"].startswith("dos_int21_"):
+                bc["site"] = ("int21", i21)
+                i21 += 1
+                continue
+            lst = by_name_mcalls.get(bc["name"]) or []
+            k = used.get(bc["name"], 0)
+            if k < len(lst):
+                bc["site"] = ("call", lst[k])
+                used[bc["name"]] = k + 1
+            else:
+                bc["site"] = None
+        # 收集 extraout 标识符出现位置 (排除声明行), 按变量名分组:
+        # 同一 extraout_DX 的所有引用是同一值 -> 由该变量第一次出现之前的调用定值.
+        decl_spans = []
+        for dm in re.finditer(r"(?m)^.*$", body):
+            ln = dm.group(0)
+            if _EXTRAOUT_DECL_RE.match(ln):
+                decl_spans.append((dm.start(), dm.end()))
+        occ_by_var: dict[str, list[tuple[int, int]]] = {}
+        for m in re.finditer(r"\b(extraout_[A-Za-z0-9_]+)\b", body):
+            if any(a <= m.start() < b for a, b in decl_spans):
+                continue
+            occ_by_var.setdefault(m.group(1), []).append((m.start(), m.end()))
+        if not occ_by_var:
+            continue
+        # 形参名列表 (ABI 槽序: AX, DX, BX, CX)
+        params = split_params(f.get("params", ""))
+        pnames = []
+        for p in params:
+            mm = re.search(r"([A-Za-z_]\w*)\s*(?:\[\s*\])?\s*$", p.strip())
+            pnames.append(mm.group(1) if mm else f"param_{len(pnames) + 1}")
+        edits: list[tuple[int, int, str]] = []
+        fb = res["bindings"].setdefault(f["name"], [])
+        for var, spans in occ_by_var.items():
+            first_s = min(s for s, _ in spans)
+            parent_part = _extraout_parent(var)
+            if parent_part is None:
+                res["unknown"].append({"func": f["name"], "var": var, "why": "bad reg"})
+                continue
+            parent, part = parent_part
+            prev = None
+            for bc in body_calls:
+                if bc["end"] <= first_s and bc.get("site"):
+                    if prev is None or bc["end"] >= prev["end"]:
+                        prev = bc
+            regs = None
+            if prev is not None:
+                kind, arg = prev["site"]
+                try:
+                    if kind == "call":
+                        regs = fl.regs_at_call(entry_off, arg)
+                    else:
+                        regs = fl.regs_at_int21(entry_off, arg)
+                except Exception:                            # noqa: BLE001
+                    regs = None
+            val = regs.get(parent, UNK) if regs else UNK
+            if part != "w" and val[0] == "c":
+                val = ("c", (val[1] & 0xFF) if part == "l" else ((val[1] >> 8) & 0xFF))
+            expr = None
+            if val[0] == "c":
+                expr = _fmt_imm16(val[1])
+            elif val[0] == "s":
+                k, vpart = val[1], val[2]
+                if k < len(pnames):
+                    expr = pnames[k]
+                else:
+                    # 提升漏标的寄存器形参
+                    newname = f"param_{len(pnames) + 1}"
+                    ctype = "undefined1" if part != "w" else "undefined2"
+                    params.append(f"{ctype} {newname}")
+                    pnames.append(newname)
+                    f["params"] = ",".join(params)
+                    res["promoted_params"].setdefault(f["name"], []).append(
+                        {"slot": k, "reg": parent, "name": newname, "ctype": ctype})
+                    expr = newname
+            known_expr = expr
+            for s, e in spans:
+                e_use = known_expr
+                if e_use is None:
+                    # 推不出: `v = extraout_R;` / `v = extraout_R + k;` 视为自赋值
+                    ls = body.rfind("\n", 0, s) + 1
+                    le = body.find("\n", s)
+                    le = len(body) if le == -1 else le
+                    line = body[ls:le]
+                    lm = re.match(r"^\s*([A-Za-z_]\w*)\s*=\s*" + re.escape(var)
+                                  + r"\s*(?:[+\-].*)?;\s*$", line)
+                    if lm:
+                        e_use = lm.group(1)
+                        res["unknown"].append({"func": f["name"], "var": var,
+                                               "call": prev["name"] if prev else None,
+                                               "fallback": f"self:{e_use}"})
+                    else:
+                        e_use = "0"
+                        res["unknown"].append({"func": f["name"], "var": var,
+                                               "call": prev["name"] if prev else None,
+                                               "fallback": "0"})
+                edits.append((s, e, e_use))
+            fb.append({"var": var, "call": prev["name"] if prev else None,
+                       "reg": parent, "value": list(val),
+                       "expr": known_expr if known_expr is not None else "self/0"})
+        for s, e, expr in sorted(edits, reverse=True):
+            body = body[:s] + expr + body[e:]
+            res["bound"] += 1
+        f["body"] = body
+        res["enabled"] = True
+    return res
+
+
+def _val_cexpr(val, pnames: list[str]) -> str | None:
+    """抽象寄存器值 -> C 表达式 (调用者视角: 槽 k 对应 pnames[k])."""
+    if val is None:
+        return None
+    if val[0] == "c":
+        return _fmt_imm16(val[1])
+    if val[0] == "s":
+        k, part = val[1], val[2]
+        if k >= len(pnames):
+            return None
+        pn = pnames[k]
+        if part == "w":
+            return pn
+        if part == "l":
+            return f"((unsigned short)({pn}) & 0xff)"
+        if part == "h":
+            return f"(((unsigned short)({pn}) >> 8) & 0xff)"
+        return None
+    if val[0] == "b":
+        lo = _val_cexpr(val[1], pnames)
+        hi = _val_cexpr(val[2], pnames)
+        if lo is None or hi is None:
+            return None
+        return f"((({hi}) << 8) | ({lo}))"
+    return None
+
+
+def _reg_low_cexpr(val, pnames: list[str]) -> str | None:
+    """取 16 位寄存器值的低字节表达式 (AX 用: thunk 自己设 AH, 只需 AL)."""
+    if val is None:
+        return None
+    if val[0] == "c":
+        return _fmt_imm16(val[1] & 0xFF)
+    if val[0] == "b":
+        return _val_cexpr(val[1], pnames)
+    if val[0] == "s":
+        k, part = val[1], val[2]
+        if k >= len(pnames):
+            return None
+        if part == "l":
+            return _val_cexpr(val, pnames)
+        if part == "w":
+            return f"((unsigned short)({pnames[k]}) & 0xff)"
+        return None
+    return None
+
+
+def _int21_ah(val) -> int | None:
+    if val is None:
+        return None
+    if val[0] == "c":
+        return (val[1] >> 8) & 0xFF
+    if val[0] == "b":
+        hi = val[2]
+        if hi[0] == "c":
+            return hi[1] & 0xFF
+    return None
+
+
+def rewrite_int21_args(functions: list[dict], export: dict,
+                       orig_exe: str | None = None) -> dict:
+    """G34: 用机器码数据流给 asm INT21 thunk 直调补回寄存器实参.
+
+    `dos_int21_XX()` 由改写器生成时丢了参数; 但机器码在 INT 21h 站点前
+    AX/DX/BX/CX 的值可由 ImageFlow 抽象解释求出 (常量 / 函数入口 ABI 槽参数 /
+    字节拼装). 按 watcall 槽序 (AX,DX,BX,CX) 把它们作为 C 实参传给 thunk:
+    wcc 会用对应寄存器装载实参, thunk 再设 AH 并 int 21h. AX 只取低字节
+    (AL: 子功能/模式; AH 由 thunk 设定). 推不出的槽保守传 0, 全推不出则保持
+    原样. 纯机器码证据, 不针对样本/地址.
+    """
+    res = {"enabled": False, "functions": 0, "calls": 0, "bindings": []}
+    if not orig_exe or not Path(orig_exe).exists():
+        res["gap"] = "no orig_exe"
+        return res
+    if not any("dos_int21_" in (f.get("body") or "") for f in functions):
+        return res
+    try:
+        from machine_flow import ImageFlow
+    except Exception as e:                                    # pragma: no cover
+        res["gap"] = f"import machine_flow: {type(e).__name__}: {e}"
+        return res
+    load_base = int(str((export.get("program") or {}).get("load_base", "0x10000")), 16)
+    orig_info: dict[str, tuple[int, int]] = {}
+    for ef in export.get("functions", []):
+        try:
+            off = int(str(ef.get("entry", "0x0")), 16) - load_base
+            sz = int(ef.get("size") or 0)
+        except ValueError:
+            continue
+        orig_info[ef["name"]] = (off, sz)
+    fl = ImageFlow(orig_exe)
+    for f in functions:
+        body = f.get("body") or ""
+        if "dos_int21_" not in body:
+            continue
+        oi = orig_info.get(f.get("orig") or "")
+        if oi is None and f.get("entry"):
+            try:
+                oi = (int(f["entry"], 16) - load_base, 0x400)
+            except ValueError:
+                oi = None
+        if oi is None:
+            continue
+        entry_off, size = oi
+        try:
+            r = fl.analyze(entry_off)
+        except Exception:                                    # noqa: BLE001
+            continue
+        hi = entry_off + size if size else len(fl.img)
+        sites = [(a, rg) for a, rg in r["int21"] if entry_off <= a < hi]
+        if not sites:
+            continue
+        # 形参名按 ABI 槽序: AX, DX, BX, CX
+        params = split_params(f.get("params", ""))
+        pnames = []
+        for p in params:
+            mm = re.search(r"([A-Za-z_]\w*)\s*(?:\[\s*\])?\s*$", p.strip())
+            pnames.append(mm.group(1) if mm else f"param_{len(pnames) + 1}")
+        toks = set(re.findall(r"\bdos_int21_[A-Za-z0-9_]+\b", body))
+        calls = [c for c in _scan_body_calls(body, toks)
+                 if c["name"].startswith("dos_int21_")]
+        used: set[int] = set()
+        edits: list[tuple[int, int, str]] = []
+        fchanged = False
+        for bc in calls:
+            name = bc["name"]
+            ah = None
+            if name.startswith("dos_int21_") and name != "dos_int21_raw":
+                try:
+                    ah = int(name.rsplit("_", 1)[1], 16)
+                except ValueError:
+                    ah = None
+            pick = None
+            if ah is not None:
+                for idx, (a, rg) in enumerate(sites):
+                    if idx in used:
+                        continue
+                    if _int21_ah(rg.get("AX")) == ah:
+                        pick = idx
+                        break
+            if pick is None:
+                pick = next((i for i in range(len(sites)) if i not in used), None)
+            if pick is None:
+                continue
+            used.add(pick)
+            rg = sites[pick][1]
+            exprs = [
+                _reg_low_cexpr(rg.get("AX"), pnames),
+                _val_cexpr(rg.get("DX"), pnames),
+                _val_cexpr(rg.get("BX"), pnames),
+                _val_cexpr(rg.get("CX"), pnames),
+            ]
+            # 去掉尾部推不出的槽 (不传给 thunk, 保留原有寄存器内容)
+            while exprs and exprs[-1] is None:
+                exprs.pop()
+            if not any(e is not None for e in exprs):
+                continue
+            args = [e if e is not None else "0" for e in exprs]
+            # 定位调用括号 (当前应为空参)
+            lp = body.find("(", bc["start"])
+            rp = lp + 1
+            while rp < len(body) and body[rp].isspace():
+                rp += 1
+            if rp >= len(body) or body[rp] != ")":
+                continue                                  # 已有参数, 不覆盖
+            edits.append((lp + 1, lp + 1, ",".join(args)))
+            res["bindings"].append({"func": f["name"], "ah": ah,
+                                    "site": sites[pick][0], "args": args})
+            fchanged = True
+        if not fchanged:
+            continue
+        for s, e, text in sorted(edits, reverse=True):
+            body = body[:s] + text + body[e:]
+        f["body"] = body
+        res["functions"] += 1
+        res["calls"] += len(edits)
+        res["enabled"] = True
+    return res
+
+
+_ABI_SLOT_REGS = ("AX", "DX", "BX", "CX")
+
+
+def promote_register_inputs(functions: list[dict]) -> dict:
+    """G36: 被调函数声明 0 形参, 但所有调用点都传了 N 个实参 -> 提升形参.
+
+    Ghidra 对 `__regcall` 的小函数常把入参寄存器当成全局寄存器值, 原型写成
+    `void f(void)`, 而调用点仍写出 `f(local_xx)`. 生成的 C 保留旧式 `long f();`
+    声明后, 调用者设置了 AX/DX 却被 callee 当成无关寄存器: INT21 thunk 读到的
+    是上一条指令的残留值 (find 的 f_0f22 就是 INT21 3b 路径全错). 这里只按
+    「所有调用点一致地传 N 个实参」这一证据提升形参, 让 wcc 按 ABI 把 N 个槽
+    装进 AX/DX/BX/CX. 参数名避开已有局部变量, 不改变函数体语义.
+    """
+    res: dict = {"enabled": False, "promoted": []}
+    known = {f["name"] for f in functions}
+    counts: dict[str, list[int]] = {}
+    for f in functions:
+        for name, args in collect_call_args(f.get("body") or "").items():
+            if name in known:
+                counts.setdefault(name, []).extend(args)
+    local_names = {}
+    for f in functions:
+        names = set(re.findall(r"\b[A-Za-z_]\w*\b", f.get("body") or ""))
+        local_names[f["name"]] = names
+    for f in functions:
+        if split_params(f.get("params", "")):
+            continue
+        cs = counts.get(f["name"]) or []
+        if not cs or any(c != cs[0] for c in cs):
+            continue
+        n = cs[0]
+        if not 1 <= n <= len(_ABI_SLOT_REGS):
+            continue
+        used = local_names[f["name"]]
+        decls = []
+        for k in range(n):
+            nm = f"mach_in_{k + 1}"
+            while nm in used:
+                nm += "_"
+            decls.append(f"undefined2 {nm}")
+            used.add(nm)
+        f["params"] = ",".join(decls)
+        res["promoted"].append({"func": f["name"], "n": n})
+        res["enabled"] = True
+    return res
+
+
+def fill_args_from_machine(functions: list[dict], export: dict,
+                           orig_exe: str | None = None) -> dict:
+    """G34: 调用点缺实参时, 用机器码寄存器数据流求出真实实参并补上.
+
+    Ghidra 常把寄存器传参折叠成 0 实参调用 (如 f_1c8a(...) 丢了文件名指针);
+    pad_missing_args 一律补 0 会把指针/句柄清零. 这里用 ImageFlow 在调用点求
+    每个缺失槽 (按 watcall 槽序 AX,DX,BX,CX) 的抽象值并映射为 C 表达式
+    (常量 / 调用者形参 / 字节拼装); 求不出的槽仍返回 None 交给后续补 0.
+    纯机器码证据, 不针对样本/地址.
+    """
+    res = {"enabled": False, "filled": 0, "unknown_slots": 0, "bindings": []}
+    if not orig_exe or not Path(orig_exe).exists():
+        res["gap"] = "no orig_exe"
+        return res
+    try:
+        from machine_flow import ImageFlow, UNK
+    except Exception as e:                                    # pragma: no cover
+        res["gap"] = f"import machine_flow: {type(e).__name__}: {e}"
+        return res
+    load_base = int(str((export.get("program") or {}).get("load_base", "0x10000")), 16)
+    off2sym: dict[int, str] = {}
+    for ef in export.get("functions", []):
+        try:
+            off = int(str(ef.get("entry", "0x0")), 16) - load_base
+        except ValueError:
+            continue
+        nm = ("f_" + ef["name"].split("_")[-1]
+              if ef["name"].startswith("FUN_") else ef["name"])
+        off2sym[off] = nm
+    known = {f["name"] for f in functions}
+    for f in functions:
+        known |= set(re.findall(r"\bdos_int21_[A-Za-z0-9_]+\b", f.get("body") or ""))
+    by_name = {f["name"]: f for f in functions}
+    fl = ImageFlow(orig_exe, known_entries=set(off2sym))
+    for f in functions:
+        body = f.get("body") or ""
+        if not body:
+            continue
+        try:
+            entry_off = int(str(f.get("entry") or "0x0"), 16) - load_base
+        except ValueError:
+            continue
+        if entry_off < 0 or entry_off >= len(fl.img):
+            continue
+        body_calls = _scan_body_calls(body, known)
+        by_name_mcalls: dict[str, list[int]] = {}
+        for c in f.get("calls") or []:
+            try:
+                at = int(str(c.get("at", "0x0")), 16) - load_base
+            except ValueError:
+                continue
+            nums = re.findall(r"[0-9a-fA-F]+", str(c.get("target", "")))
+            if not nums:
+                continue
+            try:
+                raw_t = int(nums[-1], 16)
+                toff = raw_t - load_base if raw_t > 0xFFFF else (raw_t & 0xFFFF)
+            except ValueError:
+                continue
+            tgt = off2sym.get(toff)
+            if tgt:
+                by_name_mcalls.setdefault(tgt, []).append(at)
+        # 尾调用 (函数末尾 `jmp <另一入口>`) 没有 CALL 记录, 但寄存器仍是实参.
+        tail_by_name: dict[str, list[int]] = {}
+        try:
+            for a, target in (fl.analyze(entry_off).get("tails") or {}).items():
+                tgt = off2sym.get(target)
+                if tgt:
+                    tail_by_name.setdefault(tgt, []).append(a)
+        except Exception:                                        # noqa: BLE001
+            pass
+        used: dict[str, int] = {}
+        tail_used: dict[str, int] = {}
+        params = split_params(f.get("params", ""))
+        pnames = []
+        for p in params:
+            mm = re.search(r"([A-Za-z_]\w*)\s*(?:\[\s*\])?\s*$", p.strip())
+            pnames.append(mm.group(1) if mm else f"param_{len(pnames) + 1}")
+        edits: list[tuple[int, int, str]] = []
+        for bc in body_calls:
+            name = bc["name"]
+            if name.startswith("dos_int21_"):
+                continue
+            callee = by_name.get(name)
+            if not callee:
+                continue
+            need = len(split_params(callee.get("params", "")))
+            if need <= 0:
+                continue
+            lst = by_name_mcalls.get(name) or []
+            k = used.get(name, 0)
+            site = None
+            if k < len(lst):
+                site = lst[k]
+                used[name] = k + 1
+            if site is None:
+                tl = tail_by_name.get(name) or []
+                tk = tail_used.get(name, 0)
+                if tk < len(tl):
+                    site = tl[tk]
+                    tail_used[name] = tk + 1
+            if site is None:
+                continue
+            # 解析当前实参
+            lp = body.find("(", bc["start"])
+            inner = body[lp + 1:bc["end"] - 1]
+            args = _split_top_args(inner) if inner.strip() else []
+            n = len(args)
+            if n >= need:
+                continue
+            try:
+                regs = fl.regs_at_call(entry_off, site)
+            except Exception:                                    # noqa: BLE001
+                regs = None
+            if not regs:
+                continue
+            new_args = [a.strip() for a in args]
+            added = 0
+            for slot in range(n, min(need, len(_ABI_SLOT_REGS))):
+                reg = _ABI_SLOT_REGS[slot]
+                val = regs.get(reg, UNK)
+                expr = _val_cexpr(val, pnames)
+                if expr is None:
+                    res["unknown_slots"] += 1
+                    expr = "0"
+                new_args.append(expr)
+                added += 1
+            # 超过 4 个的栈参数仍交给 pad_missing_args 补 0
+            while len(new_args) < need:
+                new_args.append("0")
+                res["unknown_slots"] += 1
+            if added:
+                edits.append((lp + 1, bc["end"] - 1, ",".join(new_args)))
+                res["bindings"].append({"func": f["name"], "call": name,
+                                        "site": site, "args": new_args[n:]})
+        if not edits:
+            continue
+        for s, e, text in sorted(edits, reverse=True):
+            body = body[:s] + text + body[e:]
+        f["body"] = body
+        res["filled"] += len(edits)
+        res["enabled"] = True
+    return res
+
+
 def bind_input_flags(functions: list[dict]) -> int:
     """Ghidra 在 INT21/算术后的包装函数里把 CPU 标志当成未初始化输入变量
     (`in_CF`/`in_ZF`...). 生成 C 里它们若留在局部变量就是 UB 随机分支.
@@ -1532,8 +2149,13 @@ def emit_c(functions: list[dict], order: list[str], smap: dict[str, str],
                 if m:
                     param_names.append(m.group(1))
             if param_names:
+                # G34: 类型位不能是 C 关键字 —— 否则 `return param_1;` 会被
+                # 当成 "return" 类型 + "param_1" 变量名的声明行删掉 (函数体
+                # 静默丢 return, 返回未定义值). 只认真正的声明形态.
                 decl_re = re.compile(
-                    r"^[A-Za-z_]\w*(?:\s+[A-Za-z_]\w*|\s*\*\s*)*(?:\s+|\*)("
+                    r"^(?!(?:return|goto|break|continue|else|if|while|for|switch|"
+                    r"case|default|do|sizeof)\b)"
+                    r"[A-Za-z_]\w*(?:\s+[A-Za-z_]\w*|\s*\*\s*)*(?:\s+|\*)("
                     + "|".join(re.escape(p) for p in param_names)
                     + r")\s*(?:\[\s*\])?\s*;\s*$")
                 body = "\n".join(ln for ln in body.splitlines()
@@ -2648,15 +3270,31 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
     frame_layout = (apply_frame_layout(functions,
                                        {w["function"] for w in frame_rewrite.get("wrapped") or []})
                     if (frame_rewrite and hints.get("frame_layout", True)) else None)
+    # P13/G34: extraout_* 寄存器输出恢复 (机器码数据流; 纯机器证据, 不针对样本).
+    # 必须在 trim_extra_args 之前: 漏标的寄存器形参被提升后, 调用点原有多余实参
+    # 才能按新原型保留下来.
+    extraout_binding = (bind_extraout_regs(functions, export, orig_exe)
+                        if orig_exe else {"enabled": False, "gap": "no orig_exe"})
     # P13/G28: 编译器指纹驱动的机器码证据恢复。只有识别出编译器且 ABI 已知
     # 时才启用; 证据不足的函数保持原样交给后续保守降级。不硬编码具体样本/函数。
     abi_decision = (export.get("compiler_fingerprint") or {}).get("abi_decision")
     if hints.get("abi_override") is not None:
         abi_decision = hints["abi_override"]      # 闭环切换调用约定, 下游恢复器用此值
+    # P13/G36: 必须在 trim_extra_args 之前: 原型写 void 但调用点一致传参时,
+    # 先提升形参, 否则 trim 会把这些真实入参当成多余实参丢掉.
+    register_inputs = promote_register_inputs(functions)
+    # P13/G34: INT21 asm thunk 直调的寄存器实参恢复 (机器码数据流求 INT21 站点
+    # 前 AX/DX/BX/CX -> watcall 4 槽实参; 纯机器证据, 不针对样本).
+    # 放在形参提升之后: 提升出来的槽才有名字可写进实参表达式.
+    int21_args = (rewrite_int21_args(functions, export, orig_exe)
+                  if (svc and orig_exe) else None)
     arity_trimmed = trim_extra_args(functions)
     arity_recovered = recover_missing_call_args(functions)
     machine_recovered = recover_args_from_machine(functions, export, abi_decision)
     stack_recovered = promote_stack_args(functions, export, abi_decision)
+    # P13/G34: 缺实参调用用机器码寄存器数据流求真实实参 (替代一律补 0).
+    machine_args_filled = (fill_args_from_machine(functions, export, orig_exe)
+                           if orig_exe else None)
     arity_padded = pad_missing_args(functions, allow_zero_arg=force_unloose | pad_zero_calls)
     mark_loose(functions)
     # ARL 闭环旋钮: 覆盖降级决策. force_unloose 只把降级方向拨回; 是否真能
@@ -2917,6 +3555,10 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         "arity_trimmed_calls": arity_trimmed,
         "arity_recovered_calls": arity_recovered,
         "machine_recovered_calls": machine_recovered,
+        "extraout_binding": extraout_binding,
+        "int21_args": int21_args,
+        "machine_args_filled": machine_args_filled,
+        "register_inputs": register_inputs,
         "stack_recovered_calls": stack_recovered,
         # ARL 试错闭环: 本轮注入并实际生效的旋钮 (可追溯, 不含源码信息)
         "applied_hints": {
