@@ -394,3 +394,34 @@
   属于下一轮工作。`pad_zero_calls` 给这些站点补 0 会让还原版 13 步后进入输出循环（fitness 反而降到 0.0722 且输出 0 字节），
   不能当修法。
 - **验证**：新增 `tests/test_p13_g34_g36_machine_args.py` 5 条；全量 `pytest` 202 passed / 11 subtests。
+
+## P13-G41/G42 阶段评估（switch CALL 栈实参 + 硬件指印工具）
+
+- **A 阶段认知修正**：编译器指纹只含 ABI（参数槽/清栈方），无「谁调用谁」条目。find 整体是 Watcom `__watcall`，
+  但 `f_0bcb` 的 prologue（`push bx/dx/bp; mov bp,sp`）实测是**标准 cdecl 栈帧**——单一全局 ABI 假设会误判，
+  修法改为逐函数按 prologue 判定。资料佐证：Watcom 官方强调"设错 calling convention 会让 Ghidra 丢参数"。
+- **G41 switch CALL 恢复**：新增 `recover_switch_call_args()`——机器码线性扫 `call <entry>` 找 Ghidra 漏记的站点，
+  `ImageFlow.analyze()` 新增 `stack_sites` 记录 call 前抽象栈顶 push，倒序映射 callee 栈形参。
+  另修 `promote_stack_args()`：Ghidra 原型标 `__regcall` 但 body 全是 `in_stack_*` 且形参未用时，清空伪形参走栈提升。
+- **G41 实测（find）**：`f_0bcb` 从空参变 `f_0bcb(0,(byte*)(0x27b))`，loose 3→2，compile_ok / stub 0。
+  但 **fitness 未变**（hit 0.0301）——`?s` 根因转移到格式符解析：格式表 `xuspoidcXSF%` 在 0xbf6，
+  还原版把 `%s` 走成 default 输出 `0x3f`(`?`)，是 Ghidra 对倒序查表循环的 index 计算反编译错误，属另一个独立问题。
+- **G41 回归与保守闸**：`recover_switch_call_args` 初版在 edit（大程序）填 115 处**全补 0**，导致 134 桩化
+  （G33 baseline 仅 17 桩）——与 `pad_zero_calls` 同类错误。加保守闸：站点实参全为补 0（机器码栈不可求）时放弃该站点。
+- **G42 硬件指印工具**：`hw_trace_forensics.scan_exe_io()` 三处修复——① COM 无头整篇扫（cmos.com 从崩溃→12 强信号）；
+  ② 认 `66` 前缀 32 位 I/O；③ PIT/PIC/speaker 通用端口降级为 medium（edit 误报 14→0）。
+  五样本重跑验证；边界如实标注：大程序 candidate 受 max_hits 截断、32 位 DX 间接静态不可定性。
+- **硬件样本 finding**：新增 `docs/HW_SAMPLE_REPEAT_FINDINGS.md`——REPEAT.EXE 引脚映射（电路图）、端口基址来源
+  （`[bp-0x38]`←`call 0xe25(0x40)` 运行时获取）、扬声器链、虚拟化三层边界。
+- **验证**：新增 `tests/test_p13_g42_hw_trace_forensics.py` 3 条 + G41 2 条；全量 pytest 207 passed / 11 subtests。
+
+### A4: edit 最新车间试跑结论（诚实标注）
+
+- **结果**：edit（`p13_g33_edit/ghidra_export.json`, 9.4MB）无法用 shadow_mem（>40000 行），走分段构建。
+  最新车间构建 `compile=False`、`stub_count=142`；关掉 G41 switch 机制后仍 `stub=122`。
+  G33 历史 baseline 是 `compile=True / stub=17` → **edit 存在严重桩化回归**。
+- **归属判定**：对照实验证明回归主因**不是 G41**（关掉后仍 122），而是 G34/G36 机制在大程序上的叠加效应
+  （`promote_register_inputs` 提升 20 个 / `extraout_binding` 90 处 / `machine_args_filled` 105 处）。
+  G41 的保守闸把 switch 补 0 从 115 降到 41，避免了更坏，但无力回天。
+- **诚实用语**：edit 本次"试跑出结果"= **能构建但编译失败、桩化严重，fitness 无从谈起**（no parity）。
+  不假称成功。修 G34/G36 在大程序上的回归属独立后续任务，本轮未解决。

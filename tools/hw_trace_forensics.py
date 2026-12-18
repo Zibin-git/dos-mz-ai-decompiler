@@ -142,14 +142,32 @@ IO_OPCODES = {
     0xEC: ("IN", "AL", "DX", 0), 0xED: ("IN", "AX", "DX", 0),
     0xEE: ("OUT", "AL", "DX", 0), 0xEF: ("OUT", "AX", "DX", 0),
 }
+# G42: 通用端口 —— 几乎每个 DOS 程序都碰 (读时钟/发声/PIC), 不是硬件控制的强信号.
+# 命中这些只记 medium + common=True, 不计入 std_port_count.
+COMMON_PORTS = {
+    0x40: "PIT ch0 (读时钟/延时, 近乎所有 DOS 程序)",
+    0x41: "PIT ch1", 0x43: "PIT mode/control (发声/延时)",
+    0x61: "8042 port B / speaker (PC 喇叭)",
+    0x20: "PIC1 command (EOI)", 0x21: "PIC1 mask",
+    0xA0: "PIC2 command", 0xA1: "PIC2 mask",
+}
 
 
 def scan_exe_io(exe_path: str | Path, max_hits: int = 500) -> dict:
     """A2: 线性扫装载模块的 I/O 指令 (candidate, 需交叉核对)."""
+    import hashlib
     data = Path(exe_path).read_bytes()
-    mz = mz_parser.parse_mz(data)
-    off = mz["load_module"]["offset"]
-    size = mz["load_module"]["size"]
+    # G42a: COM 支持 —— .COM 无 MZ 头, 整个文件从偏移 0 开始就是代码.
+    try:
+        mz = mz_parser.parse_mz(data)
+        off = mz["load_module"]["offset"]
+        size = mz["load_module"]["size"]
+        file_kind = "mz"
+        sha256, packed_hint = mz["sha256"], mz["packed_hint"]
+    except ValueError:
+        off, size, file_kind = 0, len(data), "com"
+        sha256 = hashlib.sha256(data).hexdigest()
+        packed_hint = False
     blob = data[off:off + size]
     # 标准 PC 端口白名单 (DOS 系统软件高频端口); 命中则置信度提升.
     std_ports = set(PORT_NAMES)
@@ -157,40 +175,59 @@ def scan_exe_io(exe_path: str | Path, max_hits: int = 500) -> dict:
     i = 0
     while i < len(blob) and len(hits) < max_hits:
         op = blob[i]
+        prefix66 = (op == 0x66 and i + 1 < len(blob) and blob[i + 1] in IO_OPCODES)
+        if prefix66:
+            op = blob[i + 1]
+            op_pos = i + 1
+        else:
+            op_pos = i
         if op in IO_OPCODES:
             info = IO_OPCODES[op]
-            entry = {"file_off": off + i, "opcode": f"0x{op:02X}",
-                     "dir": info[0], "width": info[1], "src": info[2]}
-            if info[2] == "imm8" and i + 1 < len(blob):
-                port = blob[i + 1]
+            entry = {"file_off": off + op_pos, "opcode": f"0x{op:02X}",
+                     "dir": info[0], "width": "dword" if prefix66 else info[1],
+                     "src": info[2], "prefix66": prefix66}
+            if info[2] == "imm8" and op_pos + 1 < len(blob):
+                port = blob[op_pos + 1]
                 entry["port"] = port
                 entry["label"] = port_label(port)
-                entry["bytes"] = blob[i:i + 2].hex()
-                # 分级: 标准端口 = high (可能是真 I/O); 其他 imm8 = low (多为 ModRM/数据误命中)
-                entry["confidence"] = "high" if port in std_ports else "low"
+                entry["bytes"] = blob[i:op_pos + 2].hex()
+                # G42b: 通用端口不算强信号; 标准非通用端口 = high.
+                if port in COMMON_PORTS:
+                    entry["confidence"] = "medium"
+                    entry["common"] = True
+                    entry["label"] = COMMON_PORTS[port]
+                elif port in std_ports:
+                    entry["confidence"] = "high"
+                else:
+                    entry["confidence"] = "low"
             else:
-                entry["bytes"] = f"{op:02X}"
+                entry["bytes"] = blob[i:op_pos + 1].hex()
                 entry["confidence"] = "medium"   # DX 形式端口运行时确定, 无法静态定性
             hits.append(entry)
-            i += 2 if info[2] == "imm8" else 1
+            i = op_pos + (2 if info[2] == "imm8" else 1)
         else:
             i += 1
     # 统计与分级
     imm_ports = Counter(h["port"] for h in hits if "port" in h)
     std_hits = [h for h in hits if h.get("confidence") == "high"]
     return {
-        "source": "exe_linear_scan", "exe_sha256": mz["sha256"],
-        "packed_hint": mz["packed_hint"], "load_size": size,
+        "source": "exe_linear_scan", "exe_sha256": sha256,
+        "file_kind": file_kind, "packed_hint": packed_hint, "load_size": size,
         "candidates": hits,
         "std_port_hits": std_hits,   # 可信候选: 标准端口立即数 I/O
         "std_port_count": len(std_hits),
         "port_histogram": {f"0x{p:04X}": c for p, c in imm_ports.most_common(20)},
         "confidence_legend": {
-            "high": "立即数端口在标准 PC 端口白名单内 (PIC/PIT/CRT/VGA/COM/LPT/CMOS 等), 可能是真 I/O",
-            "medium": "DX 间接端口, 端口号运行时确定, 静态无法定性",
+            "high": "立即数端口在标准白名单且非通用 (LPT/COM/IDE/CMOS/VGA 等), 硬件控制强信号",
+            "medium": "DX 间接端口 (运行时定性) 或通用端口 (PIT/PIC/speaker, 人人都用, 不算强信号)",
             "low": "立即数端口不在白名单, 多为 ModRM/数据字节误命中, 基本是噪声",
         },
-        "boundary": "线性扫描无反汇编; 仅 high 级候选有取证价值, 仍须动态插桩或人工反汇编确认触发条件.",
+        "prefix66_count": sum(1 for h in hits if h.get("prefix66")),
+        "common_port_count": sum(1 for h in hits if h.get("common")),
+        "boundary": ("线性扫描无反汇编; 仅 high 级候选有取证价值, 仍须动态插桩或人工反汇编确认触发条件. "
+                     "COM 文件整篇当代码扫 (无头). 通用端口 (PIT/PIC/speaker) 已降级不计强信号. "
+                     "大程序 candidate 受 max_hits 截断; 32 位 DX 间接端口 (66 EF/EC) 静态不可定性, "
+                     "须动态插桩. 端口 I/O 命中只证明『程序可能碰硬件』, 不是『是硬件控制器』的判据."),
     }
 
 

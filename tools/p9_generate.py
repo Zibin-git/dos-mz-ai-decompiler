@@ -1080,8 +1080,20 @@ def promote_stack_args(functions: list[dict], export: dict,
                           if int(m.group(1), 16) <= 0x40})
         if not offsets:
             continue
-        if split_params(f.get("params", "")):
-            continue                          # 已有形参, 不重复提升
+        declared = split_params(f.get("params", ""))
+        if declared:
+            # G41: Ghidra 有时把栈参数函数误标为 __regcall(param_1,...),
+            # 但 body 里这些形参根本没被使用 (只在 return 的 CONCAT 里出现),
+            # 真参数全以 in_stack_* 出现. 这是原型与函数体自相矛盾: 清掉伪形参,
+            # 走栈参数提升. 判据保守: 所有声明形参在非 return 行都 0 次使用.
+            body_noret = "\n".join(l for l in body.splitlines() if "return" not in l)
+            pnames = [p.split()[-1] for p in declared if p.strip()]
+            if pnames and all(not re.search(r"\b" + re.escape(p) + r"\b", body_noret)
+                              for p in pnames):
+                f["params"] = ""
+                declared = []
+            else:
+                continue                      # 真已有形参, 不重复提升
         # 类型推断: in_stack_N 作为实参传给某 callee 的第 k 个形参时,
         # 采用该形参的声明类型 (Ghidra 常把指针误标为 undefined2)。
         inferred: dict[str, str] = {}
@@ -1780,6 +1792,118 @@ def fill_args_from_machine(functions: list[dict], export: dict,
         f["body"] = body
         res["filled"] += len(edits)
         res["enabled"] = True
+    return res
+
+
+def recover_switch_call_args(functions: list[dict], export: dict,
+                             orig_exe: str | Path | None) -> dict:
+    """G41: 恢复 switch 间接跳转里的 CALL + push 栈实参 (Ghidra calls 漏记).
+
+    背景: Ghidra 对跳转表分发的 CALL 常整条漏记 (calls=[]), 导致调用点写成
+    `f_xxxx()` 空参, 真栈参数丢失 -> 输出链断裂 (`?s`). 本函数用纯机器证据:
+      1. 线性扫镜像找 `call <callee_entry>` 站点;
+      2. 从站点前一小段做局部抽象解释, 取 call 前栈顶 push 的实参;
+      3. 栈顶最后压入 = callee 第一个栈参数, 倒序对应形参;
+      4. 抽象值经 _val_cexpr 转 C (caller 栈槽 ('s',k) 映射 caller 形参).
+    推不出的槽补 0 并记 unknown (保守, 不用 pad_zero_calls 全补).
+    """
+    res = {"enabled": False, "filled": 0, "unknown_slots": 0, "bindings": []}
+    if not orig_exe:
+        return res
+    try:
+        import machine_flow as mf
+    except ImportError as e:
+        res["gap"] = f"import machine_flow: {e}"
+        return res
+    try:
+        load_base = int(str((export.get("program") or {}).get("load_base", "0x10000")), 16)
+    except ValueError:
+        load_base = 0x10000
+    by_name = {f["name"]: f for f in functions}
+    # step1: 全镜像线性扫 call imm, 目标偏移 -> 站点地址列表
+    fl = mf.ImageFlow(orig_exe)
+    try:
+        from capstone import Cs, CS_ARCH_X86, CS_MODE_16
+        md = Cs(CS_ARCH_X86, CS_MODE_16)
+        md.detail = True
+    except ImportError:
+        return res
+    calls_by_target: dict[int, list[int]] = {}
+    for ins in md.disasm(fl.img, 0):
+        if ins.mnemonic != "call" or not ins.operands:
+            continue
+        op = ins.operands[0]
+        # capstone x86: X86_OP_IMM=2 (X86_OP_MEM=3)
+        if getattr(op, "type", None) == 2 and getattr(op, "imm", None) is not None:
+            calls_by_target.setdefault(op.imm & 0xFFFF, []).append(ins.address)
+    # 找候选 callee: 有栈参数(prologue 提升过)且存在 0 参调用点
+    for f in functions:
+        params = split_params(f.get("params", ""))
+        if not params:
+            continue
+        try:
+            entry = int(str(f.get("entry") or "0x0"), 16) - load_base
+        except (ValueError, TypeError):
+            continue
+        if entry < 0:
+            continue
+        csites = calls_by_target.get(entry & 0xFFFF, [])
+        if not csites:
+            continue
+        # 调用点在 caller 的 body 里, 不在 callee 自己 body 里
+        pat = re.compile(r"\b" + re.escape(f["name"]) + r"\s*\(\s*\)")
+        callers = [(caller, list(pat.finditer(caller.get("body") or "")))
+                   for caller in functions]
+        callers = [(c, ms) for c, ms in callers if ms]
+        if not callers:
+            continue
+        # step2: 每个 call 站点局部分析取栈, 生成实参列表
+        arg_sets: list[list[str]] = []
+        kept_sites: list[int] = []
+        for site_addr in csites:
+            start = max(0, site_addr - 0x10)
+            local = fl.analyze(start)
+            stack = local.get("stack_sites", {}).get(site_addr)
+            if not stack:
+                continue
+            # step3: 栈顶往前取 N 个 (倒序 = 形参顺序)
+            caller_pnames = params   # 默认用 callee 形参名; ('s',k) 超界则跳过
+            args = []
+            for val in reversed(stack[-len(params):]):
+                e = _val_cexpr(val, caller_pnames)
+                if e is None:
+                    e = "0"
+                    res["unknown_slots"] += 1
+                args.append(e)
+            while len(args) < len(params):
+                args.append("0")
+                res["unknown_slots"] += 1
+            # G41 保守闸: 全是补 0 (=机器码栈全推不出) 时放弃这个站点.
+            # 否则等同 pad_zero_calls 破坏语义 (edit 实测 115 处补 0 -> 134 桩化).
+            if not any(a != "0" for a in args):
+                res["skipped_no_evidence"] = res.get("skipped_no_evidence", 0) + 1
+                continue
+            arg_sets.append(args)
+            kept_sites.append(site_addr)
+        # step4: 按源码顺序把实参填进各 caller 的 0 参调用点
+        flat = 0
+        for caller, ms in callers:
+            body = caller.get("body") or ""
+            edits = []
+            for m in ms:
+                if flat >= len(arg_sets):
+                    break
+                args = arg_sets[flat]
+                newcall = f["name"] + "(" + ",".join(args) + ")"
+                edits.append((m.start(), m.end(), newcall))
+                res["filled"] += 1
+                res["bindings"].append({"func": f["name"], "site": hex(kept_sites[flat]),
+                                        "caller": caller["name"], "args": args})
+                flat += 1
+            for s, e, text in sorted(edits, reverse=True):
+                body = body[:s] + text + body[e:]
+            caller["body"] = body
+    res["enabled"] = res["filled"] > 0
     return res
 
 
@@ -3295,6 +3419,9 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
     # P13/G34: 缺实参调用用机器码寄存器数据流求真实实参 (替代一律补 0).
     machine_args_filled = (fill_args_from_machine(functions, export, orig_exe)
                            if orig_exe else None)
+    # G41: switch 间接跳转里的 CALL 被 Ghidra 漏记 -> 机器码栈 push 补实参
+    switch_args = (recover_switch_call_args(functions, export, orig_exe)
+                   if orig_exe else None)
     arity_padded = pad_missing_args(functions, allow_zero_arg=force_unloose | pad_zero_calls)
     mark_loose(functions)
     # ARL 闭环旋钮: 覆盖降级决策. force_unloose 只把降级方向拨回; 是否真能
@@ -3558,6 +3685,7 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         "extraout_binding": extraout_binding,
         "int21_args": int21_args,
         "machine_args_filled": machine_args_filled,
+        "switch_call_args": switch_args,
         "register_inputs": register_inputs,
         "stack_recovered_calls": stack_recovered,
         # ARL 试错闭环: 本轮注入并实际生效的旋钮 (可追溯, 不含源码信息)

@@ -82,3 +82,45 @@ def test_machine_flow_without_entries_has_no_tails(tmp_path):
 
     fl = ImageFlow(exe)
     assert fl.analyze(0)["tails"] == {}
+
+
+def test_g41_stack_sites_records_call_push(tmp_path):
+    """call 站点应记录 call 前抽象栈顶的 push 实参 (G41)."""
+    from machine_flow import ImageFlow
+
+    # COM 风格裸镜像 (用临时 MZ 包装): mov ax,0x27b; push ax; call 0x20; ret
+    hdr = bytearray(0x40)
+    hdr[0:2] = b"MZ"
+    hdr[2:4] = (0x40).to_bytes(2, "little")  # 头 512B 的倍数=1 -> 0x20? 用最小合法
+    # 简化: 直接构造镜像, 头占 0x20 字节 (1 paragraph*32)
+    hdr = bytearray(0x20)
+    hdr[0:2] = b"MZ"
+    hdr[4:6] = (1).to_bytes(2, "little")
+    hdr[8:10] = (1).to_bytes(2, "little")
+    img = bytearray(0x40)
+    img[0:4] = bytes([0xB8, 0x7B, 0x02, 0x50])   # mov ax,0x27b; push ax
+    img[4:6] = bytes([0xE8, 0x19])               # call +0x19 -> 0x20
+    p = tmp_path / "pushcall.exe"
+    p.write_bytes(bytes(hdr) + bytes(img))
+    fl = ImageFlow(p)
+    r = fl.analyze(0)
+    assert r["stack_sites"], "call 站点应被记录"
+    # 头大小按 512B 对齐, 站点绝对地址随镜像布局变化 -> 只断言 push 值
+    assert any(v[0] == "c" and v[1] == 0x27B
+               for stack in r["stack_sites"].values() for v in stack)
+
+
+def test_g41_contradictory_proto_promotes_stack_args():
+    """Ghidra 原型标 __regcall 但 body 全是 in_stack 且形参未用 -> 提升栈参数."""
+    import p9_generate as pg
+
+    f = {"name": "f_test", "entry": "0x1000", "orig": "FUN_1000_1000",
+         "params": "undefined2 param_1,undefined2 param_2",
+         "body": "{ int in_stack_00000002; undefined2 in_stack_00000004;"
+                 " return CONCAT22(param_2,in_stack_00000002); }",
+         "calls": [], "ret": "long", "loose": False}
+    abi = {"enabled": True, "reg_args": ["AX", "DX", "BX", "CX"]}
+    pg.promote_stack_args([f], {"functions": []}, abi)
+    # 伪形参应被清掉, 换成从 in_stack 提升的真形参 (param_2 只在 return 里不算使用)
+    assert "in_stack_" not in f["body"]
+    assert "param_1" in f["params"]

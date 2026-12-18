@@ -248,6 +248,7 @@ class ImageFlow:
         states = {entry_off: entry}
         work = [entry_off]
         sites: dict[int, dict] = {}
+        stack_sites: dict[int, list] = {}
         tails: dict[int, int] = {}
         int21: list[tuple[int, dict]] = []
         exits: list[dict] = []
@@ -390,6 +391,10 @@ class ImageFlow:
                     target = ops[0].imm
                 # 记录调用点寄存器状态 (执行 call 前)
                 sites[addr] = dict(cur["r"])
+                # G41: 同时记录 call 前的抽象栈顶若干项 (push 的实参).
+                # 栈顶最后压入的对应 callee 的第一个栈参数.
+                if cur["st"] is not None:
+                    stack_sites[addr] = list(cur["st"][-8:])
                 # 调用效果: AX 必变 (返回值); 其它寄存器按被调函数保留性决定
                 nstate["r"]["AX"] = UNK
                 if target is not None and 0 <= target < len(self.img):
@@ -463,7 +468,8 @@ class ImageFlow:
                 continue
             seen21.add(a)
             uniq21.append((a, regs))
-        return {"sites": sites, "int21": uniq21, "tails": tails, "exits": exits,
+        return {"sites": sites, "stack_sites": stack_sites, "int21": uniq21,
+                "tails": tails, "exits": exits,
                 "unknown_exit": unknown_exit, "steps": steps}
 
     # ---- 被调函数是否保留寄存器 ----
