@@ -28,11 +28,11 @@
 |---|---|
 | 仓库 | `/d/Users/Hezb/WorkBuddy/spaces/2026_12_12_09-17-08/dos-decompiler-platform`（Python 里用 `D:/tmp/...`，别用 `/d/tmp`） |
 | 分支 | `feat/p13-semantic-recovery` |
-| 最新提交 | `4611dc8` G46 真机双跑字节对齐诊断 |
+| 最新提交 | `88c5430` G47 shadow-mem + 分片编译（medium far-code） |
 | 工作区 | 干净 |
 | main | `a802ff1`（未动，禁止合并） |
-| 全量测试 | 236 passed |
-| 当前阻塞 | edit 的 recon 启动后第 1246 条取指越界崩溃，parity 无法成立 |
+| 全量测试 | 240 passed |
+| 当前阻塞 | parity 仍 `behavior_diverged`：shadow 版已不崩，但 4AA8≠4A12（entry DS=PSP 语义）且 36382 条后 far 回调指针跳 0000:2B60 |
 
 最近提交链：`fb4479e` → `3e5f7c3` → `d9ae705` → `da51596` → `0fd9694` → `4f41bb6` → `4611dc8`。
 
@@ -50,6 +50,7 @@
 | 74 桩分诊 | 29 数据假函数 + 45 真代码桩；45 中 35 个连坐误伤、10 个真错 | 文档 `docs/EDIT_74_STUBS_TRIAGE.md`，`0fd9694` |
 | G45 | 攻关 E2120：折叠 138 个数据假函数 | 编译/链接通过，生成 exe 130,742 B，`4f41bb6` |
 | G46 | 真机双跑字节对齐诊断（edit 原版 vs G45 recon） | verdict=`run_failed`，recon 崩溃，`4611dc8` |
+| G47 | shadow-mem × 分片兼容：medium(-mm) 分片 + para BEGDATA SHADOW@DGROUP:0 + far-code 启动桩 + clibm/clib 自动补桩 | 19 片 compile_ok、stub=76(real_int21)、link_ok、exe 129,154B；30000 条内不崩并发出真实 INT21 `4AA8,3000`，`88c5430` |
 
 ---
 
@@ -58,7 +59,10 @@
 | 产物 | 路径 | 大小/说明 |
 |---|---|---|
 | 原版样本 | `samples/oss/edit/bin/edit.exe` | 178,356 B |
-| G45 recon exe | `D:/tmp/g45_v2/build/new.exe` | 130,742 B（当前被双跑的对象） |
+| G45 recon exe | `D:/tmp/g45_v2/build/new.exe` | 130,742 B（无 shadow，1246 条崩溃） |
+| G47 shadow recon exe | `D:/tmp/g47_shadow_medium_i21/build/new.exe` | 129,538 B（shadow+medium 分片+real_int21，当前 A/B 对象） |
+| G47 构建报告 | `D:/tmp/g47_shadow_medium_i21_report.json` | compile_ok=True, 19 parts, stub=76, shadow map para=5252 off=0 size=44656 |
+| G47 A/B 报告 | `data/analysis_out/p13_dual_align/edit_orig_vs_g47_shadow_i21.json` | verdict=behavior_diverged, L3=both_running, int21 recon `4AA8,3000` |
 | G45 构建报告 | `D:/tmp/g45_v2/report.json` | compile_ok=True, stub=77, link_ok=True, collapse=138, shadow_layout=None |
 | G45 recon 源码（分片） | `D:/tmp/g45_v2/recon_p1.c` … `recon_p19.c` | 折叠后总源码约 103 万字符 |
 | Ghidra 导出（重生成必需） | `D:/tmp/p13_g33_edit/ghidra_export.json` | 9.4 MB |
@@ -85,7 +89,8 @@
 2. G45 折叠判据（三条全满足）：伪代码体 >5000 字符且 size<64（比值>200）；orig_exe 入口前 2 字节 `00 00`；非入口符号。动作：保留签名，body 换 `{ return 0; }`。保留 5 个入口非 `00 00` 的边界函数。find 命中 0，无误伤。
 3. G45 之后：compile_ok=True、stub=77、link rc=0、生成 exe 130,742 B（镜像 80,054 B），E2120 消失。
 4. G46 实测（edit 原版 vs G45 recon，进程内 Unicorn）：入口前 2 条机器码相同（`eb35 fb`，Watcom CRT 桩）；第 3 条分叉（`b97b2a` vs `b95126`）；INT21 序列原版 `4A12,3000` vs recon `4A12,3000,3502,2502`；recon 第 1246 条取指线性地址 `0x2768B` 越界（size 垃圾值 4059165169）。
-5. shadow-mem 对照实验：`shadow_mem=True + collapse` 可生成，但编译失败于 `E1118 segment too large`（单 TU 超 64KB），拿不到 exe，无法 A/B。
+5. shadow-mem 对照实验（G46）：`shadow_mem=True + collapse` 单 TU 编译失败 `E1118`；G47 已修：大样本 shadow 走分片 medium(-mm) + 自定义 far-code 启动桩（SHADOW para BEGDATA 固定 DGROUP:0000），edit 生成 129KB exe，30000 条内不崩且真实发 INT21。
+6. G47 A/B：根因方向获支持（无 shadow 1246 条崩 → shadow 跑到 entry_）；新障碍是 recon 语义近似：入口 DS 被启动桩设 DGROUP 而原版是 PSP（首对 INT21 4AA8 vs 4A12），以及退出回调记录 far 指针被 Ghidra 当 2 字节 int 再转 far `code *`（段=0）→ 36382 条跳 `0000:2B60` 执行全 0。
 6. `ret imm16`（C2/CA）= callee 清栈 = 栈参数字节数是硬指纹；edit 80 个 callee-clean 与 102 个 loose 参数零交集（68/80 因寄存器参数不占栈而失配），所以 G44 只审计、不自动校正。
 
 **诚实边界（说法不能越界）**：
@@ -101,10 +106,10 @@
 
 ## 6. 下一步（优先级队列，供新 session 直接开工）
 
-1. **（建议首选）修 shadow-mem + 分片编译兼容**：改 `p9_generate.py` 让 shadow 模式不再走单 TU（或分片携带影子镜像），消掉 E1118，拿到 shadow 版 exe 后重跑 `tools/dual_run_align.py` 做 A/B，验证「缺 shadow-mem 是根因方向」。
-2. **备用路线**：换有 stdout 的样本（find）做严格 stdout SHA256 parity——那条路 parity 定义完整，判据不含糊；先确认 find 的 recon exe 是否存在/可复现。
-3. **定位崩溃**：对照原版同 PC 行为，查 recon 第 1246 条为何跳到 `0x2768B`——是折叠桩破坏控制流，还是数据假函数的真实调用点被误桩（3 个假函数确有真实调用点）。
-4. 修 shadow 后若 exe 能跑，再做 TUI 相关：int10/int16 覆盖是后续大工程，先别扩。
+1. **entry 寄存器语义**：G47 A/B 首对 INT21 为 `4AA8` vs 原版 `4A12`——原版入口 DS=PSP，读 `PSP:0002` 做内存检查；Ghidra 拍平段后 recon 入口 DS 是 DGROUP，且 `unaff_DS` 等仍是未初始化局部。修法方向：启动桩以 DS=PSP/ES=PSP 调 entry_，把 entry 的 `unaff_DS/unaff_SS/unaff_BP` 绑定为机器码寄存器输入（或让启动桩在调用前先按原版建立 DGROUP 并用寄存器帧注入）。
+2. **DGROUP far 回调指针重定位**：Watcom 退出记录（DGROUP:0x7946 起 6B：flag/prio/offset/seg）是 far 指针；Ghidra 生成 `(*(code *)*param_1)(0x29c4)` 把 16 位 int 转 far `code *`，seg=0 → 36382 条跳 `0000:2B60` 执行全 0。需按 4 字节 far 指针恢复，并把记录里的 offset/seg 重定位到 recon 对应分片符号（扩 `code_table_relocations`）。
+3. **备用路线**：换有 stdout 的样本（find）做严格 stdout SHA256 parity——先确认 find 的 recon exe 是否存在/可复现。
+4. TUI 相关（int10/int16 覆盖）仍是后续大工程；orig 在 9672 条停 int10，recon 30000 条未到。
 
 ---
 
@@ -167,6 +172,7 @@ python -m pytest -q -p no:cacheprovider
 | 文档 | 内容 |
 |---|---|
 | `docs/DUAL_RUN_BYTE_ALIGN.md` | G46 三层判据、实测、根因方向、对照实验、诚实边界 |
+| `docs/G47_SHADOW_CHUNKED.md` | G47 shadow×分片修复、medium 模型/para BEGDATA/clibm 踩坑、A/B 实测、下一层障碍 |
 | `docs/E2120_ROOT_CAUSE.md` | E2120 定性、2.19MB 实测、折叠修复、同口径对比 |
 | `docs/EDIT_74_STUBS_TRIAGE.md` | 74 桩分诊：收益与真假分类 |
 | `docs/ABI_CALL_FINGERPRINT.md` | `ret imm16` 指纹与 ABI 审计口径 |
