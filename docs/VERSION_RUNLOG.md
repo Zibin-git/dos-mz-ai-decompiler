@@ -177,3 +177,18 @@ DOS 装不下, 这是另一码事, 没动。任务2 原本想用 ret imm16 直�
 把这些假函数折成空桩, 源码砍掉 88%, 生成的 exe 只有 127KB。中间还顺手修了两个被大函数体
 掩盖的补参 bug。同口径对比: 折叠前链接失败报 E2120, 折叠后链接成功、生成 DOS exe。
 诚实话: 这只证明"能生成 exe", 原版和还原版字节对字节一样(真机双跑)还没验证, 是下一步。
+
+## P13-G46 — 真机双跑字节对齐诊断（2026-12-20）
+
+| 检查点 | 主题 | 运行/验证证据 | finding / 下一步 |
+|---|---|---|---|
+| G46 | 逐指令字节对齐工具 | dual_run_align.py (TraceDosVM + UC_HOOK_CODE/INSN_INVALID/MEM_INVALID); edit 原版 vs G45 recon: verdict=run_failed, 对齐 2/1246 条, L1 字节 diverged/L2 INT21 diverged/L3 recon_crashed; recon 1246 条取指 0x2768B 越界 | 根因方向: G45 无 shadow-mem, 折叠数据未按原镜像嵌入; 6 单测, 全量 236 passed |
+| G46-对照 | shadow-mem A/B | shadow_mem=True+collapse 重生成: shadow 生效但编译撞 E1118 segment too large, 单 TU 超 64KB, stub=64 未通过, 拿不到 exe | "开 shadow-mem 就能对齐"不成立; 需先修 shadow+分片兼容 |
+
+大白话: 真机双跑做起来了, 但 recon 一跑就崩。edit 是全屏编辑器, 没有 stdout 可比对,
+所以改用更底层办法: 两个 exe 在 8086 模拟器里一条指令一条指令对齐。入口前两条机器码
+完全一样, 第 3 条就开始不一样, 到 1246 条 recon 跳进数据区取指越界崩了。传统"输出
+字节一样"的 parity 在这连判都没法判——程序根本没跑完。试了开 shadow-mem 想让数据
+按原样嵌进去, 结果编译又超段了, 拿不到 exe 对照。诚实话: 这是进程内模拟器证据,
+不是真机 DOSBox-X(被沙箱拦了); 崩溃是硬事实, 但"缺 shadow-mem"只是根因方向还没证死。
+文档 docs/DUAL_RUN_BYTE_ALIGN.md。

@@ -480,3 +480,23 @@
 - **诚实边界**: 折叠的是数据假函数 (入口 00 00 + 高膨胀), 不损失真代码语义; 但
   **不声称字节 parity 已证明** — 本轮只解决"能生成 DOS exe", 真机双跑是下一步.
   5 个边界函数 (入口非 00 00) 保守保留; 77 桩属编译层, 与 E2120 无关.
+
+### A8: 真机双跑字节对齐诊断（2026-12-20）
+
+- **口径修正**: edit 是全屏 TUI (int16h 直读键盘/无 stdout), 传统 stdout SHA256
+  parity 两边都空→假通过, 不成立。改用三层判据: L1 逐指令机器码字节(描述性,
+  重编译本就不可能逐字节相同, 非充分判据) / L2 INT21 行为序列(主判据) /
+  L3 执行健康(崩溃即 parity 不可能成立)。
+- **工具**: `tools/dual_run_align.py::TraceDosVM` 复用 dos_vm 加载+INT21 服务层,
+  自挂 UC_HOOK_CODE/INSN_INVALID/MEM_INVALID 记录逐指令机器码与崩溃点; 不改核心零回归。
+- **实测** (edit 原版 vs G45 recon): verdict=run_failed; L1 对齐 2/1246 条;
+  入口前 2 条 `eb35 fb` 相同(Watcom CRT 桩), 第 3 条分叉(b97b2a vs b95126);
+  INT21 原版 4A12,3000 vs recon 4A12,3000,3502,2502; recon 第 1246 条取指
+  0x2768B 越界崩溃。报告 data/analysis_out/p13_dual_align/edit_orig_vs_g45.json。
+- **根因方向**: G45 recon 无 shadow-mem(report 里 shadow_layout=None/orig_exe=None),
+  折叠 138 个数据假函数后字节既没当代码还原也没作原镜像嵌入, 执行走到那里取指越界。
+- **对照实验**: shadow_mem=True+collapse 重生成, shadow 生效但编译撞 E1118
+  segment too large(单 TU 超 64KB), stub=64 未通过, 拿不到 exe → 无法 A/B 证明。
+- **诚实边界**: 进程内 Unicorn 半虚拟证据, 非真机 DOSBox-X(外部进程被沙箱拦截:
+  25s timeout+安全策略拒绝); L2 只覆盖 INT21, 不覆盖 int10 视频/int16 键盘;
+  "缺 shadow-mem"是根因方向未证死(对照版编译失败)。6 单测, 全量 236 passed。
