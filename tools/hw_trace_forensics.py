@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """类 S 显存与端口取证探针 (WORK_PLAN §2.3).
 
+[B 支冻结 2026-12-20] 硬件控制类工作线（1-11 号问题）由用户决定暂停，
+专属文档与测试已移入 archive/B-hardware-forensics/。本工具本体保留原位，
+仅因 ctrg_extract.py / test_p10_tools.py 仍依赖其纯函数（RE_OUT/parse_port_arg/
+scan_pseudocode 等）。冻结期内不再为本工具新增功能或写入 report；
+用户另行通知恢复时，从 archive/B-hardware-forensics/README.md 反向操作。
+
 两条证据链:
   A. 静态 (主证据, 可溯源):
      - Ghidra 伪代码扫 `outp(port,val)` / `inp(port)` / `0xB800`/`0xA000` 段引用

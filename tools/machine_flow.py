@@ -501,3 +501,166 @@ class ImageFlow:
         if 0 <= ordinal < len(lst):
             return lst[ordinal][1]
         return None
+
+
+# ---------------------------------------------------------------- A 支: 调用约定机器码指纹
+# 资料依据 (A 支查资料结论, 2026-12-20):
+#   Agner Fog, "Calling conventions for different C++ compilers and operating systems",
+#   Table 5 (16-bit); dyncall calling convention manual; x86.onthefive.com/callconv.php:
+#     16-bit Watcom __watcall / Borland register / pascal -> callee 清栈 -> ret imm16 (C2/CA)
+#     16-bit cdecl / MS C 默认 -> caller 清栈 -> ret (C3) / retf (CB)
+#   `ret imm16` 的 imm16 即该函数的栈参数字节数 (callee 在返回时弹出), 是"主调向此
+#   子函数压了几个栈参数"的硬证据, 不依赖 Ghidra 伪代码对形参的还原 (伪代码常把
+#   寄存器参数与栈参数混淆). 对应 A 支 "大程序主/子调用关系复杂" (12-14 号问题):
+#   用机器码给每个子函数标出栈参数字节数, 作为 call_graph / 实参恢复的旁证.
+# 诚实边界: 线性反汇编可能把数据字节误当 ret; 必须配合 Ghidra 函数体 size 限定范围,
+#   并在 report 里标 candidate, 不单独当硬证据.
+
+
+def _parse_imm(op_str: str) -> int | None:
+    t = (op_str or "").strip()
+    if not t:
+        return None
+    try:
+        return int(t, 0) & 0xFFFF
+    except ValueError:
+        return None
+
+
+def callee_stack_arg_bytes(image: bytes, entry_off: int, size: int | None = None,
+                           max_ins: int = 512) -> dict:
+    """从函数入口机器码判定 callee 是否清栈、栈参数字节数。见模块上方资料依据。
+
+    image 为 MZ 装载镜像 (read_mz_image 结果), entry_off 为相对装载镜像的偏移.
+    返回 {callee_cleans, stack_arg_bytes, ret_off, c2, ca, c3, cb, candidate, note}.
+    callee_cleans=None 表示没找到 ret (边界/断裂), 不臆断.
+    """
+    res = {"callee_cleans": None, "stack_arg_bytes": None, "ret_off": None,
+           "c2": 0, "ca": 0, "c3": 0, "cb": 0, "candidate": False,
+           "suspect": False, "note": ""}
+    if not _HAVE_CAPSTONE:
+        res["note"] = "capstone unavailable"
+        return res
+    end = len(image) if size is None else min(len(image), entry_off + size)
+    if not (0 <= entry_off < len(image)) or end <= entry_off:
+        res["note"] = "bad range"
+        return res
+    md = Cs(CS_ARCH_X86, CS_MODE_16)
+    md.detail = False
+    off, n = entry_off, 0
+    while off < end and n < max_ins:
+        ins = None
+        for ins in md.disasm(image[off:off + 16], off, count=1):
+            break
+        if ins is None:
+            off += 1
+            res["candidate"] = True
+            continue
+        n += 1
+        op = ins.bytes[0] if ins.bytes else 0
+        if ins.mnemonic == "ret":
+            if op == 0xC2:                      # ret imm16: callee 清栈
+                res["c2"] += 1
+                val = _parse_imm(ins.op_str)
+                if res["stack_arg_bytes"] is None and val is not None:
+                    res["stack_arg_bytes"] = val
+                    res["ret_off"] = off
+            elif op == 0xC3:                    # ret: caller 清栈
+                res["c3"] += 1
+        elif ins.mnemonic == "retf":
+            if op == 0xCA:                      # retf imm16: far callee 清栈
+                res["ca"] += 1
+                val = _parse_imm(ins.op_str)
+                if res["stack_arg_bytes"] is None and val is not None:
+                    res["stack_arg_bytes"] = val
+                    res["ret_off"] = off
+            elif op == 0xCB:
+                res["cb"] += 1
+        off += ins.size
+    cleans = res["c2"] + res["ca"]
+    plain = res["c3"] + res["cb"]
+    if cleans and not plain:
+        res["callee_cleans"] = True
+    elif plain and not cleans:
+        res["callee_cleans"] = False
+    elif cleans and plain:
+        res["callee_cleans"] = True
+        res["note"] = "mixed ret exits; C2 imm16 used as stack-arg bytes"
+    # 诚实闸门: 16 位实模式栈参数极少超过 128 字节且必为 word(2) 对齐;
+    # 超阈值或非对齐多半是线性扫描把数据字节误当 `ret imm16` (edit FUN_30b3=178).
+    # 标 suspect 而不是丢掉, 供 report 显式标注, 不单独当硬证据.
+    sb = res["stack_arg_bytes"]
+    if sb is not None and (sb > 128 or sb % 2 != 0):
+        res["suspect"] = True
+        res["note"] = (res["note"] + "; suspect stack_arg_bytes=" + str(sb)).strip("; ")
+    return res
+
+
+def call_convention_profile(image: bytes, functions: list[dict],
+                            load_base: int) -> dict:
+    """程序级调用约定指纹: 统计全程序 callee-clean 函数及其栈参数字节清单.
+
+    functions: Ghidra 导出的 [{'name','entry'(hex str),'size'}].
+    返回 {convention, callee_clean_funcs, c2, ca, c3, cb, coverage}.
+    """
+    rows: list[dict] = []
+    c2 = ca = c3 = cb = 0
+    for f in functions:
+        try:
+            e = int(f["entry"], 16)
+        except (ValueError, KeyError, TypeError):
+            continue
+        off = e - load_base
+        if off < 0 or off >= len(image):
+            continue
+        r = callee_stack_arg_bytes(image, off, f.get("size"))
+        c2 += r["c2"]
+        ca += r["ca"]
+        c3 += r["c3"]
+        cb += r["cb"]
+        if r["callee_cleans"]:
+            rows.append({"name": f.get("name"), "entry": f["entry"],
+                         "stack_arg_bytes": r["stack_arg_bytes"],
+                         "ret_off": hex(r["ret_off"]) if r["ret_off"] is not None else None,
+                         "candidate": r["candidate"], "suspect": r["suspect"]})
+    cleans, plain = c2 + ca, c3 + cb
+    if cleans and plain:
+        conv = "mixed"
+    elif cleans:
+        conv = "callee_clean"
+    elif plain:
+        conv = "caller_clean"
+    else:
+        conv = "unknown"
+    # 主导约定: 按 ret 指令计数推断 (clean vs plain 谁占多数), 供 report 引用.
+    dominant = "callee_clean" if cleans > plain else ("caller_clean" if plain > cleans else "tie")
+    return {"convention": conv, "dominant": dominant,
+            "callee_clean_funcs": rows,
+            "suspect_funcs": [r for r in rows if r["suspect"]],
+            "c2": c2, "ca": ca, "c3": c3, "cb": cb, "coverage": len(functions)}
+
+
+def _cli() -> None:
+    import argparse
+    import json
+    from pathlib import Path
+    ap = argparse.ArgumentParser(description="A 支: 从机器码识别调用约定与子函数栈参数字节数")
+    ap.add_argument("exe", help="MZ 可执行文件")
+    ap.add_argument("ghidra", help="Ghidra 导出 JSON (含 functions/program)")
+    ap.add_argument("--out", help="可选: 写 JSON 报告")
+    a = ap.parse_args()
+    g = json.loads(Path(a.ghidra).read_text(encoding="utf-8"))
+    img = read_mz_image(a.exe)
+    lb = int((g.get("program") or {}).get("load_base", "0x10000"), 16)
+    prof = call_convention_profile(img, g.get("functions") or [], lb)
+    text = json.dumps(prof, ensure_ascii=False, indent=2)
+    if a.out:
+        Path(a.out).write_text(text, encoding="utf-8")
+        print(f"written {a.out}: convention={prof['convention']} "
+              f"callee_clean_funcs={len(prof['callee_clean_funcs'])}")
+    else:
+        print(text)
+
+
+if __name__ == "__main__":
+    _cli()

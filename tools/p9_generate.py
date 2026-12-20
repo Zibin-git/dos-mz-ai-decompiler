@@ -1250,6 +1250,39 @@ def _scan_body_calls(body: str, known: set[str]) -> list[dict]:
     return out
 
 
+def abi_call_fingerprint(export: dict, orig_exe: str | None = None) -> dict:
+    """A 支: 从机器码 `ret imm16` 统计调用约定与子函数栈参数字节数 (旁证, 不改生成逻辑).
+
+    资料依据见 machine_flow.py 顶部 (Agner Fog Table 5 / dyncall). 这是 finding 层的
+    硬证据: callee 清栈函数数、每个函数栈参数字节数、以及线性扫描假阳性 (suspect).
+    只写进 report 供追溯, 不驱动任何降级/提升, 因此零回归风险.
+    """
+    res = {"enabled": False, "note": "", "convention": "unknown"}
+    if not orig_exe or not Path(orig_exe).exists():
+        res["note"] = "no orig_exe"
+        return res
+    try:
+        import machine_flow as mf
+    except Exception as e:                                    # pragma: no cover
+        res["note"] = f"import machine_flow: {type(e).__name__}: {e}"
+        return res
+    try:
+        img = mf.read_mz_image(orig_exe)
+        lb = int(str((export.get("program") or {}).get("load_base", "0x10000")), 16)
+        prof = mf.call_convention_profile(img, export.get("functions") or [], lb)
+        res.update(enabled=True, **prof)
+        # 只保留少量可信样本进 report, 全量证据在 machine_flow CLI 可复现.
+        clean = [r for r in prof["callee_clean_funcs"] if not r["suspect"]]
+        res["callee_clean_funcs"] = clean[:60]
+        res["callee_clean_total"] = len(clean)
+        res["suspect_total"] = len(prof["suspect_funcs"])
+        res["note"] = ("ret imm16 = callee 清栈字节数 = 子函数栈参数字节数; "
+                       "suspect 为线性扫描假阳性, 已剔除, 需 Ghidra 函数体交叉核对")
+    except Exception as e:                                    # pragma: no cover
+        res["note"] = f"profile failed: {type(e).__name__}: {e}"
+    return res
+
+
 def bind_extraout_regs(functions: list[dict], export: dict,
                        orig_exe: str | None = None) -> dict:
     """G34: 用机器码寄存器数据流绑定 extraout_* 伪变量 (返回统计/审计信息)."""
@@ -3422,6 +3455,8 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
     # G41: switch 间接跳转里的 CALL 被 Ghidra 漏记 -> 机器码栈 push 补实参
     switch_args = (recover_switch_call_args(functions, export, orig_exe)
                    if orig_exe else None)
+    # A 支: 调用约定机器码指纹 (只写 report, 不参与生成), 供大程序主/子调用关系追溯.
+    abi_fp = abi_call_fingerprint(export, orig_exe)
     arity_padded = pad_missing_args(functions, allow_zero_arg=force_unloose | pad_zero_calls)
     mark_loose(functions)
     # ARL 闭环旋钮: 覆盖降级决策. force_unloose 只把降级方向拨回; 是否真能
@@ -3658,6 +3693,8 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         # P13/G28: 编译器指纹结论随报告走 (finding 优先于 recon.c)。
         # 由 ghidra_runner 在导出时写入; 老导出无此字段则标记 not_available。
         "compiler_fingerprint": export.get("compiler_fingerprint", {"conclusion": {"compiler": "unknown", "confidence": "low"}, "note": "导出未含指纹 (老版本或手工导出)"}),
+        # A 支: 机器码调用约定指纹 (ret imm16 = 栈参数字节数), 纯 finding 旁证.
+        "abi_call_fingerprint": abi_fp,
         "switch_recovery": switch_recovery,
         "functions_total": len(export.get("functions", [])),
         "functions_translated": len(functions), "skipped": len(skipped),

@@ -425,3 +425,18 @@
   G41 的保守闸把 switch 补 0 从 115 降到 41，避免了更坏，但无力回天。
 - **诚实用语**：edit 本次"试跑出结果"= **能构建但编译失败、桩化严重，fitness 无从谈起**（no parity）。
   不假称成功。修 G34/G36 在大程序上的回归属独立后续任务，本轮未解决。
+
+### A5: A 支调用约定指纹 + B 支归档（2026-12-20）
+
+- **工作线顺序**：用户改为 A → C；B 支（硬件控制 1-11 号）冻结、不进 report、隔离进 archive，直到另行通知。
+- **B 支归档**：`git mv` 把 `tests/test_p13_g42_hw_trace_forensics.py`、`docs/HW_SAMPLE_REPEAT_FINDINGS.md`
+  移入 `archive/B-hardware-forensics/`；`tools/hw_trace_forensics.py` 因被 `ctrg_extract.py`/`test_p10_tools.py`
+  依赖保留原位并加 `[B 支冻结]` 头注；恢复步骤写在 archive README。移走 3 条测试后 207→204，无其他回归。
+- **A 支（12-14 号：大程序主/子调用关系复杂）查资料结论**：`ret imm16`(C2/CA)=callee 清栈=栈参数字节数，
+  是主调向子函数压几个栈参数的机器码硬证据（Agner Fog Table 5 / dyncall / callconv.php 三源一致）。
+- **落地**：`machine_flow.py` 新增 `callee_stack_arg_bytes()` / `call_convention_profile()` + CLI；
+  `p9_generate.py` 新增 `abi_call_fingerprint()` 并写入报告字段（纯 finding，不参与生成，零回归）。
+- **真机验证**：find 100 函数(C2=1/C3=99)、mode 129(C2=1/C3=123)、edit 826(C2=89/C3+CB=310)；
+  edit 的 9 个 suspect（栈字节 178/18493/53385 等数据误读）用"≤128 且 word 对齐"闸门剔除。
+- **诚实边界**：不把指纹当硬证据单独用（线性扫描有假阳性）；未接入生成闭环，避免无证据回归。
+  文档 `docs/ABI_CALL_FINGERPRINT.md`；7 条单测；全量 pytest 211 passed / 11 subtests。
