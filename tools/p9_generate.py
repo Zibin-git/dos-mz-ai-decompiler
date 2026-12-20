@@ -1164,6 +1164,12 @@ def promote_stack_args(functions: list[dict], export: dict,
                 callee_params = split_params(f.get("params", ""))
                 for idx, src in enumerate(reversed(push_srcs[:nargs])):  # push 右→左
                     val = regs.get(src.upper(), src)
+                    # G45b: 栈证据文本偶尔混入 Ghidra 形参声明 (如 "undefined2 *param_1"),
+                    # 直接当实参会 E1058 (typedef 当变量). 这类非标量 token 视为无证据,
+                    # 退化成补 0, 避免把类型名写进调用点.
+                    if re.search(r"\s", val) or re.search(
+                            r"\b(undefined\d*|byte|word|dword|int|char|long|uint|void)\b", val):
+                        val = "0"
                     # 常量传给指针形参时补强转 (C89 int→pointer 报 E1176)
                     decl = callee_params[idx] if idx < len(callee_params) else ""
                     if "*" in decl and re.fullmatch(r"0x[0-9a-fA-F]+|\d+", val):
@@ -1287,6 +1293,78 @@ def abi_call_fingerprint(export: dict, orig_exe: str | None = None) -> dict:
                        "suspect 为线性扫描假阳性, 已剔除, 需 Ghidra 函数体交叉核对")
     except Exception as e:                                    # pragma: no cover
         res["note"] = f"profile failed: {type(e).__name__}: {e}"
+    return res
+
+
+def collapse_synthetic_funcs(functions: list[dict], export: dict,
+                             orig_exe: str | None,
+                             entry_syms: set[str] | None = None) -> dict:
+    """G45: 把「数据假函数」的巨型伪代码体折叠成轻量空桩, 根治 DOS 映像膨胀 (E2120).
+
+    Ghidra 会把数据区 (字库/字符串表/填充) 误标成函数: 入口机器码是 `00 00`
+    (反汇编成 `add [bx+si],al`), size 仅几字节, 但伪代码把同一句赋值重复上千次,
+    生成 1~17 万字符的函数体。这些不是真代码, 编译后撑爆 16 位 DOS 代码段,
+    触发 wlink E2120 (映像 > 1MB)。原程序 edit.exe 只有 178KB, 还原却到 2.19MB,
+    膨胀几乎全来自这类假函数。
+
+    判据 (纯机器证据, 不硬编码样本/函数):
+      1) 伪代码体 > 5000 字符且 size < 64 (膨胀比 > 200);
+      2) 从 orig_exe 读该函数入口机器码, 前 2 字节是 00 00 (数据模式, 非真指令);
+      3) 不是入口符号本身 (entry/main 的 size 也小但伪代码是真启动逻辑)。
+    三条全满足才折叠: 保留函数签名/符号 (3 个假函数确有调用点), 只把 body 换成
+    `return 0;` (这些本就是数据, 语义无意义)。默认关闭, 由开关/闭环显式开启。
+    """
+    res = {"enabled": False, "note": "", "collapsed": [], "kept": [],
+           "est_saved_chars": 0}
+    if not orig_exe or not Path(orig_exe).exists():
+        res["note"] = "no orig_exe"
+        return res
+    try:
+        import machine_flow as mf
+        img = mf.read_mz_image(orig_exe)
+        lb = int(str((export.get("program") or {}).get("load_base", "0x10000")), 16)
+    except Exception as e:                                    # pragma: no cover
+        res["note"] = f"image load: {type(e).__name__}: {e}"
+        return res
+    # orig 名 -> (entry, size) 机器证据
+    meta = {f.get("name"): (f.get("entry"), int(f.get("size") or 0))
+            for f in export.get("functions", [])}
+    entry_syms = set(entry_syms or ())
+    # 入口符号: orig 名是 entry/main 的, 或调用方点名的 f_xxx 都排除.
+    entry_syms |= {f["name"] for f in functions
+                   if (f.get("orig") or "") in ("entry", "main", "_start")}
+    collapsed = []
+    saved = 0
+    for f in functions:
+        orig = f.get("orig")
+        body = f.get("body") or ""
+        if len(body) <= 5000 or f.get("name") in entry_syms:
+            continue
+        info = meta.get(orig)
+        if not info or not info[0]:
+            continue
+        sz = info[1]
+        if sz <= 0 or sz >= 64 or len(body) / sz <= 200:
+            continue
+        try:
+            off = int(str(info[0]), 16) - lb
+        except (ValueError, TypeError):
+            continue
+        if off < 0 or off + 2 > len(img):
+            continue
+        if img[off] != 0 or img[off + 1] != 0:   # 入口非 00 00 -> 真代码, 保留
+            res["kept"].append({"name": f["name"], "orig": orig, "size": sz,
+                                "body_chars": len(body),
+                                "why": "entry bytes not 00 00"})
+            continue
+        saved += len(body)
+        collapsed.append({"name": f["name"], "orig": orig, "size": sz,
+                          "body_chars": len(body)})
+        # body 含外层花括号 (translate_function 产出 { ... }), 必须保留完整结构.
+        f["body"] = "{\n  return 0;\n}\n"
+    res.update(enabled=True, collapsed=collapsed, est_saved_chars=saved,
+               note=("入口 00 00 + 膨胀比>200 的数据假函数 -> 空桩; "
+                     "保留签名/符号, 语义本为数据无损失"))
     return res
 
 
@@ -1970,7 +2048,12 @@ def recover_switch_call_args(functions: list[dict], export: dict,
             if not stack:
                 continue
             # step3: 栈顶往前取 N 个 (倒序 = 形参顺序)
-            caller_pnames = params   # 默认用 callee 形参名; ('s',k) 超界则跳过
+            # G45c: _val_cexpr 的 ('s',k) 分支直接返回 pnames[k] 当 C 表达式,
+            # 必须传**形参名**而非完整声明 (如 "undefined2 *param_1" 会 E1058).
+            caller_pnames = []
+            for p in params:
+                mm = re.search(r"([A-Za-z_]\w*)\s*(?:\[\s*\])?\s*$", p.strip())
+                caller_pnames.append(mm.group(1) if mm else f"param_{len(caller_pnames) + 1}")
             args = []
             for val in reversed(stack[-len(params):]):
                 e = _val_cexpr(val, caller_pnames)
@@ -3433,6 +3516,7 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
           seg_layout: str | None = None, entry_from_jmp: bool = False,
           prune: bool = False, blocks_out: str | None = None,
           budget_lines: int = 2000, drop_data_funcs: bool = False,
+          collapse_synthetic: bool = False,
           main_entry: str | None = None, prune_root: str | None = None,
           int21_json: str | None = None, shadow_mem: bool = False,
           orig_exe: str | None = None, string_xrefs_json: str | None = None,
@@ -3535,6 +3619,12 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
     # 任务2: 把 ret imm16 证据交叉进参数决策审计. 纯审计字段, 不自动改参数;
     # 闭环若要校正须显式 force_unloose 点名 + 真机双跑裁决 (见函数 docstring).
     abi_audit = abi_stack_arg_audit(functions, abi_fp)
+    # G45: 数据假函数折叠 (根因修 E2120: 巨型假函数体撑爆 DOS 1MB 映像).
+    # 默认关闭; 由 CLI --collapse-synthetic / ARL 闭环显式开启. 纯机器证据判据.
+    collapse = (collapse_synthetic_funcs(functions, export, orig_exe)
+                if (collapse_synthetic or hints.get("collapse_synthetic")) else
+                {"enabled": False, "note": "disabled (opt-in)", "collapsed": [],
+                 "est_saved_chars": 0})
     arity_padded = pad_missing_args(functions, allow_zero_arg=force_unloose | pad_zero_calls)
     mark_loose(functions)
     # ARL 闭环旋钮: 覆盖降级决策. force_unloose 只把降级方向拨回; 是否真能
@@ -3773,6 +3863,7 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         "compiler_fingerprint": export.get("compiler_fingerprint", {"conclusion": {"compiler": "unknown", "confidence": "low"}, "note": "导出未含指纹 (老版本或手工导出)"}),
         # A 支: 机器码调用约定指纹 (ret imm16 = 栈参数字节数), 纯 finding 旁证.
         "abi_call_fingerprint": abi_fp,
+        "synthetic_collapse": collapse,
         # 任务2: ret imm16 交叉参数决策的审计 (loose∩callee-clean / 疑似漏参数),
         # 纯审计字段, 不自动改参数; 校正须 force_unloose + 真机双跑裁决.
         "abi_stack_arg_audit": abi_audit,
@@ -3894,6 +3985,8 @@ def main():
     ap.add_argument("--budget-lines", type=int, default=2000, help="段内单 TU 行数预算")
     ap.add_argument("--drop-data-funcs", action="store_true",
                     help="丢弃落在数据段里的假函数 (Ghidra 把字符串当指令, edit 实测 328 个)")
+    ap.add_argument("--collapse-synthetic", action="store_true",
+                    help="G45: 折叠数据假函数的巨型伪代码体为空桩 (入口 00 00 + 膨胀比>200, 根治 E2120)")
     ap.add_argument("--main-entry", help="main_entry.json (G29 CRT 签名锁定的 user main 作 prune 根)")
     ap.add_argument("--prune-root", help="显式指定裁剪根 (C 符号 f_xxxx 或 Ghidra 原名 FUN_xxxx)")
     ap.add_argument("--int21-json", help="int21_recover.py 产出的 JSON (G20: 并入报告 dos_int21)")
@@ -3910,6 +4003,7 @@ def main():
                 entry_from_jmp=args.entry_from_jmp, prune=args.prune,
                 blocks_out=args.blocks_out, budget_lines=args.budget_lines,
                 drop_data_funcs=args.drop_data_funcs,
+                collapse_synthetic=args.collapse_synthetic,
                 main_entry=args.main_entry, prune_root=args.prune_root,
                 int21_json=args.int21_json, string_xrefs_json=args.string_xrefs,
                 shadow_mem=args.shadow_mem, orig_exe=args.orig_exe,

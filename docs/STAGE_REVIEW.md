@@ -458,3 +458,25 @@
   纯审计接入 report (loose∩callee-clean / 疑似漏参数 / 寄存器参数解释三类清单), 零副作用,
   校正须 force_unloose 点名+真机裁决。find verdict=insufficient (无校正空间)。5 单测。
 - **验证**: 全量 pytest 220 passed / 11 subtests (原 211 + 9 新单测)。
+
+### A7: E2120 攻关 — 从根上生成 DOS 可执行文件（2026-12-20）
+
+- **定性**: 查 Watcom Linker Guide 诊断 2120 = 16 位 DOS 映像 > 1MB (非 640KB/单段64K).
+  `wlink option map` 实测还原 Memory size 2,293,627B (2.19MB) vs 原版 edit.exe 178KB,
+  膨胀 12.8 倍, 全在 CODE 段. 上 DOS extender 只掩盖症状, 拒绝.
+- **根因**: Ghidra 把数据区当代码, 生成 138 个巨型假函数 (入口机器码 00 00 =
+  `add [bx+si],al`, size 6-34B 却 1-17 万字符伪代码, 膨胀比 4000-26000), 合计 752 万
+  字符撑爆代码段. 即上轮 EDIT_74_STUBS_TRIAGE 的"数据假函数", 今才认清是 E2120 根源.
+- **修复 G45**: `p9_generate.collapse_synthetic_funcs` 三判据 (body>5000 且 size<64 且
+  ratio>200; 入口字节 00 00; 非入口符号) 全满足才折叠为空桩 `{ return 0; }`, 保留签名
+  (3 个假函数有真调用点). CLI `--collapse-synthetic` 默认关闭. edit 折叠 138 个, 源码
+  855万→103万字符 (-88%); find 命中 0 (无误伤).
+- **顺带修 G45b/c**: 折叠暴露两个 G41 补参 bug — promote_stack_args 栈证据混入类型名
+  (E1058) + recover_switch_call_args 把完整声明当 pnames 传 _val_cexpr 生成
+  `undefined2 *param_1` 非法实参. 均改为提取纯形参名/非标量补 0.
+- **同口径验证**: 折叠前 compile=False/stub74/link=False/E2120 YES; 折叠后
+  compile=True/stub77/link=True(rc=0)/E2120 NO. 生成 DOS exe 130,742B (镜像 80KB),
+  比原版 178KB 还小. find 无回归. 7 单测, 全量 227 passed.
+- **诚实边界**: 折叠的是数据假函数 (入口 00 00 + 高膨胀), 不损失真代码语义; 但
+  **不声称字节 parity 已证明** — 本轮只解决"能生成 DOS exe", 真机双跑是下一步.
+  5 个边界函数 (入口非 00 00) 保守保留; 77 桩属编译层, 与 E2120 无关.
