@@ -192,3 +192,21 @@ DOS 装不下, 这是另一码事, 没动。任务2 原本想用 ret imm16 直�
 按原样嵌进去, 结果编译又超段了, 拿不到 exe 对照。诚实话: 这是进程内模拟器证据,
 不是真机 DOSBox-X(被沙箱拦了); 崩溃是硬事实, 但"缺 shadow-mem"只是根因方向还没证死。
 文档 docs/DUAL_RUN_BYTE_ALIGN.md。
+
+## P13-G47 — 影子 DGROUP × 分片编译（shadow-mem 兼容 edit 大样本，2026-12-20）
+
+| 检查点 | 主题 | 运行/验证证据 | finding / 下一步 |
+|---|---|---|---|
+| G47 | shadow-mem + 分片编译 | emit_parts 支持 shadow 别名宏/reloc/零初始化; build 大样本 shadow 走分片; far-code 启动桩 (para BEGDATA SHADOW→DGROUP:0000, far entry_, _big_code_); link_shadow_objs 自动补桩 (clibm); edit: compile_ok=True 19 片 stub=76 asm/link ok exe 129,154B | shadow 版 exe 可用; 4 单测, 全量 240 passed |
+| G47-A/B | shadow 对照双跑 | 5000→30000 指令: G45 无 shadow 第 1246 条取指 0x2768B 崩; G47 shadow 不崩, 13590 条启动(BSS清零)→entry_, 带 real_int21 发 INT21 [4AA8,3000] vs orig [4A12,3000,...], 30000 条上限仍 both_running | 根因方向获支持; 新障碍: DS=PSP 语义/Ghidra far 回调指针 2 字节截断 (36382 条跳 0:2B60) |
+
+大白话: 上次卡在"开 shadow 就编译超段、拿不到 exe"。这次让 shadow 大样本走分片,
+但模型从 large 换成 medium(far code + near data): large 会把数据指针也变 far, 启动代码
+直接跑飞; medium 代码分多段能装下, 数据还是 2 字节 near, 和影子 DGROUP 偏移对得上。
+又踩了两个 wlink 坑: clib 的 _NULL 会抢 DGROUP 头部, 代码段非对齐结尾会让 DGROUP 有 4
+字节组偏移 —— 用 para + BEGDATA + 首目标文件放 SHADOW, map 实测落 DGROUP:0000。
+A/B 结果: 无 shadow 版 1246 条就崩; shadow 版 30000 条不崩, 进到 entry_ 并真的发出
+INT21(4A/30, AH 与原版一致), 原根因方向被证实。诚实话: 还没对齐 —— recon 入口 DS 被
+设成 DGROUP 而原版用 PSP(4AA8 vs 4A12), 以及退出回调 far 指针被 Ghidra 当 2 字节 int 再
+转 far 指针导致跳到 0000:2B60 执行全 0; 这是 recon C 近似边界, 不是 shadow 问题。
+文档 docs/G47_SHADOW_CHUNKED.md。

@@ -2590,20 +2590,32 @@ def emit_parts(functions: list[dict], order: list[str], smap: dict[str, str],
                seg_names: list[str] | None = None,
                ptr_globals: set[str] | None = None,
                zero_init_locals: bool = False,
-               volatile_locals: set[str] | None = None) -> list[str]:
+               volatile_locals: set[str] | None = None,
+               shadow_globals: dict[str, dict] | None = None,
+               code_relocs: list[dict] | None = None,
+               zero_init_globals: bool = False,
+               emit_main: bool = True) -> list[str]:
     """大程序分片发射: 每个 TU 只定义 chunk 个函数, 其余用 extern 声明.
 
     groups/seg_names 给出时按二级制的段表分组, 每片打 `#pragma code_seg`
     → 一个功能块 = 一个独立 64KB 段 (P12-b); 否则退回按累计行数分片 (G24 兜底).
+    shadow_globals / code_relocs / zero_init_globals / emit_main 供「影子 DGROUP +
+    分片」组合使用 (G47): 每片都要有 DGROUP 命名全局别名宏 (宏是 TU 局部), 实体的
+    定义只放首片; emit_main=False 时由 asm 启动桩直接调 entry_, 不生成 CRT main.
     """
     by_name = {f["name"]: f for f in functions}
     gnames = {sym for sym in smap.values() if sym.startswith("g_")}
     gnames |= set(globals_extra or [])
+    sh = shadow_globals or {}
+    gnames -= set(sh)
     chunks = groups if groups is not None else plan_chunks(order, functions, target_lines)
     chunks = chunks or [[]]
     parts: list[str] = []
     for idx, names in enumerate(chunks):
         out = [PRELUDE]
+        for sym, spec in sorted(sh.items()):
+            out.append(f"#define {sym} (*( {spec['ctype']} *)0x{spec['off']:04x})  "
+                       f"/* {spec['src']} @DGROUP:{spec['off']:04x} */")
         if seg_names and idx < len(seg_names):
             out.append(f'#pragma code_seg ("{seg_names[idx]}")   /* 段级功能块 */')
         out.append(f"/* ---- part {idx + 1}/{len(chunks)} ---- */")
@@ -2615,12 +2627,32 @@ def emit_parts(functions: list[dict], order: list[str], smap: dict[str, str],
         ptrs = ptr_globals or set()
         for g in sorted(gnames):
             decl = "unsigned short *" if g in ptrs else "unsigned char "
-            out.append(f"{decl}{g};" if idx == 0 else f"extern {decl}{g};")
+            init = " = 0" if (zero_init_globals and idx == 0) else ""
+            out.append(f"{decl}{g}{init};" if idx == 0 else f"extern {decl}{g};")
         # P13-G43b: INT21 asm thunk 捕获的 FLAGS 全局. emit_c(单段) 在 2236 行定义,
         # 但分段路径 emit_parts 漏了 → 用了 dos_flags 的 part 全部 E1011 未声明而桩化
         # (edit round1 60 处). 与 g_* 同构: 首片定义, 其余片 extern, 链接期共享同一符号.
         out.append("unsigned short dos_flags = 0;" if idx == 0
                    else "extern unsigned short dos_flags;")
+        if idx == 0 and code_relocs is not None:
+            # G31: 影子 DGROUP 代码指针重定位 (启动桩在 entry_ 之前调用)
+            stubs = []
+            for r in code_relocs:
+                if r["sym"].startswith("stub_ret_") and r["sym"] not in {x["sym"] for x in stubs}:
+                    stubs.append(r)
+            for r in stubs:
+                off = int(r["sym"].split("_")[-1], 16)
+                out.append(f"/* G31b: 原镜像 @0x{off:04x} 为裸 ret 空桩, 生成同语义函数 */")
+                out.append(f"long {r['sym']}(void) {{ return; }}")
+            out.append("/* G31 code-pointer relocation (DGROUP -> recon symbols) */")
+            out.append("void relocate_code_tables(void)")
+            out.append("{")
+            for r in code_relocs:
+                out.append(f"    *(unsigned short *)0x{r['off']:04x} = "
+                           f"(unsigned short)(void *){r['sym']};  "
+                           f"/* {r['orig']} @0x{r['orig_off']:04x} [{r.get('kind','')}] */")
+            out.append("    return;")
+            out.append("}")
         if idx == 0 and strings:
             out.append("/* 字符串常量表: 从 exe 字符串区恢复 (xref 未绑定) */")
             out.extend(strings)
@@ -2644,7 +2676,7 @@ def emit_parts(functions: list[dict], order: list[str], smap: dict[str, str],
                     body = postprocess_locals(body, zero_init=zero_init_locals, volatile=_vol)
                 out.append(body)
             out.append("")
-        if idx == 0:
+        if idx == 0 and emit_main:
             if main_sym and main_sym in by_name:
                 out.append(f"int main(void) {{ {_main_invocation(by_name[main_sym])}; return 0; }}")
             else:
@@ -2659,12 +2691,15 @@ def watcom_root() -> Path:
     return penv.watcom_root()
 
 
-def compile_cc(c_path: Path, work: Path, timeout: int = 300, model: str = "-ms") -> dict:
+def compile_cc(c_path: Path, work: Path, timeout: int = 300, model: str = "-ms",
+               flags: list[str] | None = None) -> dict:
     work.mkdir(parents=True, exist_ok=True)
     obj = work / (c_path.stem + ".obj")
     try:
-        p = subprocess.run([str(penv.watcom_bin(tool="wcc")), "-0", model, "-zq", "-w0", "-e100",
-                            "-fo=" + str(obj), str(c_path)],
+        cmd = [str(penv.watcom_bin(tool="wcc")), "-0", model, "-zq", "-w0", "-e100"]
+        cmd += list(flags or [])
+        cmd += ["-fo=" + str(obj), str(c_path)]
+        p = subprocess.run(cmd,
                            cwd=str(work), env=wcc_env(), capture_output=True, text=True,
                            errors="replace", timeout=timeout)
     except (FileNotFoundError, OSError) as e:
@@ -3370,15 +3405,30 @@ def real_int21_decls(svc: dict) -> str:
 
 
 def emit_shadow_asm(lay: dict, svc: dict | None = None,
-                    call_relocs: bool = False) -> str:
+                    call_relocs: bool = False,
+                    large_code: bool = False) -> str:
     """生成无 CRT 的启动桩汇编 (wasm): 布置 SHADOW 段 + 自建栈 + 调 entry_.
 
     svc 非 None 时追加 INT 21h thunk: 每个 AH 一个近过程, `mov ah,NN; int 21h; ret`.
     由 C 侧直调, 不经函数指针, 避免破坏 DS/DX/BX 的 DOS 入参寄存器。
+    large_code=True (G47): 分片影子构建用 far code 的 medium model (-mm: far code
+    + near data), C 代码分布在多个 far 代码段, entry_/relocate_code_tables_ 必须
+    按 far 外部符号调用, 并定义 wcc far-code 生成代码引用的 `_big_code_` 标记
+    (对应 near-code small model 的 _small_code_)。不用 large model (-ml) 是因为
+    large 的数据指针也变 far, 会让伪代码里的 near 绝对偏移/函数指针调用跑飞。
     """
     init: bytes = lay["init_bytes"]
     tail = lay["window"] - len(init)
-    lines = ["DGROUP group SHADOW", "SHADOW segment word public 'DATA'"]
+    # G47: far-code 分片链接会拉 clib, 其 _NULL/_AFTERNULL (BEGDATA) 排在
+    # DGROUP 头部, SHADOW(DATA 类) 被挤到 DGROUP:0022 → 绝对偏移别名全错位.
+    # 把 SHADOW 放进 BEGDATA 类且作为首个目标文件, 再用 para 对齐: 否则前一段
+    # 代码以非段对齐地址结尾时 (如 ...004) wlink 会给 DGROUP 一个非零组偏移
+    # (DGROUP 1c90:0004), near 偏移整体 +4, 绝对偏移别名依然错位.
+    # 实测 (para + BEGDATA + 首对象) SHADOW 落在 DGROUP:0000.
+    shadow_align = "para" if large_code else "word"
+    shadow_class = "BEGDATA" if large_code else "DATA"
+    lines = ["DGROUP group SHADOW",
+             f"SHADOW segment {shadow_align} public '{shadow_class}'"]
     for i in range(0, len(init), 16):
         chunk = init[i:i + 16]
         lines.append("    db " + ",".join(f"0{b:02X}h" for b in chunk))
@@ -3388,13 +3438,13 @@ def emit_shadow_asm(lay: dict, svc: dict | None = None,
         "SHADOW ends",
         "_TEXT segment word public 'CODE'",
         "    assume cs:_TEXT, ds:DGROUP, ss:DGROUP",
-        "    extrn entry_:near",
+        f"    extrn entry_:{'far' if large_code else 'near'}",
     ]
     if call_relocs:
-        lines.append("    extrn relocate_code_tables_:near")
+        lines.append(f"    extrn relocate_code_tables_:{'far' if large_code else 'near'}")
     lines += [
         "    public _cstart_",
-        "    public _small_code_",
+        f"    public _{'big' if large_code else 'small'}_code_",
         "_cstart_ proc near",
         "    mov bx, DGROUP",
         "    mov es, bx",
@@ -3414,7 +3464,7 @@ def emit_shadow_asm(lay: dict, svc: dict | None = None,
         "    mov ax, 4c00h",
         "    int 21h",
         "_cstart_ endp",
-        "_small_code_ label byte",
+        f"_{'big' if large_code else 'small'}_code_ label byte",
         "_TEXT ends",
         "    end",
     ]
@@ -3479,21 +3529,70 @@ def assemble_shadow(work: Path, asm_text: str, timeout: int = 120) -> dict:
 
 
 def link_shadow(start_obj: str, objs: list[str], out_exe: Path, work: Path,
-                timeout: int = 300) -> dict:
+                timeout: int = 300, libraries: list[str] | None = None) -> dict:
     """无 CRT 链接: 启动桩对象排第一 → SHADOW 段固定在 DGROUP:0; 默认库只按需
-    拉 __U4D 等算术助手, 不会拉 cstart ( _cstart_ 已由 asm 定义 )."""
+    拉 __U4D 等算术助手, 不会拉 cstart ( _cstart_ 已由 asm 定义 ).
+    libraries (G47): far-code 分片目标必须显式列库 (medium→clibm), 否则 wcc 对象
+    里的默认库指令未被 wlink 采纳, outp/inp/__U4M 等未定义 (实测)。"""
     w = watcom_root()
     mp = work / "shadow.map"
     cmd = [str(penv.watcom_bin(w, tool="wlink")), "format", "dos",
            "libpath", str(w / "lib286" / "dos"), "libpath", str(w / "lib286"),
-           "option", "start=_cstart_", "option", f"map={mp}",
-           "name", str(out_exe), "file", ",".join([start_obj] + objs)]
+           "option", "start=_cstart_", "option", f"map={mp}"]
+    for lib in libraries or []:
+        cmd += ["library", lib]
+    cmd += ["name", str(out_exe), "file", ",".join([start_obj] + objs)]
     p = subprocess.run(cmd, cwd=str(work), env=wcc_env(), capture_output=True,
                        text=True, errors="replace", timeout=timeout)
     txt = (p.stdout or "") + (p.stderr or "")
     ok = p.returncode == 0 and out_exe.exists() and out_exe.stat().st_size > 0
     return {"ok": ok, "returncode": p.returncode,
-            "map": str(mp) if mp.exists() else None, "tail": txt[-800:]}
+            "map": str(mp) if mp.exists() else None, "tail": txt[-1500:]}
+
+
+def link_shadow_objs(start_obj: str, objs: list[str], out_exe: Path, work: Path,
+                      timeout: int = 300, retries: int = 12,
+                      cflags: list[str] | None = None,
+                      library: str = "clibl", model: str = "-ml") -> dict:
+    """影子分片链接 + 未定义符号自动补桩 (与 link_objs 同构, 走 link_shadow).
+
+    library/model: 分片模型对应库 (medium=-mm→clibm, large=-ml→clibl). G47 影子
+    分片用 medium (far code + near data): code 跨段以满足 64KB 上限, 数据指针保持
+    2 字节 near, 与 Ghidra 伪代码/DGROUP 绝对偏移别名的 near 语义一致 (large 的
+    far 指针会让启动代码 far call 跳到垃圾段, 实测)。
+    """
+    extra_c = work / "shadow_linkstub.c"
+    extra_obj = None
+    known: set[str] = set()
+    for _ in range(retries + 1):
+        cmd_objs = objs + ([str(extra_obj)] if extra_obj else [])
+        res = link_shadow(start_obj, cmd_objs, out_exe, work, timeout=timeout,
+                          libraries=[library])
+        tail = res.get("tail") or ""
+        if res["ok"]:
+            return res
+        undef = sorted(set(UNDEF_RE.findall(tail)))
+        undef = [u for u in undef if (not u.startswith("__") or u == "__STK")]
+        new = [u for u in undef if u not in known]
+        if not undef or not new:
+            return res
+        known |= set(new)
+        idents = sorted({_c_ident(u) for u in known if _c_ident(u)})
+        if not idents:
+            return res
+        body = [PRELUDE, "/* 影子分片链接期自动补桩: Ghidra 内建/未导出助手 (累积) */"]
+        for u in idents:
+            body.append(f"long {u}();")
+        body.append("")
+        for u in idents:
+            body.append(f"long {u}() {{ return 0; }}")
+        extra_c.write_text("\n".join(body) + "\n", encoding="utf-8")
+        r = compile_cc(extra_c, work, model=model, flags=cflags)
+        if not r["obj"]:
+            return {**res, "tail": (tail + "\n[stub compile failed] "
+                                    + str(r["errors"][:2]))[-1500:]}
+        extra_obj = r["obj"]
+    return {"ok": False, "returncode": -1, "tail": "shadow linkstub retries exhausted"}
 
 
 def parse_shadow_map(map_path: str | Path) -> dict:
@@ -3503,7 +3602,7 @@ def parse_shadow_map(map_path: str | Path) -> dict:
     except OSError:
         return {}
     info: dict = {}
-    m = re.search(r"^SHADOW\s+DATA\s+DGROUP\s+([0-9a-fA-F]{4}):([0-9a-fA-F]{4})\s+([0-9a-fA-F]{8})",
+    m = re.search(r"^SHADOW\s+(?:BEGDATA|DATA)\s+DGROUP\s+([0-9a-fA-F]{4}):([0-9a-fA-F]{4})\s+([0-9a-fA-F]{8})",
                   txt, re.M)
     if m:
         info["shadow_para"] = int(m.group(1), 16)
@@ -3733,26 +3832,42 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
     work = out_path.parent / "build"
     history = []
     total_lines = sum(len(f["body"].splitlines()) for f in functions)
+    total_chars = sum(len(f["body"]) for f in functions)
     groups = seg_names = None
-    if blocks and not shadow_mem:
+    if blocks:
         groups, seg_names = plan_block_chunks(order, functions, blocks, budget_lines)
-    chunked = total_lines > 40000 or groups is not None
-    if shadow_mem and chunked:
-        raise ValueError("--shadow-mem 仅支持单段可容纳的样本 (总行数 >40000 需先裁剪)")
+    if shadow_mem:
+        # G47: 影子模式小样本仍走单 TU (small model, 既有行为不变, 如 find 约 9 万字符);
+        # 大样本 (edit 折叠后仍约 98 万字符, 单 TU 代码段 >64KB 必撞 E1118) 走分片
+        # large model + shadow 启动桩. 判据用源码体量估算代码段上限 (约 4 字符/C 字节).
+        chunked = total_lines > 40000 or total_chars > 200000
+        if not chunked:
+            groups = seg_names = None
+    else:
+        chunked = total_lines > 40000 or groups is not None
     parts: list[str] = []
     part_paths: list[Path] = []
     link_info = None
+    shadow_build = None
     part_cache: dict[str, tuple[int, str | None, bool]] = {}
     if chunked:
         n_parts = len(groups) if groups else len(plan_chunks(order, functions))
         part_paths = [out_path.with_name(f"{out_path.stem}_p{i + 1}.c") for i in range(n_parts)]
         for rnd in range(max_rounds):
             parts = emit_parts(functions, order, smap, stubbed, main_sym,
-                               string_table(export), globals_extra=extra_globals,
+                               None if shadow_mem else string_table(export),
+                               globals_extra=extra_globals,
                                groups=groups, seg_names=seg_names,
                                ptr_globals=ptr_globals,
                                zero_init_locals=zero_init_locals,
-                               volatile_locals=volatile_locals)
+                               volatile_locals=volatile_locals,
+                               shadow_globals=(shadow_globals if shadow_mem else None),
+                               code_relocs=(code_relocs if shadow_mem else None),
+                               zero_init_globals=bool(shadow_mem))
+            if svc:
+                parts = [p.replace("#include <dos.h>",
+                                   real_int21_decls(svc) + "\n#include <dos.h>", 1)
+                         for p in parts]
 
             if len(part_paths) != len(parts):
                 part_paths = [out_path.with_name(f"{out_path.stem}_p{i + 1}.c")
@@ -3766,7 +3881,10 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
                 if prev and prev[0] == h and prev[2] and prev[1]:
                     objs.append(prev[1])
                     continue
-                r = compile_cc(cpath, work, model="-ml")
+                # G47: 影子分片用 medium model (far code/near data), 普通分片用 large.
+                part_model = "-mm" if shadow_mem else "-ml"
+                r = compile_cc(cpath, work, model=part_model,
+                               flags=["-s"] if shadow_mem else None)
                 part_cache[str(cpath)] = (h, r["obj"], bool(r["obj"]))
                 all_errs += len(r["errors"])
                 ranges = function_ranges(text)
@@ -3777,9 +3895,36 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
             history.append({"round": rnd + 1, "errors": all_errs,
                             "bad_functions": sorted(bad)[:20], "parts": len(parts)})
             if all_errs == 0 and objs:
-                link_info = link_objs(objs, work / "new.exe", work)
-                if link_info["ok"]:
-                    break
+                if shadow_mem:
+                    # G47: far 代码段 + shadow 启动桩 (far call entry_) + 无 CRT 链接
+                    lay = dict(shadow_lay)
+                    init_bytes = lay.pop("init_bytes")
+                    asm_res = assemble_shadow(work, emit_shadow_asm(
+                        {**lay, "init_bytes": init_bytes}, svc,
+                        call_relocs=bool(code_relocs), large_code=True))
+                    link_info = None
+                    if asm_res["ok"]:
+                        link_info = link_shadow_objs(asm_res["obj"], objs,
+                                                     work / "new.exe", work,
+                                                     cflags=["-s"],
+                                                     library="clibm", model="-mm")
+                    shadow_build = {
+                        "asm_ok": asm_res["ok"], "asm_tail": asm_res["tail"][-300:],
+                        "link": link_info,
+                        "ok": bool(link_info and link_info.get("ok")),
+                        "far_code": True,
+                    }
+                    if link_info and link_info.get("map"):
+                        shadow_build["map"] = parse_shadow_map(link_info["map"])
+                    if shadow_build["ok"]:
+                        break
+                    # 链接失败不是函数级错误 (无 bad_functions), 再桩化无意义
+                    if not bad:
+                        break
+                else:
+                    link_info = link_objs(objs, work / "new.exe", work)
+                    if link_info["ok"]:
+                        break
             if not bad:
                 break
             stubbed |= bad
@@ -3789,7 +3934,6 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         r = {"ok": ok, "errors": [], "obj": obj_path}
     else:
         pass
-    shadow_build = None
     if not chunked:
         # G23 影子模式: 不用 CRT(main/cstart), 由 asm 启动桩建好原 DGROUP 镜像后
         # 直接调 entry_; 编译加 -s 去掉 __STK 栈检查 (栈由启动桩自管).
@@ -3944,9 +4088,13 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
             sl.update({"asm_ok": shadow_build.get("asm_ok"),
                        "map": shadow_build.get("map") or {},
                        "link_ok": shadow_build.get("ok")})
+            if shadow_build.get("far_code"):
+                sl["far_code"] = True
             if not shadow_build.get("ok"):
                 sl["asm_tail"] = (shadow_build.get("asm_tail") or "")[-300:]
                 sl["link_tail"] = ((shadow_build.get("link") or {}).get("tail") or "")[-300:]
+        sl["code_model"] = ("medium-chunked" if chunked else "small-single")
+        sl["parts"] = len(parts) if chunked else 1
         result["shadow"] = sl
     if int21_json:
         d = json.loads(Path(int21_json).read_text(encoding="utf-8"))
