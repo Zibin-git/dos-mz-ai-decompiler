@@ -109,6 +109,13 @@ def normalize(pc: str) -> str:
     pc = re.sub(r"\b__cdecl16(near|far)\b|\b__cdecl\b|\b__stdcall\b|\b_far\b|\bfar\b", "", pc)
     # Ghidra 寄存器伪变量: 保留声明, 但保证类型可编译
     pc = re.sub(r"\bcode \*", "code *", pc)
+    # P13-G43a: Ghidra 把「代码指针数组元素的字节写」误译成 `(code)((char)x+y)`.
+    # PRELUDE 里 `code` 是函数类型 `typedef long code();` (非标量), 强转必触发
+    # WATCOM E1037 "Type cast must be a scalar type" → 整个函数被桩化 (edit 92 处).
+    # 证据: 全程序 `(code)(` 100% 出现在赋值右值 `p[i] = (code)((char)...)` (字节算术),
+    # 没有一处是合法函数指针构造 (合法形态是 `(code *)`). 因此裸 `(code)(` → `(char)(`
+    # 安全; `(code *)` / `(*(code *))` 不在此正则内, 间接调用语义不变.
+    pc = re.sub(r"\(code\)\(", "(char)(", pc)
     # halt_baddata() → 死循环
     pc = re.sub(r"\bhalt_baddata\s*\(\s*\)", "while (1) { }", pc)
     # undefined 系列
@@ -1280,6 +1287,69 @@ def abi_call_fingerprint(export: dict, orig_exe: str | None = None) -> dict:
                        "suspect 为线性扫描假阳性, 已剔除, 需 Ghidra 函数体交叉核对")
     except Exception as e:                                    # pragma: no cover
         res["note"] = f"profile failed: {type(e).__name__}: {e}"
+    return res
+
+
+def abi_stack_arg_audit(functions: list[dict], abi_fp: dict) -> dict:
+    """任务2: 把 A 支 ret imm16 证据交叉进参数决策, 但只审计、不自动改参数.
+
+    为什么不能直接拿 `ret imm16` 校正 loose 参数 (edit 实测证据):
+      - edit 主导约定是 caller_clean (cdecl), callee-clean 函数 80 个与 102 个
+        loose 函数 **零交集** → 对 loose 没有可用证据;
+      - 80 个 callee-clean 中 68 个 `stack_bytes != ghidra_n*2`, 因为 Watcom
+        __watcall 前 4 参走 AX/DX/BX/CX **不占栈**, 栈字节数 != 参数总数*2;
+        直接相除会系统性误判 (G41 补 0 回归的前车之鉴).
+    因此本函数把证据整理成三类可追溯清单, 供 ARL 闭环/人工判断, 默认不驱动
+    任何降级/提升 (零回归). 闭环若要校正, 需通过 hints.force_unloose 显式点名,
+    并以真机双跑差异为唯一裁决.
+    """
+    res = {"enabled": False, "verdict": "insufficient", "note": "",
+           "loose_with_stack_evidence": [], "missing_stack_args": [],
+           "register_arg_explained": 0, "loose_total": 0, "callee_clean_total": 0}
+    if not abi_fp.get("enabled"):
+        res["note"] = "abi fingerprint unavailable"
+        return res
+    res["enabled"] = True
+    clean = [r for r in (abi_fp.get("callee_clean_funcs") or []) if not r.get("suspect")]
+    by_name = {f.get("name"): f for f in functions}
+    res["callee_clean_total"] = len(clean)
+    loose_names = [f.get("name") for f in functions if f.get("loose")]
+    res["loose_total"] = len(loose_names)
+    loose_set = set(loose_names)
+    # entry(hex) -> 记录; 用 Ghidra 原名匹配 (clean 里 name 是 FUN_xxxx, functions 是 f_xxxx)
+    for r in clean:
+        nm = r.get("name") or ""
+        f = by_name.get(nm)
+        if f is None:
+            # 名称映射: FUN_xxxx -> f_xxxx (build 里 smap 的约定)
+            suffix = nm.split("_")[-1]
+            f = by_name.get("f_" + suffix)
+        if f is None:
+            continue
+        sb = r.get("stack_arg_bytes") or 0
+        nparams = len(split_params(f.get("params", "")))
+        if f.get("name") in loose_set:
+            res["loose_with_stack_evidence"].append({
+                "name": f["name"], "stack_arg_bytes": sb,
+                "note": "loose 函数有 callee-clean 栈字节证据; 可人工/闭环核对参数个数"})
+        if nparams == 0 and sb >= 2:
+            res["missing_stack_args"].append({
+                "name": f["name"], "stack_arg_bytes": sb,
+                "note": "Ghidra 0 形参但机器码明确 callee 清栈; 疑似漏栈参数"})
+        elif nparams * 2 > sb and sb >= 0:
+            # 形参多于栈字节/2 → 多余的那部分是寄存器参数 (不占栈), 属正常 ABI 现象
+            res["register_arg_explained"] += 1
+    if res["loose_with_stack_evidence"]:
+        res["verdict"] = "actionable"
+        res["note"] = ("loose ∩ callee-clean 有交集, 存在可校正参数; "
+                       "仍须真机双跑裁决, 本函数不自动改参数")
+    elif res["missing_stack_args"]:
+        res["verdict"] = "evidence_only"
+        res["note"] = ("无 loose 可校正, 但有 0 形参+栈字节证据的疑似漏参数; "
+                       "只标注不自动提升 (避免无证据回归)")
+    else:
+        res["note"] = ("loose 与 callee-clean 无交集且无漏参数证据; "
+                       "ret imm16 对当前参数决策无可用校正力")
     return res
 
 
@@ -2463,6 +2533,11 @@ def emit_parts(functions: list[dict], order: list[str], smap: dict[str, str],
         for g in sorted(gnames):
             decl = "unsigned short *" if g in ptrs else "unsigned char "
             out.append(f"{decl}{g};" if idx == 0 else f"extern {decl}{g};")
+        # P13-G43b: INT21 asm thunk 捕获的 FLAGS 全局. emit_c(单段) 在 2236 行定义,
+        # 但分段路径 emit_parts 漏了 → 用了 dos_flags 的 part 全部 E1011 未声明而桩化
+        # (edit round1 60 处). 与 g_* 同构: 首片定义, 其余片 extern, 链接期共享同一符号.
+        out.append("unsigned short dos_flags = 0;" if idx == 0
+                   else "extern unsigned short dos_flags;")
         if idx == 0 and strings:
             out.append("/* 字符串常量表: 从 exe 字符串区恢复 (xref 未绑定) */")
             out.extend(strings)
@@ -3457,6 +3532,9 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
                    if orig_exe else None)
     # A 支: 调用约定机器码指纹 (只写 report, 不参与生成), 供大程序主/子调用关系追溯.
     abi_fp = abi_call_fingerprint(export, orig_exe)
+    # 任务2: 把 ret imm16 证据交叉进参数决策审计. 纯审计字段, 不自动改参数;
+    # 闭环若要校正须显式 force_unloose 点名 + 真机双跑裁决 (见函数 docstring).
+    abi_audit = abi_stack_arg_audit(functions, abi_fp)
     arity_padded = pad_missing_args(functions, allow_zero_arg=force_unloose | pad_zero_calls)
     mark_loose(functions)
     # ARL 闭环旋钮: 覆盖降级决策. force_unloose 只把降级方向拨回; 是否真能
@@ -3695,6 +3773,9 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         "compiler_fingerprint": export.get("compiler_fingerprint", {"conclusion": {"compiler": "unknown", "confidence": "low"}, "note": "导出未含指纹 (老版本或手工导出)"}),
         # A 支: 机器码调用约定指纹 (ret imm16 = 栈参数字节数), 纯 finding 旁证.
         "abi_call_fingerprint": abi_fp,
+        # 任务2: ret imm16 交叉参数决策的审计 (loose∩callee-clean / 疑似漏参数),
+        # 纯审计字段, 不自动改参数; 校正须 force_unloose + 真机双跑裁决.
+        "abi_stack_arg_audit": abi_audit,
         "switch_recovery": switch_recovery,
         "functions_total": len(export.get("functions", [])),
         "functions_translated": len(functions), "skipped": len(skipped),

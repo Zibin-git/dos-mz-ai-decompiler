@@ -440,3 +440,21 @@
   edit 的 9 个 suspect（栈字节 178/18493/53385 等数据误读）用"≤128 且 word 对齐"闸门剔除。
 - **诚实边界**：不把指纹当硬证据单独用（线性扫描有假阳性）；未接入生成闭环，避免无证据回归。
   文档 `docs/ABI_CALL_FINGERPRINT.md`；7 条单测；全量 pytest 211 passed / 11 subtests。
+
+### A6: 任务1+2 — edit 桩化修复 + 指纹审计接入（2026-12-20）
+
+- **任务1 (G43, 修 edit 桩)**: 定位 edit 分段构建两个系统性 bug——① `(code)((char)x+y)`
+  误增强转 (code 是函数类型非标量, E1037×92); ② `emit_parts` 漏声明 `dos_flags`
+  (单段 emit_c 有, 分段没有, E1011×60)。normalize() 裸 `(code)(`→`(char)(` (不动 `(code *)`);
+  emit_parts 首片定义/其余 extern 声明 dos_flags。同口径对比 (git stash + max_rounds=10):
+  stub **124→74**, round1 错误 667→608, E1037/dos_flags 归零, 编译错误 round7 清零。
+  find 无回归 (compile_ok/stub 2)。4 单测。
+- **诚实边界**: edit 仍 compile_ok=False, 失败转为链接期 `E2120 application too large
+  to run under DOS` (分段超 DOS 内存模型), 独立问题未解决; 剩余 74 桩是本轮机制外的
+  复杂函数, 边际收益递减, 不深挖以免回归。fitness/parity 无从谈起, 记 no parity。
+- **任务2 (G44, 指纹接入)**: 真机数据否定"ret imm16 直接校正 loose"——edit 主导
+  caller_clean, 80 callee-clean 与 102 loose 零交集, 68/80 因 Watcom 寄存器参数不占栈
+  使 `stack_bytes≠形参数*2`, 直接相除会误判 (G41 补0 教训)。改为 `abi_stack_arg_audit()`
+  纯审计接入 report (loose∩callee-clean / 疑似漏参数 / 寄存器参数解释三类清单), 零副作用,
+  校正须 force_unloose 点名+真机裁决。find verdict=insufficient (无校正空间)。5 单测。
+- **验证**: 全量 pytest 220 passed / 11 subtests (原 211 + 9 新单测)。
