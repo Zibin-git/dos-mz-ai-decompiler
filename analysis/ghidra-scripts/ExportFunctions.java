@@ -323,6 +323,105 @@ public class ExportFunctions extends GhidraScript {
      *     0x11e8f 这类内部调用链), 直到没有新目标.
      * 返回新建函数入口十六进制列表 (写入 JSON pointer_table_functions 供审计).
      */
+    /**
+     * G48: 解析原 exe 的 MZ 重定位表, 找出所有 "段字裸值 == e_cs" 的 far 指针
+     * (即 far 代码指针), 计算其在 Ghidra 地址空间的目标 = loadBase + rawCs*16 +
+     * off_word 并加入种子. 覆盖 DGROUP 里的裸 4 字节 far 指针表 (无 6 字节记录头).
+     */
+    private void addMzRelocCodeTargets(Set<Long> seeds, long loadBase, long imgSize,
+                                       java.util.function.LongPredicate inCode) {
+        try {
+            String exe = currentProgram.getExecutablePath();
+            if (exe == null || exe.isEmpty()) return;
+            if (exe.startsWith("/") && exe.length() > 2 && exe.charAt(2) == ':') {
+                exe = exe.substring(1);
+            }
+            byte[] data = Files.readAllBytes(Paths.get(exe));
+            if (data.length < 0x1c || data[0] != 'M' || data[1] != 'Z') return;
+            int crlc = (data[6] & 0xff) | ((data[7] & 0xff) << 8);
+            int hdrParas = (data[8] & 0xff) | ((data[9] & 0xff) << 8);
+            int rawCs = (data[0x16] & 0xff) | ((data[0x17] & 0xff) << 8);
+            int roff = (data[0x18] & 0xff) | ((data[0x19] & 0xff) << 8);
+            int hdrBytes = hdrParas * 16;
+            if (roff + crlc * 4 > data.length) return;
+            int added = 0;
+            for (int i = 0; i < crlc; i++) {
+                int off = (data[roff + i * 4] & 0xff)
+                        | ((data[roff + i * 4 + 1] & 0xff) << 8);
+                int seg = (data[roff + i * 4 + 2] & 0xff)
+                        | ((data[roff + i * 4 + 3] & 0xff) << 8);
+                long mod = (long) seg * 16 + off;
+                long foff = hdrBytes + mod;
+                if (mod < 2 || foff + 2 > data.length) continue;
+                int raw = (data[(int) foff] & 0xff) | ((data[(int) foff + 1] & 0xff) << 8);
+                if (raw != rawCs) continue;
+                int offw = (data[(int) foff - 2] & 0xff)
+                        | ((data[(int) foff - 1] & 0xff) << 8);
+                long tgt = loadBase + ((long) rawCs << 4) + offw;
+                if (tgt < loadBase + imgSize && inCode.test(tgt)) {
+                    if (seeds.add(tgt)) added++;
+                }
+            }
+            println("ExportFunctions: MZ reloc far-code targets added=" + added);
+        } catch (Exception e) {
+            println("ExportFunctions: MZ reloc scan skipped: " + e.getMessage());
+        }
+    }
+
+    /**
+     * G48: 若 tgt 已被某函数体吞并 (Ghidra 把没有直接 CALL 引用的数据段回调函数
+     * 合并进前一个函数体), 先清掉 [tgt, 体尾] 并把容纳函数收缩到 tgt-1, 再在
+     * tgt 建新函数. 仅当该尾部未被其它已建函数占用时才切开.
+     */
+    private boolean splitOrCreateFunction(FunctionManager fm, AddressSpace space, long tgt) {
+        Address taddr = space.getAddress(tgt);
+        try {
+            if (fm.getFunctionAt(taddr) != null) return true;
+            Function cf = null;
+            for (Function g : fm.getFunctions(true)) {
+                ghidra.program.model.address.AddressSetView b = g.getBody();
+                if (b.contains(taddr) && g.getEntryPoint().getOffset() < tgt) {
+                    if (cf == null || b.getNumAddresses() > cf.getBody().getNumAddresses()) cf = g;
+                }
+            }
+            if (cf != null) {
+                Address bodyEnd = cf.getBody().getMaxAddress();
+                ghidra.program.model.address.AddressSetView setTail =
+                        new ghidra.program.model.address.AddressSet(taddr, bodyEnd);
+                boolean hasOtherFn = false;
+                for (Function g : fm.getFunctions(true)) {
+                    if (g != cf && g.getBody().intersects(setTail)) { hasOtherFn = true; break; }
+                }
+                if (hasOtherFn) {
+                    println("ExportFunctions: 无法切开 @0x" + Long.toHexString(tgt)
+                            + " (尾部被其它函数占用)");
+                    return false;
+                }
+                clearListing(setTail);
+                cf.setBody(new ghidra.program.model.address.AddressSet(
+                        cf.getEntryPoint(), taddr.subtract(1)));
+                println("ExportFunctions: 切开 " + cf.getName() + " @0x"
+                        + Long.toHexString(tgt) + " (原体尾 0x"
+                        + Long.toHexString(bodyEnd.getOffset()) + ")");
+            }
+            if (currentProgram.getListing().getInstructionAt(taddr) == null) {
+                new DisassembleCommand(taddr, null, true).applyTo(currentProgram, monitor);
+            }
+            CreateFunctionCmd cc = new CreateFunctionCmd(taddr);
+            boolean ok = cc.applyTo(currentProgram, monitor);
+            if (!ok) {
+                println("ExportFunctions: 切开后建函数失败 @0x" + Long.toHexString(tgt)
+                        + ": " + cc.getStatusMsg());
+                return false;
+            }
+            return true;
+        } catch (Exception e) {
+            println("ExportFunctions: 切开后建函数异常 @0x" + Long.toHexString(tgt)
+                    + ": " + e.getMessage());
+            return false;
+        }
+    }
+
     private List<String> recoverPointerTableFunctions(FunctionManager fm, Memory mem,
                                                       long loadBase, long imgSize) {
         List<String> found = new ArrayList<>();
@@ -356,10 +455,34 @@ public class ExportFunctions extends GhidraScript {
             return false;
         };
 
-        // 1) 在非代码的已初始化块里找 Watcom 6 字节记录表
+        // 1) 已初始化块里找 Watcom 6 字节记录表.
+        //    G48: 大样本的 DGROUP 与代码段共享同一 Ghidra 块 (CODE_3 从 0x32590
+        //    起既含代码又含数据), 不能因为块含函数就跳过; 近记录仍只在纯数据块扫,
+        //    far 记录 (pad == 运行时代码段值, 目标必须落在代码块) 在任何已初始化
+        //    块都扫. 运行时代码段值由 MZ e_cs + loadBase/16 推出 (Ghidra 内存里
+        //    的段字已带装载段偏移).
+        int csReloc = -1;
+        try {
+            String exe0 = currentProgram.getExecutablePath();
+            if (exe0 != null && !exe0.isEmpty()) {
+                if (exe0.startsWith("/") && exe0.length() > 2 && exe0.charAt(2) == ':') {
+                    exe0 = exe0.substring(1);
+                }
+                byte[] data0 = Files.readAllBytes(Paths.get(exe0));
+                if (data0.length >= 0x1c && data0[0] == 'M' && data0[1] == 'Z') {
+                    int rawCs = (data0[0x16] & 0xff) | ((data0[0x17] & 0xff) << 8);
+                    csReloc = rawCs + (int) (loadBase >> 4);
+                }
+            }
+        } catch (Exception e) {
+            println("ExportFunctions: csReloc probe skipped: " + e.getMessage());
+        }
+        println("ExportFunctions: csReloc=0x" + Integer.toHexString(csReloc));
         Set<Long> seeds = new LinkedHashSet<>();
         for (MemoryBlock blk : mem.getBlocks()) {
-            if (!blk.isInitialized() || codeBlocks.contains(blk)) continue;
+            if (!blk.isInitialized()) continue;
+            if (blk.getStart().getOffset() < loadBase) continue;
+            boolean nearBlockOk = !codeBlocks.contains(blk);
             long sizeL = blk.getSize();
             if (sizeL > (1 << 20)) sizeL = 1 << 20;
             int size = (int) sizeL;
@@ -378,47 +501,42 @@ public class ExportFunctions extends GhidraScript {
                     int b1 = buf[j + 1] & 0xff;
                     int w = (buf[j + 2] & 0xff) | ((buf[j + 3] & 0xff) << 8);
                     int pad = (buf[j + 4] & 0xff) | ((buf[j + 5] & 0xff) << 8);
-                    long tgt = loadBase + (long) w;
-                    if (b0 <= 2 && b1 != 0 && pad == 0 && w >= 0x20
+                    boolean nearRec = pad == 0 && nearBlockOk;
+                    boolean farRec = csReloc > 0 && pad == csReloc;
+                    if (!nearRec && !farRec) break;
+                    long tgt = farRec ? ((long) pad << 4) + w : loadBase + (long) w;
+                    if (b0 <= 2 && b1 != 0 && w >= 0x20
                             && tgt < loadBase + imgSize && inCode.test(tgt)) {
                         local.add(tgt); cnt++; j += 6;
                     } else break;
                 }
                 if (cnt >= 2) {
-                    for (Long t : local) if (!covered.test(t)) seeds.add(t);
+                    // 含已被其它函数体吞并的目标: 稍后切开 (splitOrCreateFunction)
+                    for (Long t : local) seeds.add(t);
                     i = j;
                 } else {
                     i += 2;
                 }
             }
         }
+        // G48: 兜底补充: 按原 exe 的 MZ 重定位表找 "段字被重定位到代码段" 的
+        // 4 字节 far 指针 (含无 6 字节记录头的裸指针表), 目标同样补建函数.
+        addMzRelocCodeTargets(seeds, loadBase, imgSize, inCode);
         if (seeds.isEmpty()) {
             println("ExportFunctions: pointer-table functions 0 (未发现 6 字节代码指针表)");
             return found;
         }
         // 2) 建函数 + 递归跟进新函数里的直接 CALL 目标
-        java.util.ArrayDeque<Long> queue = new java.util.ArrayDeque<>(seeds);
+        //    按地址升序处理种子: 同一被吞并区间内有多个目标时必须由低到高依次切开
+        List<Long> seedList = new ArrayList<>(seeds);
+        java.util.Collections.sort(seedList);
+        java.util.ArrayDeque<Long> queue = new java.util.ArrayDeque<>(seedList);
         int guard = 0;
-        while (!queue.isEmpty() && guard++ < 64) {
+        while (!queue.isEmpty() && guard++ < 96) {
             long t = queue.poll();
-            if (!inCode.test(t) || covered.test(t)) continue;
+            if (!inCode.test(t) || fm.getFunctionAt(space.getAddress(t)) != null) continue;
             Address tgt = space.getAddress(t);
-            try {
-                if (currentProgram.getListing().getInstructionAt(tgt) == null) {
-                    new DisassembleCommand(tgt, null, true).applyTo(currentProgram, monitor);
-                }
-                CreateFunctionCmd cc = new CreateFunctionCmd(tgt);
-                boolean ok = cc.applyTo(currentProgram, monitor);
-                if (!ok) {
-                    println("ExportFunctions: pointer-table 函数补建失败 @0x"
-                            + Long.toHexString(t) + ": " + cc.getStatusMsg());
-                    continue;
-                }
-            } catch (Exception e) {
-                println("ExportFunctions: pointer-table 函数补建异常 @0x"
-                        + Long.toHexString(t) + ": " + e.getMessage());
-                continue;
-            }
+            if (!splitOrCreateFunction(fm, space, t)) continue;
             found.add("0x" + Long.toHexString(t));
             Function nf = fm.getFunctionAt(tgt);
             println("ExportFunctions: 补建 pointer-table 函数 @0x" + Long.toHexString(t)
@@ -439,6 +557,70 @@ public class ExportFunctions extends GhidraScript {
         println("ExportFunctions: pointer-table functions " + found.size()
                 + " -> " + found);
         return found;
+    }
+
+    /**
+     * G48b: 扫全部已反汇编指令, 对直接近 CALL (E8 rel16) 的目标做兜底建函数.
+     *
+     * 动机: Ghidra 对部分直接近调用只给出 func_0x... 未解析引用 (甚至没有
+     * reference, 例如段内偏移跨 64K 边界或位于上一函数体尾部空隙后的入口),
+     * 反编译伪代码里出现 `func_0x0002cca9(...)` 却没有对应 FUN_ 函数, 生成器
+     * 只能补返回 0 的空桩 -> 运行时参数解析/分配器等关键子程序被跳过.
+     * 判据只用机器码字节: CALL 指令最后 3 字节为 E8 rel16 -> 目标 = 指令尾 + rel.
+     * 目标在镜像内且无函数入口时: 未被函数体覆盖 -> disassemble+CreateFunction;
+     * 已被函数体吞并 -> splitOrCreateFunction 切开重建.
+     */
+    private void createUncoveredCallTargets(FunctionManager fm, AddressSpace space,
+                                            long loadBase, long imgSize) {
+        Set<Long> seen = new LinkedHashSet<>();
+        int made = 0, failed = 0;
+        InstructionIterator it = currentProgram.getListing().getInstructions(true);
+        while (it.hasNext()) {
+            Instruction ins = it.next();
+            if (!ins.getMnemonicString().toUpperCase().equals("CALL")) continue;
+            byte[] bs;
+            try {
+                bs = ins.getBytes();
+            } catch (Exception e) {
+                continue;
+            }
+            int L = bs.length;
+            if (L < 3 || (bs[L - 3] & 0xff) != 0xe8) continue;
+            int rel = (short) ((bs[L - 2] & 0xff) | ((bs[L - 1] & 0xff) << 8));
+            long tgt = ins.getAddress().getOffset() + L + rel;
+            if (tgt < loadBase || tgt >= loadBase + imgSize) continue;
+            if (!seen.add(tgt)) continue;
+            Address taddr = space.getAddress(tgt);
+            if (fm.getFunctionAt(taddr) != null) continue;
+            boolean covered = false;
+            for (Function g : fm.getFunctions(true)) {
+                if (g.getBody().contains(taddr)) { covered = true; break; }
+            }
+            try {
+                if (covered) {
+                    if (!splitOrCreateFunction(fm, space, tgt)) { failed++; continue; }
+                } else {
+                    if (currentProgram.getListing().getInstructionAt(taddr) == null) {
+                        new DisassembleCommand(taddr, null, true).applyTo(currentProgram, monitor);
+                    }
+                    CreateFunctionCmd cc = new CreateFunctionCmd(taddr);
+                    if (!cc.applyTo(currentProgram, monitor)) {
+                        println("ExportFunctions: CALL 目标补建失败 @0x" + Long.toHexString(tgt)
+                                + ": " + cc.getStatusMsg());
+                        failed++;
+                        continue;
+                    }
+                }
+                made++;
+                println("ExportFunctions: 补建 CALL 目标函数 @0x" + Long.toHexString(tgt)
+                        + (covered ? " (切开)" : ""));
+            } catch (Exception e) {
+                failed++;
+                println("ExportFunctions: CALL 目标补建异常 @0x" + Long.toHexString(tgt)
+                        + ": " + e.getMessage());
+            }
+        }
+        println("ExportFunctions: uncovered CALL targets created=" + made + " failed=" + failed);
     }
 
     /**
@@ -938,6 +1120,8 @@ public class ExportFunctions extends GhidraScript {
         // 链 (如 argv 初始化) 整体丢失. 这里按表结构自动发现并补建函数 (含递归
         // 跟进其直接 CALL 目标), 属于通用能力, 不针对具体样本/地址.
         List<String> ptrTableFns = recoverPointerTableFunctions(fm, mem, loadBase, imgSize);
+        // G48b: 兜底补建所有未被识别的直接近 CALL 目标 (func_0x... 伪符号)
+        createUncoveredCallTargets(fm, space, loadBase, imgSize);
         // G30: Ghidra 默认把 MZ 函数建模为 __cdecl16near (参数全在栈上), 而样本是
         // Watcom 16 位代码, 参数经由 AX/BX/CX/DX 寄存器传递. 默认约定下 CALL 的输入
         // 不含这些寄存器: (1) 形如 LEA BX,[BP-x]; CALL helper 的传址调用里, 指针

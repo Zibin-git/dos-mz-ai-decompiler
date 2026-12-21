@@ -24,10 +24,12 @@ import p9_generate as pg  # noqa: E402
 
 class CodeTypedefTest(unittest.TestCase):
     def test_code_returns_long(self):
-        # G31b: 必须是函数类型 `typedef long code();`, 不能是函数指针
+        # G31b: 必须是函数类型 `typedef long __near code();`, 不能是函数指针
         # `typedef long (*code)();` —— 后者让 Watcom 生成多一次解引用, 间接
         # 调用跳到目标首字(0) → 重入 _cstart_ 形成假死循环。
-        self.assertIn("typedef long code();", pg.PRELUDE)
+        # G48: medium(-mm) 模型下裸 `code *` 是 far 指针, 必须显式 __near 才能
+        # 保持 Ghidra 的 near 调用语义; 真正的 far 回调由 CALL_FAR_PTR 处理。
+        self.assertIn("typedef long __near code();", pg.PRELUDE)
         # 注释里会解释"不能写成 typedef long (*code)()", 故只检查实际定义行
         typedef_lines = [ln for ln in pg.PRELUDE.splitlines()
                          if ln.strip().startswith("typedef") and " code" in ln]

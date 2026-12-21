@@ -69,7 +69,13 @@ typedef unsigned long  uint3;   /* Ghidra 3 字节整型 (mem f_0361) */
  * 用函数类型后 `code *` 才是函数指针, `(*(code *)*p)()` 生成 `call word ptr [bx]`
  * (bx=&指针), 正确跳到 *p.  同时返回 long 也避免 E1052 (void 表达式).
  * 形如 cVar = (*pcVar)() 的取值需要非 void 返回. */
-typedef long code();
+typedef long __near code();
+/* G48: medium 模型下裸 `code *` 默认是 far 指针, `(*(code *)*p)()` 会先 cdq
+ * 把 16 位偏移符号扩展成段值 (0/FFFF) 再 lcall, 跳到错段 (edit 实测跳 0000 段
+ * 全 0 内存). Ghidra 的 near 调用语义需要 __near; 真正的 far 调用由翻译器改成
+ * CALL_FAR_PTR(p) 从内存读 4 字节 far 指针, 生成 call dword ptr [p]. */
+typedef long (__far *farcode)();
+#define CALL_FAR_PTR(p) ((*(farcode *)(p))())
 #define true 1
 #define false 0
 #define CONCAT22(hi, lo) ((unsigned long)(unsigned short)(hi) << 16 | (unsigned short)(lo))
@@ -203,6 +209,108 @@ def apply_symbols(text: str, smap: dict[str, str]) -> str:
     # Ghidra 另一种命名: func_0x000297e3 / thunk_func_0x...
     return re.sub(r"\b(?:thunk_)?func_0x([0-9a-fA-F]+)_?\b",
                   lambda m: "f_" + m.group(1).lower(), text)
+
+
+# ---------------------------------------------------------------- G48b func_0x 解析
+_CALL_PREFIXES = {0x26, 0x2e, 0x36, 0x3e, 0x06, 0x0e, 0x16, 0x1e,
+                  0xf0, 0xf2, 0xf3, 0x64, 0x65, 0x66, 0x67}
+
+
+def resolve_func0x_refs(export: dict, orig_exe: str | None) -> dict[str, dict[int, str]]:
+    """G48b: 把 Ghidra 伪代码里的 `func_0xXXXXXXXX` 解析回真实导出函数名.
+
+    背景: 16 位分段模式下 Ghidra 反编译器常把直接近 CALL 的目标打印成
+    `func_0x...` 伪符号, 且打印值可能相对真实地址差 ±0x10000 (如实际 call
+    0x31358 却写成 func_0x00021358); 若不解析, 生成器会补 `return 0` 空桩,
+    关键子程序 (参数解析/堆分配) 被静默跳过.
+
+    纯机器证据: 每个函数的导出 `calls` 给出调用点 `at`, 读原 exe 解出 CALL
+    (E8 rel16, 允许前缀) 的真实目标 T; 伪代码 func_0xADDR 的低 16 位与 T 的
+    低 16 位唯一匹配时, 以 T 为准 (优先落在导出函数入口上的候选). 兜底再查
+    ADDR / ADDR±0x10000 / ADDR±0x20000 是否恰为某导出函数入口.
+    返回 {函数名: {原打印整数: 替换文本}}; 未解析的保持原样 (仍走空桩并留痕).
+    """
+    if not orig_exe or not Path(orig_exe).exists():
+        return {}
+    try:
+        data = Path(orig_exe).read_bytes()
+    except Exception:
+        return {}
+    if data[:2] != b"MZ":
+        return {}
+    cparhdr = struct.unpack_from("<H", data, 8)[0]
+    hdr = cparhdr * 16
+    try:
+        load_base = int(str((export.get("program") or {}).get(
+            "load_base", "0x10000")), 16)
+    except Exception:
+        load_base = 0x10000
+    ents: dict[int, str] = {}
+    for f in export.get("functions", []):
+        try:
+            ents[int(str(f.get("entry", "0")), 16)] = f["name"]
+        except Exception:
+            continue
+
+    def _rd(flat: int, n: int = 8) -> bytes:
+        off = hdr + (flat - load_base)
+        if off < 0 or off >= len(data):
+            return b""
+        return data[off:off + n]
+
+    def _call_target(at: int) -> int | None:
+        b = _rd(at, 8)
+        i = 0
+        while i < len(b) and b[i] in _CALL_PREFIXES:
+            i += 1
+        if i + 3 <= len(b) and b[i] == 0xE8:
+            rel = struct.unpack_from("<h", b, i + 1)[0]
+            return at + i + 3 + rel
+        return None
+
+    out: dict[str, dict[int, str]] = {}
+    for f in export.get("functions", []):
+        name = f.get("name") or ""
+        pc = f.get("pseudocode") or ""
+        if "func_0x" not in pc:
+            continue
+        tgts: list[int] = []
+        for c in f.get("calls") or []:
+            try:
+                at = int(str(c.get("at", "0")), 16)
+            except Exception:
+                continue
+            t = _call_target(at)
+            if t is not None:
+                tgts.append(t)
+        rep: dict[int, str] = {}
+        for m in re.finditer(r"\bfunc_0x([0-9a-fA-F]+)\b", pc):
+            a = int(m.group(1), 16)
+            if a in rep:
+                continue
+            lo = a & 0xffff
+            cands = [t for t in tgts if (t & 0xffff) == lo]
+            chosen = None
+            for t in cands:
+                if t in ents:
+                    chosen = t
+                    break
+            if chosen is None and len(cands) == 1:
+                chosen = cands[0]
+            if chosen is None:
+                for d in (0, 0x10000, -0x10000, 0x20000, -0x20000):
+                    if a + d in ents:
+                        chosen = a + d
+                        break
+            if chosen is None:
+                continue
+            if chosen in ents:
+                rep[a] = ents[chosen]
+            else:
+                rep[a] = "func_0x%08x" % chosen
+        if rep:
+            out[name] = rep
+    return out
 
 
 # ---------------------------------------------------------------- L3 调用图
@@ -478,7 +586,7 @@ def apply_switch_recovery(raw: dict, export: dict) -> list[dict]:
     return summary
 
 
-DANGLING_LABEL_RE = re.compile(r"^(\s*)(case\s+[^:]+|default)\s*:\s*$")
+DANGLING_LABEL_RE = re.compile(r"^(\s*)(case\s+[^:]+|default|[A-Za-z_]\w*)\s*:\s*$")
 
 
 def fix_dangling_labels(text: str) -> str:
@@ -513,6 +621,21 @@ def translate_function(name: str, pc: str, smap: dict[str, str],
     body = apply_symbols(normalize(body), smap)
     body = fix_stack_alias(body)
     body = fix_dangling_labels(body)
+    # G48: Ghidra 把同段 far 调用 `lcall [bx]` 渲染为
+    # `(*(code *)*bx)(0xSEG)` (0xSEG = 当前函数代码段). 改成从内存读 4 字节
+    # far 指针的 CALL_FAR_PTR(bx); 仅当常量与函数名 FUN_<seg>_ 的段一致时改写.
+    fm = re.match(r"^FUN_([0-9a-fA-F]+)_", name or "")
+    if fm:
+        fseg = int(fm.group(1), 16)
+        _far_pat = re.compile(
+            r"\(\s*\*\s*\(\s*code\s*\*\s*\)\s*\*\s*([A-Za-z_]\w*)\s*\)"
+            r"\s*\(\s*0x([0-9a-fA-F]+)\s*\)")
+
+        def _far_rep(mm):
+            if int(mm.group(2), 16) != fseg:
+                return mm.group(0)
+            return f"CALL_FAR_PTR({mm.group(1)})"
+        body = _far_pat.sub(_far_rep, body)
     # 局部变量声明里若出现 code *x 已由 typedef 支持
     fname = smap.get(name, name)
     # 统一 long 返回: Ghidra 的 void/指针返回常被其自身用在表达式里 (E1052),
@@ -951,6 +1074,28 @@ def recover_missing_call_args(functions: list[dict]) -> int:
 _REG_SLOT_WATCOM16 = {"AX": 0, "DX": 1, "BX": 2, "CX": 3}
 
 
+def _export_call_target_off(target, load_base: int) -> int | None:
+    """G48: 导出 calls.target -> load_base 相对偏移 (可对齐 off2sym 键).
+
+    导出目标两种形态: 线性地址 '0x29feb' 或 段:偏移 '2000:9feb'
+    (真实线性 = seg<<4 + off, 如 0x2000:0x9feb = 0x29feb). 旧解析只取
+    冒号后数字当偏移, 对第二个代码段 (seg=0x2000) 的函数全部映射失败 →
+    extraout_* 绑定/缺参恢复退化为自赋值或补 0.
+    """
+    t = str(target or "").strip()
+    if not t:
+        return None
+    m = re.match(r"^(?:0x)?([0-9a-fA-F]+):(?:0x)?([0-9a-fA-F]+)$", t)
+    if m:
+        lin = (int(m.group(1), 16) << 4) + int(m.group(2), 16)
+    else:
+        m2 = re.match(r"^(?:0x)?([0-9a-fA-F]+)$", t)
+        if not m2:
+            return None
+        lin = int(m2.group(1), 16)
+    return lin - load_base if lin >= load_base else lin
+
+
 def _parse_regs_evidence(regs: str) -> dict[str, str]:
     """解析 'AX=DX;BX=AX' → {'AX': 'DX', 'BX': 'AX'}."""
     out: dict[str, str] = {}
@@ -1185,6 +1330,951 @@ def promote_stack_args(functions: list[dict], export: dict,
                 caller["body"] = caller["body"][:m.start()] + new_call + caller["body"][m.end():]
                 changed += 1
     return changed
+
+
+# ---------------------------------------------------------------- G49 混合寄存器+栈参数恢复
+# Watcom `__regcall` 函数前 4 个参数走 AX, DX, BX, CX, 第 5 个起在栈上 (callee
+# 清栈). Ghidra 对 >4 参数的函数只把寄存器参数写进原型, 栈参数留成函数体内的
+# `in_stack_0000xxxx` 伪变量 (按入口 SP 起算的字节偏移: near ret 从 2 起, far
+# ret 从 4 起). 现有 `promote_stack_args` 只处理"没有真实寄存器形参"的函数;
+# 对 f_317f/f_3069 这类"4 个寄存器形参 + 若干栈形参"的混合函数, in_stack_*
+# 会变成未初始化局部 -> 调用方算出的长度/指针全是垃圾.
+#
+# 本阶段用双份证据恢复:
+#   1) 函数体内 in_stack_* 的 Ghidra 声明类型 -> 追加为尾随 C 形参 (C 编译器
+#      按 Watcom ABI 自动把第 5+ 参数放栈, 与 callee 端一致);
+#   2) 原 exe 机器码逐函数符号执行: 跟踪 push/mov/lea/算术/分支, 在 CALL 前
+#      取出压栈字序列, 按 (ghidra_offset - ret_bytes)/2 索引映射到对应形参,
+#      转成调用者 C 上下文里的表达式 (局部变量/形参/绝对 DGROUP 内存/算术).
+# 仅当某个候选函数的全部调用点都能被机器码证据完整解析时才提升, 否则原样保留
+# (保守, 不制造新的半吊子原型). 仅影子模式启用 (绝对偏移 = SHADOW 偏移).
+# 类型: 允许 const/static/volatile + 1~2 个类型词 (如 `unsigned short`),
+# 但不能用贪婪 \w* 吞掉形如 `aiStack_14` 的变量名下划线部分:
+# 变量名必须以字母或数字结尾的合法标识符整体匹配, 类型词之间用空白分隔,
+# 且类型段不吞入形如 `xxxStack_14` 的标识符 (其末尾小写词紧挨下划线).
+_MIXED_TYPE_TOKEN = r"(?:unsigned|signed|short|long|int|char|void|byte|word|dword|bool|float|double|undefined\d*|uint\w*|[A-Z][A-Za-z0-9_]*)"
+_MIXED_DECL_RE = re.compile(
+    r"^\s*((?:(?:const|static|volatile)\s+)*" + _MIXED_TYPE_TOKEN +
+    r"(?:\s+" + _MIXED_TYPE_TOKEN + r")*)"
+    r"\s*(\*+)?\s*([A-Za-z_]\w*)\s*(\[[^\]]*\])?\s*;\s*$")
+_STACK_SUFFIX_RE = re.compile(r"(?:[Ss]tack[Yy]?_?|local_)([0-9a-fA-F]+)$")
+_MIXED_KEYWORDS = {"return", "goto", "break", "continue", "else", "if", "while",
+                   "for", "switch", "case", "default", "do", "sizeof"}
+_CAP_REG16 = {
+    "ax": "AX", "al": "AX", "ah": "AX", "bx": "BX", "bl": "BX", "bh": "BX",
+    "cx": "CX", "cl": "CX", "ch": "CX", "dx": "DX", "dl": "DX", "dh": "DX",
+    "si": "SI", "di": "DI", "bp": "BP", "sp": "SP",
+}
+
+
+def _decl_line_info(line: str):
+    """C 局部声明行 -> (decl_type, name, is_ptr, is_array) 或 None."""
+    m = _MIXED_DECL_RE.match(line)
+    if not m:
+        return None
+    base = m.group(1).strip()
+    if base.split()[0] in _MIXED_KEYWORDS:
+        return None
+    stars = m.group(2) or ""
+    name = m.group(3)
+    arr = m.group(4)
+    dtype = re.sub(r"\s+", " ", (base + (" " + stars if stars else "")).strip())
+    return dtype, name, ("*" in stars), bool(arr)
+
+
+def _decl_type_name(decl: str):
+    """形参声明 -> (type_without_name, name)."""
+    d = decl.strip()
+    m = re.match(r"^(.*?)([A-Za-z_]\w*)\s*(\[[^\]]*\])?\s*$", d)
+    if not m:
+        return d, f"param_x"
+    t = m.group(1).strip()
+    if m.group(3):
+        t = (t + " *").strip()
+    return re.sub(r"\s+", " ", t), m.group(2)
+
+
+def _mixed_hex(v: int) -> str:
+    return f"0x{v:x}" if v > 9 else str(v)
+
+
+def promote_mixed_stack_args(functions: list[dict], export: dict,
+                             orig_exe: str | None, load_base: int,
+                             smap: dict[str, str], shadow_ok: bool,
+                             dseg_raw: int | None = None,
+                             debug: bool = False) -> dict:
+    """G49: 恢复混合寄存器+栈参数函数的尾随栈形参与调用点实参.
+
+    见上方注释. 返回 {"enabled","promoted","calls","unresolved","skipped"}.
+    """
+    res: dict = {"enabled": False, "promoted": [], "calls": [],
+                 "unresolved": [], "skipped": []}
+    if not orig_exe or not Path(orig_exe).exists() or not shadow_ok:
+        res["gap"] = "no orig_exe / shadow_mem required"
+        return res
+    try:
+        import capstone
+        from capstone.x86 import X86_OP_REG, X86_OP_IMM, X86_OP_MEM
+        from machine_flow import read_mz_image
+    except Exception as e:                                   # pragma: no cover
+        res["gap"] = f"capstone/machine_flow: {type(e).__name__}: {e}"
+        return res
+    img = read_mz_image(orig_exe)
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_16)
+    md.detail = True
+    by_name = {f["name"]: f for f in functions}
+    orig_ef = {ef["name"]: ef for ef in export.get("functions", [])}
+    flat2callee: dict[int, str] = {}
+    for ef in export.get("functions", []):
+        try:
+            flat = int(str(ef["entry"]), 16)
+        except (ValueError, TypeError):
+            continue
+        flat2callee[flat] = smap.get(ef["name"], ef["name"])
+
+    def _callee_ret_bytes(entry_flat: int, size: int) -> int:
+        off = entry_flat - load_base
+        if off < 0 or off >= len(img):
+            return 2
+        end = min(len(img), off + (size if 0 < size <= 0x1000 else 0x200))
+        seen_far = seen_near = False
+        for ins in md.disasm(img[off:end], entry_flat):
+            mn = ins.mnemonic.lower()
+            if mn.startswith("retf") or mn == "lret":
+                seen_far = True
+            elif mn.startswith("ret"):
+                seen_near = True
+            if mn.startswith("ret"):
+                break
+        if seen_far:
+            return 4
+        if seen_near:
+            return 2
+        # 保守: 无 ret 证据时看首个 in_stack 偏移猜测
+        return 2
+
+    # ---- 阶段 1: 候选函数与形参规划 ----
+    cands: dict[str, dict] = {}
+    for f in functions:
+        body = f.get("body") or ""
+        offs = sorted({int(m.group(1), 16) for m in _IN_STACK_RE.finditer(body)
+                       if 2 <= int(m.group(1), 16) <= 0x40})
+        if not offs:
+            continue
+        existing = split_params(f.get("params", ""))
+        if not existing:
+            continue                                  # 已由 promote_stack_args 处理
+        entry = f.get("entry")
+        if not entry:
+            continue
+        try:
+            entry_flat = int(str(entry), 16)
+        except (ValueError, TypeError):
+            continue
+        ef = orig_ef.get(f.get("orig") or "")
+        size = int(ef.get("size") or 0) if ef else 0
+        ret_bytes = _callee_ret_bytes(entry_flat, size)
+        if all(o > 4 for o in offs) and ret_bytes == 2:
+            ret_bytes = 4                             # 首槽为 4 的通常 far 函数
+        ok_align = all(o >= ret_bytes and (o - ret_bytes) % 2 == 0 for o in offs)
+        if not ok_align:
+            res["skipped"].append({"func": f["name"], "why": "offset/ret misalign"})
+            continue
+        decls = {}
+        for ln in body.splitlines():
+            di = _decl_line_info(ln)
+            if di:
+                decls[di[1]] = di
+        used = set(re.findall(r"\b[A-Za-z_]\w*\b", body))
+        n_reg = len(existing)
+        params = []
+        for i, o in enumerate(offs):
+            old = f"in_stack_{o:08x}"
+            di = decls.get(old)
+            if di:
+                dtype, _, is_ptr, is_array = di
+            else:
+                dtype, is_ptr, is_array = "undefined2", False, False
+            nm = f"param_{n_reg + i + 1}"
+            while nm in used:
+                nm += "_"
+            used.add(nm)
+            params.append({"offset": o, "old": old, "name": nm,
+                           "type": dtype, "is_ptr": is_ptr, "is_array": is_array})
+        cands[f["name"]] = {
+            "f": f, "entry": entry_flat, "size": size, "ret_bytes": ret_bytes,
+            "params": params, "n_reg": n_reg, "decls": decls,
+            "existing": existing,
+        }
+
+    if not cands:
+        return res
+    cand_names = set(cands)
+
+    # ---- 阶段 2: 调用者机器码符号执行 ----
+    def _c_calls(body: str, names: set[str]) -> dict[str, list[dict]]:
+        out: dict[str, list[dict]] = {}
+        for m in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", body):
+            nm = m.group(1)
+            if nm not in names:
+                continue
+            j, depth, quote = m.end(), 1, None
+            L = len(body)
+            while j < L and depth:
+                ch = body[j]
+                if quote:
+                    if ch == "\\" and j + 1 < L:
+                        j += 2
+                        continue
+                    if ch == quote:
+                        quote = None
+                elif ch in "\"'":
+                    quote = ch
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                j += 1
+            if depth:
+                continue
+            inner = body[m.end():j - 1]
+            out.setdefault(nm, []).append({
+                "name_start": m.start(), "lp": m.end() - 1, "rp": j - 1,
+                "args": _split_top_args(inner) if inner.strip() else [],
+            })
+        return out
+
+    def _preserved_regs(callee_flat: int) -> set[str]:
+        off = callee_flat - load_base
+        if off < 0 or off >= len(img):
+            return set()
+        regs = set()
+        for k, ins in enumerate(md.disasm(img[off:off + 40], callee_flat)):
+            if k > 12:
+                break
+            mn = ins.mnemonic.lower()
+            if mn in ("inc", "dec", "nop", "cld"):
+                continue
+            if mn == "push" and ins.operands:
+                op = ins.operands[0]
+                if op.type == X86_OP_REG:
+                    rn = ins.reg_name(op.reg).lower()
+                    if rn in _CAP_REG16:
+                        regs.add(_CAP_REG16[rn])
+                continue
+            if mn == "mov" and len(ins.operands) == 2 \
+                    and ins.operands[0].type == X86_OP_REG \
+                    and ins.operands[1].type == X86_OP_REG:
+                d = ins.reg_name(ins.operands[0].reg).lower()
+                s = ins.reg_name(ins.operands[1].reg).lower()
+                if d == "bp" and s == "sp":
+                    break
+                continue
+            if mn in ("sub", "add") and ins.operands and ins.operands[0].type == X86_OP_REG:
+                rn = ins.reg_name(ins.operands[0].reg).lower()
+                if rn in ("sp", "bp"):
+                    continue
+            break
+        return regs
+
+    _pres_cache: dict[int, set[str]] = {}
+
+    def _frame_bias(insns) -> int:
+        pushes = 0
+        for ins in insns[:24]:
+            mn = ins.mnemonic.lower()
+            if mn in ("inc", "dec", "nop"):
+                continue
+            if mn == "push":
+                pushes += 1
+                continue
+            if mn == "mov" and len(ins.operands) == 2 \
+                    and ins.operands[0].type == X86_OP_REG \
+                    and ins.operands[1].type == X86_OP_REG:
+                d = ins.reg_name(ins.operands[0].reg).lower()
+                s = ins.reg_name(ins.operands[1].reg).lower()
+                if d == "bp" and s == "sp":
+                    return pushes * 2
+                if d in ("si", "di") and s in ("bp", "sp"):
+                    continue
+            if mn in ("push",):
+                continue
+            break
+        return pushes * 2 if pushes else 0
+
+    def _build_bp_map(f: dict, frame: int, self_plan: dict | None,
+                      body: str) -> dict[int, dict]:
+        bp: dict[int, dict] = {}
+        for ln in body.splitlines():
+            di = _decl_line_info(ln)
+            if not di:
+                continue
+            dtype, name, is_ptr, is_array = di
+            m = _STACK_SUFFIX_RE.search(name)
+            if m:
+                suf = int(m.group(1), 16)
+            else:
+                mi = re.match(r"in_stack_([0-9a-fA-F]{8})$", name)
+                if not mi:
+                    continue
+                suf = -int(mi.group(1), 16)   # 占位: 由下面统一换算
+                disp = int(mi.group(1), 16) + frame
+                bp[disp] = {"name": name, "type": dtype, "is_ptr": is_ptr,
+                            "is_array": is_array}
+                continue
+            bp[frame - suf] = {"name": name, "type": dtype,
+                               "is_ptr": is_ptr, "is_array": is_array}
+        if self_plan:
+            for p in self_plan["params"]:
+                disp = p["offset"] + frame
+                bp[disp] = {"name": p["name"], "type": p["type"],
+                            "is_ptr": p["is_ptr"], "is_array": p["is_array"]}
+        return bp
+
+    def _reg_params(f: dict, self_plan: dict | None):
+        """入口寄存器槽 -> 调用者 C 形参节点 (前 4 个寄存器参数)."""
+        params = (self_plan or {}).get("existing") or split_params(f.get("params", ""))
+        out = {}
+        slots = [("AX", 0), ("DX", 1), ("BX", 2), ("CX", 3)]
+        for reg, idx in slots:
+            if idx < len(params):
+                t, nm = _decl_type_name(params[idx])
+                out[reg] = _mk_var(nm, t)
+        return out
+
+    def _mk_var(name: str, dtype: str):
+        return ("v", name, dtype, ("*" in dtype))
+
+    # 机器码符号执行
+    def _analyze_caller(f: dict):
+        body = f.get("body") or ""
+        calls_info: dict[str, list[dict]] = _c_calls(body, cand_names)
+        if not calls_info:
+            return None
+        entry = f.get("entry")
+        if not entry:
+            return None
+        try:
+            entry_flat = int(str(entry), 16)
+        except (ValueError, TypeError):
+            return None
+        ef = orig_ef.get(f.get("orig") or "")
+        size = int(ef.get("size") or 0) if ef else 0
+        if size <= 0:
+            size = 0x200
+        off = entry_flat - load_base
+        if off < 0 or off >= len(img):
+            return None
+        insns = list(md.disasm(img[off:off + size], entry_flat))
+        if not insns:
+            return None
+        frame = _frame_bias(insns)
+        self_plan = cands.get(f["name"])
+        bp_map = _build_bp_map(f, frame, self_plan, body)
+        entry_regs = _reg_params(f, self_plan)
+
+        def _bp_load(disp: int):
+            info = bp_map.get(disp)
+            if not info:
+                return None
+            expr = ("m", info["name"], info["type"], info["is_ptr"], info["is_array"])
+            return expr
+
+        def _bp_addr(disp: int):
+            info = bp_map.get(disp)
+            if not info:
+                return None
+            if info["is_array"]:
+                return ("aa", info["name"], info["type"])
+            return ("av", info["name"], info["type"])
+
+        def _mem_read(ins, op, regs):
+            if op.type != X86_OP_MEM:
+                return None
+            m = op.mem
+            base = ins.reg_name(m.base).lower() if m.base else ""
+            index = ins.reg_name(m.index).lower() if m.index else ""
+            if index:
+                return None
+            if base == "bp":
+                if op.size == 1:
+                    return None
+                return _bp_load(m.disp)
+            if not base:
+                if op.size == 1:
+                    return None
+                return ("g", m.disp & 0xFFFF)
+            return None
+
+        def _is_val(node) -> bool:
+            return node is not None
+
+        def _binary(op: str, a, b):
+            if a is None or b is None:
+                return None
+            if a[0] == "c" and b[0] == "c":
+                return ("c", _alu_const(op, a[1], b[1]))
+            return ("bin", op, a, b)
+
+        def _alu_const(op, a, b):
+            a &= 0xFFFF
+            b &= 0xFFFF
+            if op == "+": return (a + b) & 0xFFFF
+            if op == "-": return (a - b) & 0xFFFF
+            if op == "&": return a & b
+            if op == "|": return a | b
+            if op == "^": return a ^ b
+            if op == "<<": return (a << (b & 15)) & 0xFFFF
+            if op == ">>": return (a >> (b & 15)) & 0xFFFF
+            return 0
+
+        def _set8(parent: str, part: str, val):
+            regs[parent] = None
+
+        states: dict[int, tuple] = {entry_flat: (dict(entry_regs), ())}
+        work = [entry_flat]
+        addr2idx = {ins.address: i for i, ins in enumerate(insns)}
+        events: list[dict] = []
+        ev_index: dict[tuple, dict] = {}
+        steps = 0
+        while work and steps < 20000:
+            addr = work.pop()
+            steps += 1
+            st = states.get(addr)
+            idx = addr2idx.get(addr)
+            if st is None or idx is None:
+                continue
+            regs, pushes = st
+            ins = insns[idx]
+            mn = ins.mnemonic.lower()
+            ops = ins.operands
+            nxt = insns[idx + 1].address if idx + 1 < len(insns) else None
+            # 状态传播辅助
+            def prop(target, nregs, npush):
+                if target is None or target not in addr2idx:
+                    return
+                old = states.get(target)
+                if old is None:
+                    states[target] = (dict(nregs), npush)
+                    work.append(target)
+                    return
+                oregs, opush = old
+                mregs = {}
+                for k in set(oregs) | set(nregs):
+                    va = oregs.get(k)
+                    vb = nregs.get(k)
+                    mregs[k] = va if va == vb else None
+                if opush is not None and npush is not None and len(opush) == len(npush):
+                    mp = tuple(x if x == y else None for x, y in zip(opush, npush))
+                else:
+                    mp = None
+                if mregs != oregs or mp != opush:
+                    states[target] = (mregs, mp)
+                    work.append(target)
+
+            def fall(nregs, npush):
+                prop(nxt, nregs, npush)
+
+            # ---- 语义 ----
+            if mn == "push":
+                val = None
+                if ops:
+                    op = ops[0]
+                    if op.type == X86_OP_REG:
+                        rn = ins.reg_name(op.reg).lower()
+                        if rn in _CAP_REG16:
+                            val = regs.get(_CAP_REG16[rn])
+                    elif op.type == X86_OP_IMM:
+                        val = ("c", op.imm & 0xFFFF)
+                    elif op.type == X86_OP_MEM:
+                        val = _mem_read(ins, op, regs)
+                np = (pushes + (val,)) if pushes is not None else None
+                fall(regs, np)
+                continue
+            if mn == "pop":
+                nregs = dict(regs)
+                if ops and ops[0].type == X86_OP_REG:
+                    rn = ins.reg_name(ops[0].reg).lower()
+                    if rn in _CAP_REG16:
+                        val = pushes[-1] if pushes else None
+                        nregs[_CAP_REG16[rn]] = val
+                np = pushes[:-1] if pushes else ()
+                fall(nregs, np)
+                continue
+            if mn == "mov" and len(ops) == 2:
+                d, s = ops
+                nregs = dict(regs)
+                if d.type == X86_OP_REG:
+                    dn = ins.reg_name(d.reg).lower()
+                    if dn in ("ax", "bx", "cx", "dx", "si", "di", "bp", "sp"):
+                        if s.type == X86_OP_REG:
+                            sn = ins.reg_name(s.reg).lower()
+                            nregs[_CAP_REG16[dn]] = regs.get(_CAP_REG16.get(sn, ""), None)
+                        elif s.type == X86_OP_IMM:
+                            nregs[_CAP_REG16[dn]] = ("c", s.imm & 0xFFFF)
+                        elif s.type == X86_OP_MEM:
+                            if s.mem.segment and ins.reg_name(s.mem.segment).lower() not in ("ds",):
+                                nregs[_CAP_REG16[dn]] = None
+                            else:
+                                nregs[_CAP_REG16[dn]] = _mem_read(ins, s, regs)
+                        else:
+                            nregs[_CAP_REG16[dn]] = None
+                    elif d.size == 1:
+                        parent = _CAP_REG16.get(dn)
+                        if parent:
+                            if s.type == X86_OP_REG or s.type == X86_OP_IMM:
+                                nregs[parent] = None
+                fall(nregs, pushes)
+                continue
+            if mn == "lea" and len(ops) == 2 and ops[0].type == X86_OP_REG:
+                d, s = ops
+                nregs = dict(regs)
+                dn = ins.reg_name(d.reg).lower()
+                val = None
+                if s.type == X86_OP_MEM and not s.mem.index:
+                    base = ins.reg_name(s.mem.base).lower() if s.mem.base else ""
+                    if base == "bp":
+                        val = _bp_addr(s.mem.disp)
+                    elif base in ("si", "di", "bx"):
+                        bv = regs.get(_CAP_REG16[base])
+                        if bv is not None and s.mem.disp:
+                            val = _binary("+", bv, ("c", s.mem.disp & 0xFFFF))
+                        else:
+                            val = bv
+                    elif not base:
+                        val = ("c", s.mem.disp & 0xFFFF)
+                if dn in _CAP_REG16 and _CAP_REG16[dn]:
+                    nregs[_CAP_REG16[dn]] = val
+                fall(nregs, pushes)
+                continue
+            if mn in ("xor", "sub") and len(ops) == 2 and ops[0].type == X86_OP_REG \
+                    and ops[1].type == X86_OP_REG and ops[0].reg == ops[1].reg:
+                d = ops[0]
+                dn = ins.reg_name(d.reg).lower()
+                nregs = dict(regs)
+                if dn in _CAP_REG16:
+                    if d.size == 2:
+                        nregs[_CAP_REG16[dn]] = ("c", 0)
+                    else:
+                        # 8 位清零: 仅低字节清零
+                        parent = _CAP_REG16[dn]
+                        old = nregs.get(parent)
+                        if parent == "AX" and dn in ("al", "ah"):
+                            keep = 0xFF00 if dn == "al" else 0x00FF
+                            if old and old[0] == "c":
+                                nregs[parent] = ("c", old[1] & keep)
+                            elif old is not None:
+                                nregs[parent] = ("and", old, ("c", keep))
+                            else:
+                                nregs[parent] = None
+                        else:
+                            nregs[parent] = None
+                fall(nregs, pushes)
+                continue
+            if mn in ("add", "adc", "sub", "sbb", "and", "or", "xor", "shl", "sal",
+                      "shr", "sar"):
+                if ops and ops[0].type == X86_OP_REG:
+                    d, s = ops[0], (ops[1] if len(ops) > 1 else None)
+                    dn = ins.reg_name(d.reg).lower()
+                    nregs = dict(regs)
+                    opmap = {"add": "+", "sub": "-", "and": "&", "or": "|",
+                             "xor": "^", "shl": "<<", "sal": "<<",
+                             "shr": ">>", "sar": ">>"}
+                    if d.size == 2 and dn in _CAP_REG16:
+                        a = regs.get(_CAP_REG16[dn])
+                        b = None
+                        if s is not None:
+                            if s.type == X86_OP_IMM:
+                                b = ("c", s.imm & 0xFFFF)
+                            elif s.type == X86_OP_REG:
+                                sn = ins.reg_name(s.reg).lower()
+                                b = regs.get(_CAP_REG16.get(sn, ""))
+                        if mn in ("adc", "sbb"):
+                            nregs[_CAP_REG16[dn]] = None
+                        elif mn in opmap:
+                            nregs[_CAP_REG16[dn]] = _binary(opmap[mn], a, b)
+                        else:
+                            nregs[_CAP_REG16[dn]] = None
+                    elif d.size == 1:
+                        parent = _CAP_REG16.get(dn)
+                        if parent == "AX" and mn == "and" and s is not None \
+                                and s.type == X86_OP_IMM:
+                            old = nregs.get(parent)
+                            if old and old[0] == "c":
+                                nregs[parent] = ("c", old[1] & (0xFF00 | (s.imm & 0xFF)))
+                            elif old is not None:
+                                nregs[parent] = ("and", old, ("c", 0xFF00 | (s.imm & 0xFF)))
+                            else:
+                                nregs[parent] = None
+                        else:
+                            nregs[parent] = None
+                    else:
+                        nregs[_CAP_REG16.get(dn, dn)] = None
+                    fall(nregs, pushes)
+                    continue
+            if mn in ("inc", "dec") and ops and ops[0].type == X86_OP_REG:
+                d = ops[0]
+                dn = ins.reg_name(d.reg).lower()
+                nregs = dict(regs)
+                if d.size == 2 and dn in _CAP_REG16:
+                    a = regs.get(_CAP_REG16[dn])
+                    nregs[_CAP_REG16[dn]] = _binary("+" if mn == "inc" else "-",
+                                                    a, ("c", 1))
+                elif dn in _CAP_REG16:
+                    nregs[_CAP_REG16[dn]] = None
+                fall(nregs, pushes)
+                continue
+            if mn == "call" and ops and ops[0].type == X86_OP_IMM:
+                target = ops[0].imm & 0xFFFFFFFF
+                mem = list(reversed(pushes)) if pushes is not None else None
+                cname = flat2callee.get(target)
+                if cname in cand_names:
+                    ev = {"site": addr, "callee": cname, "mem": mem,
+                          "caller": f["name"]}
+                    # 同一指令经控制流汇合会被多次访问 (保守传播那条状态全 None);
+                    # 保留信息最全的一条, 避免重复事件破坏与 C 调用点的一一配对.
+                    key = (f["name"], cname, addr)
+                    old = ev_index.get(key)
+                    if old is None:
+                        ev_index[key] = ev
+                        events.append(ev)
+                    else:
+                        def _score(e):
+                            m = e.get("mem")
+                            return (-1 if m is None
+                                    else sum(1 for x in m if x is not None))
+                        if _score(ev) > _score(old):
+                            old["mem"] = ev["mem"]
+                nregs = dict(regs)
+                nregs["AX"] = ("ret", addr, "lo")
+                nregs["DX"] = ("ret", addr, "hi")
+                pres = _pres_cache.get(target)
+                if pres is None:
+                    pres = _preserved_regs(target)
+                    _pres_cache[target] = pres
+                for r in ("BX", "CX", "SI", "DI"):
+                    if r not in pres:
+                        nregs[r] = None
+                fall(nregs, ())
+                continue
+            if mn in ("lcall",):
+                fall({k: None for k in regs}, ())
+                continue
+            if mn.startswith("j"):
+                if ops and ops[0].type == X86_OP_IMM:
+                    tgt = ops[0].imm & 0xFFFFFFFF
+                    if mn == "jmp":
+                        prop(tgt, dict(regs), pushes)
+                    else:
+                        prop(tgt, dict(regs), pushes)
+                        fall(regs, pushes)
+                else:
+                    fall({k: None for k in regs}, None)
+                continue
+            if mn.startswith("ret"):
+                continue
+            if mn in ("lds", "les", "lds", "lgs", "lfs"):
+                nregs = dict(regs)
+                if ops and ops[0].type == X86_OP_REG:
+                    rn = ins.reg_name(ops[0].reg).lower()
+                    if rn in _CAP_REG16:
+                        nregs[_CAP_REG16[rn]] = None
+                nregs["ES"] = None
+                fall(nregs, pushes)
+                continue
+            if mn in ("movs", "movsw", "movsb", "stos", "stosw", "stosb",
+                      "cmps", "cmpsw", "cmpsb", "scas", "scasw", "scasb",
+                      "rep movsw", "rep movsb", "repne movsb", "repe cmpsb"):
+                nregs = dict(regs)
+                if "movs" in mn:
+                    nregs["SI"] = None
+                    nregs["DI"] = None
+                    if mn.startswith("rep"):
+                        nregs["CX"] = None
+                fall(nregs, pushes)
+                continue
+            if mn in ("cmp", "test", "clc", "stc", "cld", "std", "nop", "pushf", "popf",
+                      "cbw", "cwd", "xchg", "hlt", "wait"):
+                if mn in ("cbw",):
+                    fall({**regs, "AX": None}, pushes)
+                    continue
+                if mn == "cwd":
+                    fall({**regs, "DX": None}, pushes)
+                    continue
+                if mn == "xchg":
+                    fall({**regs, "AX": None, "DX": None}, pushes)
+                    continue
+                fall(regs, pushes)
+                continue
+            # 未知指令: 保守清掉其写入的寄存器
+            nregs = dict(regs)
+            try:
+                _, wr = ins.regs_access()
+                for rid in wr:
+                    rn = ins.reg_name(rid).lower()
+                    if rn in _CAP_REG16:
+                        nregs[_CAP_REG16[rn]] = None
+            except Exception:
+                for k in list(nregs):
+                    nregs[k] = None
+            fall(nregs, pushes)
+        events.sort(key=lambda e: e["site"])
+        return {"events": events, "c_calls": calls_info, "body": body}
+
+    # 收集所有调用者的分析结果
+    analyses = {}
+    all_events_by_callee: dict[str, list[dict]] = {n: [] for n in cand_names}
+    for f in functions:
+        body = f.get("body") or ""
+        if not any(re.search(r"\b" + re.escape(n) + r"\s*\(", body) for n in cand_names):
+            continue
+        an = _analyze_caller(f)
+        if an is None:
+            continue
+        analyses[f["name"]] = an
+        for ev in an["events"]:
+            all_events_by_callee[ev["callee"]].append(ev)
+
+    if debug:
+        res["debug_events"] = {
+            caller: {
+                "c_calls": {k: [list(s["args"]) for s in v]
+                            for k, v in an["c_calls"].items()},
+                "events": [{"site": hex(e["site"]), "callee": e["callee"],
+                            "mem": None if e["mem"] is None
+                            else [repr(x) for x in e["mem"]]}
+                           for e in an["events"]],
+            }
+            for caller, an in analyses.items()
+        }
+        res["debug_params"] = {
+            n: {"ret_bytes": p["ret_bytes"], "n_reg": p["n_reg"],
+                "params": [(q["offset"], q["name"], q["type"]) for q in p["params"]]}
+            for n, p in cands.items()
+        }
+
+    # 配对机器调用点与 C 调用点
+    for cname in cand_names:
+        evs = all_events_by_callee[cname]
+        # 按 caller 分组配对
+        pair_ok = True
+        for caller_name, an in analyses.items():
+            c_evs = [e for e in evs if e["caller"] == caller_name]
+            c_spans = an["c_calls"].get(cname, [])
+            if not c_spans and not c_evs:
+                continue
+            if len(c_evs) != len(c_spans):
+                pair_ok = False
+                break
+            for e, sp in zip(c_evs, c_spans):
+                e["span"] = sp
+                e["c_args"] = sp["args"]
+        if not pair_ok or not evs:
+            for e in evs:
+                e["pair_fail"] = True
+
+    # ---- 阶段 3: 表达式渲染 ----
+    def _resolve_rethi(site: int, callee_name: str, c_args: list[str]):
+        cf = by_name.get(callee_name)
+        if not cf:
+            return None
+        cbody = cf.get("body") or ""
+        # callee 形参声明 (原参数列表)
+        cparams = split_params(cf.get("params", ""))
+        hi_exprs = []
+        for m in re.finditer(r"\bCONCAT22\s*\(", cbody):
+            j, depth = m.end(), 1
+            while j < len(cbody) and depth:
+                ch = cbody[j]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                j += 1
+            args = _split_top_args(cbody[m.end():j - 1])
+            if len(args) >= 2:
+                hi_exprs.append(args[0].strip())
+        if not hi_exprs or len(set(hi_exprs)) != 1:
+            return None
+        hi = hi_exprs[0]
+        mm = re.fullmatch(r"param_(\d+)", hi)
+        if mm:
+            k = int(mm.group(1)) - 1
+            if 0 <= k < len(cparams) and k < len(c_args):
+                t, _ = _decl_type_name(cparams[k])
+                return ("raw", c_args[k].strip(), ("*" in t))
+            return None
+        if re.fullmatch(r"0x[0-9a-fA-F]+|\d+", hi):
+            return ("c", int(hi, 0) & 0xFFFF)
+        if re.fullmatch(r"[A-Za-z_]\w*", hi):
+            return ("raw", hi, False)
+        return None
+
+    def _render(node, target_type: str | None, ev: dict, ctx: dict) -> str | None:
+        if node is None:
+            return None
+        tgt_ptr = bool(target_type and "*" in target_type)
+        tstr = f"({target_type})" if tgt_ptr else None
+        kind = node[0]
+        if kind == "c":
+            v = node[1]
+            lit = _mixed_hex(v)
+            if dseg_raw is not None and v == dseg_raw:
+                lit = "dgroup_seg"
+            if tgt_ptr:
+                return f"{tstr}({lit})"
+            return lit
+        if kind == "raw":
+            expr, is_ptr = node[1], node[2]
+            if tgt_ptr:
+                if is_ptr and re.match(r"^\s*\(?\s*[A-Za-z_]\w*\s*\*+\s*\)?\s*$", target_type or ""):
+                    return expr
+                return f"{tstr}({expr})"
+            if is_ptr:
+                return f"(unsigned short)({expr})"
+            return expr
+        if kind == "v":
+            _, name, dtype, is_ptr = node
+            if tgt_ptr:
+                return f"{tstr}({name})"
+            if is_ptr:
+                return f"(unsigned short)({name})"
+            return name
+        if kind == "m":
+            _, name, dtype, is_ptr, is_array = node
+            if is_array:
+                rd = f"{name}[0]"
+                if tgt_ptr:
+                    return f"{tstr}({name})" if not is_ptr else rd
+                return f"(unsigned short)({rd})" if is_ptr else rd
+            if tgt_ptr:
+                return f"{tstr}({name})"
+            if is_ptr:
+                return f"(unsigned short)({name})"
+            return name
+        if kind == "aa":
+            _, name, dtype = node
+            if tgt_ptr:
+                return f"{tstr}({name})"
+            return f"(unsigned short)({name})"
+        if kind == "av":
+            _, name, dtype = node
+            if tgt_ptr:
+                return f"{tstr}(&{name})"
+            return f"(unsigned short)(&{name})"
+        if kind == "g":
+            off = node[1]
+            rd = f"(*(unsigned short *)0x{off:04x})"
+            if tgt_ptr:
+                return f"{tstr}({rd})"
+            return rd
+        if kind == "and":
+            # 8 位清零/掩码路径产生的节点, 语义等价于按位与
+            _, a, b = node
+            return _render(("bin", "&", a, b), target_type, ev, ctx)
+        if kind == "bin":
+            _, op, a, b = node
+            ra = _render(a, None, ev, ctx)
+            rb = _render(b, None, ev, ctx)
+            if ra is None or rb is None:
+                return None
+            expr = f"(({ra}) {op} ({rb}))"
+            return f"{tstr}({expr})" if tgt_ptr else expr
+        if kind == "ret":
+            _, site, which = node
+            if which == "hi":
+                r = _resolve_rethi(site, ev["callee"], ev.get("c_args") or [])
+                if r is None:
+                    return None
+                return _render(r, target_type, ev, ctx)
+            return None
+        return None
+
+    # 推导每个候选函数的调用点栈实参
+    accepted: dict[str, dict] = {}
+    for cname, plan in cands.items():
+        evs = all_events_by_callee.get(cname) or []
+        if not evs or any(e.get("pair_fail") for e in evs):
+            res["skipped"].append({"func": cname,
+                                   "why": "no complete call-site evidence"})
+            continue
+        rendered_by_event = []
+        ok = True
+        for ev in evs:
+            mem = ev.get("mem")
+            if mem is None:
+                ok = False
+                res["unresolved"].append({"func": cname, "site": hex(ev["site"]),
+                                          "why": "stack unknown"})
+                break
+            args = []
+            for p in plan["params"]:
+                k = (p["offset"] - plan["ret_bytes"]) // 2
+                node = mem[k] if 0 <= k < len(mem) else None
+                expr = _render(node, p["type"], ev, {})
+                if expr is None:
+                    ok = False
+                    res["unresolved"].append({
+                        "func": cname, "site": hex(ev["site"]),
+                        "param": p["name"], "offset": p["offset"],
+                        "why": "machine value unresolved"})
+                    break
+                args.append(expr)
+            if not ok:
+                break
+            rendered_by_event.append((ev, args))
+        if not ok:
+            continue
+        accepted[cname] = {"plan": plan, "events": rendered_by_event}
+
+    if not accepted:
+        return res
+    res["enabled"] = True
+    # ---- 阶段 4a: 先在调用点补实参 (位置基于原始 body) ----
+    # 注意必须在 4b 重写 callee body 之前: 被提升的函数自身也可能是别的函数的
+    # caller (如 f_317f 既被提升、又调用 f_3069), 删除 in_stack_* 声明行会让
+    # 早已算好的 sp["rp"] 源码位置整体前移, 导致实参插到错误的调用上.
+    edits_by_caller: dict[str, list[tuple[int, str]]] = {}
+    for cname, info in accepted.items():
+        for ev, args in info["events"]:
+            sp = ev["span"]
+            edits_by_caller.setdefault(ev["caller"], []).append(
+                (sp["rp"], "," + ",".join(args)))
+            res["calls"].append({
+                "caller": ev["caller"], "callee": cname,
+                "site": hex(ev["site"]), "args": args,
+            })
+    for caller_name, edits in edits_by_caller.items():
+        f = by_name[caller_name]
+        body = f.get("body") or ""
+        for pos, text in sorted(edits, key=lambda x: x[0], reverse=True):
+            body = body[:pos] + text + body[pos:]
+        f["body"] = body
+    # ---- 阶段 4b: 应用形参提升 (删除 in_stack_* 声明 + 重命名引用) ----
+    for cname, info in accepted.items():
+        plan = info["plan"]
+        f = plan["f"]
+        body = f.get("body") or ""
+        # 删掉 in_stack_* 声明行, 重命名引用
+        new_lines = []
+        old2new = {p["old"]: p["name"] for p in plan["params"]}
+        for ln in body.splitlines():
+            di = _decl_line_info(ln)
+            if di and di[1] in old2new:
+                continue
+            new_lines.append(ln)
+        body = "\n".join(new_lines)
+        for p in plan["params"]:
+            body = re.sub(r"\b" + re.escape(p["old"]) + r"\b", p["name"], body)
+        f["body"] = body
+        extra = ",".join(f"{p['type']} {p['name']}" for p in plan["params"])
+        f["params"] = (f["params"] or "") + ("," if f["params"] else "") + extra
+        res["promoted"].append({
+            "func": cname, "n_reg": plan["n_reg"],
+            "stack_params": [{"offset": p["offset"], "name": p["name"],
+                              "type": p["type"]} for p in plan["params"]],
+        })
+    return res
 
 
 FLAG_BITS = {"in_CF": 0, "in_PF": 2, "in_AF": 4, "in_ZF": 6, "in_SF": 7, "in_OF": 11}
@@ -1483,14 +2573,9 @@ def bind_extraout_regs(functions: list[dict], export: dict,
             except ValueError:
                 continue
             tgt = None
-            nums = re.findall(r"[0-9a-fA-F]+", str(c.get("target", "")))
-            if nums:
-                try:
-                    raw_t = int(nums[-1], 16)
-                    toff = raw_t - load_base if raw_t > 0xFFFF else (raw_t & 0xFFFF)
-                    tgt = off2sym.get(toff)
-                except ValueError:
-                    pass
+            toff = _export_call_target_off(c.get("target"), load_base)
+            if toff is not None:
+                tgt = off2sym.get(toff)
             if tgt:
                 by_name_mcalls.setdefault(tgt, []).append(at)
         used: dict[str, int] = {}
@@ -1604,12 +2689,42 @@ def bind_extraout_regs(functions: list[dict], export: dict,
     return res
 
 
-def _val_cexpr(val, pnames: list[str]) -> str | None:
+def _val_cexpr(val, pnames: list[str], dseg_para: int | None = None) -> str | None:
     """抽象寄存器值 -> C 表达式 (调用者视角: 槽 k 对应 pnames[k])."""
     if val is None:
         return None
     if val[0] == "c":
+        # G48: 原镜像里的 DGROUP 基址常量 (重定位前段落值) 在 recon 运行时应为
+        # 本程序实际的 DGROUP 段寄存器值 dgroup_seg, 不能写死原版段值.
+        if dseg_para is not None and val[1] == dseg_para:
+            return "dgroup_seg"
         return _fmt_imm16(val[1])
+    if val[0] == "sym":
+        return "psp_seg" if val[1] == "psp_seg" else "dgroup_seg"
+    if val[0] == "lin":
+        c, terms = val[1], val[2]
+        out = []
+        for name, coef in terms:
+            if coef == 1:
+                out.append(f"+ {name}")
+            elif coef == -1:
+                out.append(f"- {name}")
+            elif coef > 0:
+                out.append(f"+ {coef} * {name}")
+            else:
+                out.append(f"- {-coef} * {name}")
+        if not out:
+            return _fmt_imm16(c)
+        head = _fmt_imm16(c) if c else out[0].lstrip("+ ")
+        tail = " ".join(out if c else out[1:])
+        return f"({head} {tail})" if tail else f"({head})"
+    if val[0] in ("lb", "hb"):
+        inner = _val_cexpr(val[1], pnames, dseg_para)
+        if inner is None:
+            return None
+        if val[0] == "lb":
+            return f"((unsigned short)({inner}) & 0xff)"
+        return f"(((unsigned short)({inner}) >> 8) & 0xff)"
     if val[0] == "s":
         k, part = val[1], val[2]
         if k >= len(pnames):
@@ -1623,22 +2738,29 @@ def _val_cexpr(val, pnames: list[str]) -> str | None:
             return f"(((unsigned short)({pn}) >> 8) & 0xff)"
         return None
     if val[0] == "b":
-        lo = _val_cexpr(val[1], pnames)
-        hi = _val_cexpr(val[2], pnames)
+        lo = _val_cexpr(val[1], pnames, dseg_para)
+        hi = _val_cexpr(val[2], pnames, dseg_para)
         if lo is None or hi is None:
             return None
         return f"((({hi}) << 8) | ({lo}))"
     return None
 
 
-def _reg_low_cexpr(val, pnames: list[str]) -> str | None:
+def _reg_low_cexpr(val, pnames: list[str], dseg_para: int | None = None) -> str | None:
     """取 16 位寄存器值的低字节表达式 (AX 用: thunk 自己设 AH, 只需 AL)."""
     if val is None:
         return None
     if val[0] == "c":
+        if dseg_para is not None and val[1] == dseg_para:
+            return "(unsigned short)dgroup_seg & 0xff"
         return _fmt_imm16(val[1] & 0xFF)
     if val[0] == "b":
-        return _val_cexpr(val[1], pnames)
+        return _val_cexpr(val[1], pnames, dseg_para)
+    if val[0] in ("sym", "lin"):
+        inner = _val_cexpr(val, pnames, dseg_para)
+        return f"((unsigned short)({inner}) & 0xff)" if inner else None
+    if val[0] in ("lb", "hb"):
+        return _val_cexpr(val, pnames, dseg_para)
     if val[0] == "s":
         k, part = val[1], val[2]
         if k >= len(pnames):
@@ -1664,7 +2786,8 @@ def _int21_ah(val) -> int | None:
 
 
 def rewrite_int21_args(functions: list[dict], export: dict,
-                       orig_exe: str | None = None) -> dict:
+                       orig_exe: str | None = None,
+                       dseg_para: int | None = None) -> dict:
     """G34: 用机器码数据流给 asm INT21 thunk 直调补回寄存器实参.
 
     `dos_int21_XX()` 由改写器生成时丢了参数; 但机器码在 INT 21h 站点前
@@ -1694,7 +2817,11 @@ def rewrite_int21_args(functions: list[dict], export: dict,
         except ValueError:
             continue
         orig_info[ef["name"]] = (off, sz)
-    fl = ImageFlow(orig_exe)
+    # G48: 影子模式传 dseg_para -> 启用符号段模式 (DS=PSP 入口/段寄存器/直接位移
+    # 内存读写), 启动代码的段基址算术可还原为 psp_seg/dgroup_seg 表达式;
+    # 不传则保持原有纯常量/槽数据流行为.
+    fl = (ImageFlow(orig_exe, seg_mode=True, dseg_para=dseg_para)
+          if dseg_para is not None else ImageFlow(orig_exe))
     for f in functions:
         body = f.get("body") or ""
         if "dos_int21_" not in body:
@@ -1713,7 +2840,12 @@ def rewrite_int21_args(functions: list[dict], export: dict,
         except Exception:                                    # noqa: BLE001
             continue
         hi = entry_off + size if size else len(fl.img)
-        sites = [(a, rg) for a, rg in r["int21"] if entry_off <= a < hi]
+        if size and size > 4:
+            sites = [(a, rg) for a, rg in r["int21"] if entry_off <= a < hi]
+        else:
+            # G48: 入口是 2 字节 jmp 跳板时 (如 entry -> 真正启动函数), Ghidra 把
+            # 整段启动体并进了 entry 伪代码; 不按 size 截断, 用跳转流向发现的全集.
+            sites = list(r["int21"])
         if not sites:
             continue
         # 形参名按 ABI 槽序: AX, DX, BX, CX
@@ -1751,10 +2883,10 @@ def rewrite_int21_args(functions: list[dict], export: dict,
             used.add(pick)
             rg = sites[pick][1]
             exprs = [
-                _reg_low_cexpr(rg.get("AX"), pnames),
-                _val_cexpr(rg.get("DX"), pnames),
-                _val_cexpr(rg.get("BX"), pnames),
-                _val_cexpr(rg.get("CX"), pnames),
+                _reg_low_cexpr(rg.get("AX"), pnames, dseg_para),
+                _val_cexpr(rg.get("DX"), pnames, dseg_para),
+                _val_cexpr(rg.get("BX"), pnames, dseg_para),
+                _val_cexpr(rg.get("CX"), pnames, dseg_para),
             ]
             # 去掉尾部推不出的槽 (不传给 thunk, 保留原有寄存器内容)
             while exprs and exprs[-1] is None:
@@ -1882,15 +3014,13 @@ def fill_args_from_machine(functions: list[dict], export: dict,
                 at = int(str(c.get("at", "0x0")), 16) - load_base
             except ValueError:
                 continue
-            nums = re.findall(r"[0-9a-fA-F]+", str(c.get("target", "")))
-            if not nums:
+            toff = _export_call_target_off(c.get("target"), load_base)
+            if toff is None:
                 continue
             try:
-                raw_t = int(nums[-1], 16)
-                toff = raw_t - load_base if raw_t > 0xFFFF else (raw_t & 0xFFFF)
-            except ValueError:
-                continue
-            tgt = off2sym.get(toff)
+                tgt = off2sym.get(toff)
+            except Exception:                                # noqa: BLE001
+                tgt = None
             if tgt:
                 by_name_mcalls.setdefault(tgt, []).append(at)
         # 尾调用 (函数末尾 `jmp <另一入口>`) 没有 CALL 记录, 但寄存器仍是实参.
@@ -2125,6 +3255,36 @@ def bind_input_flags(functions: list[dict]) -> int:
     return changed
 
 
+def _ptr_globals_by_assignment(functions: list[dict], names: set[str]) -> set[str]:
+    """G48: 全局若在赋值里和指针变量互传 (piVar = g_x; g_x = ptrVar;) 则必为
+    2 字节 near 指针/字, 否则会被宽度推断误判成 byte (g_771c 堆链表头)."""
+    hits: set[str] = set()
+    for f in functions:
+        body = f.get("body") or ""
+        ptr_vars: set[str] = set()
+        for m in re.finditer(
+                r"\b(?:undefined2|int|uint|char|undefined1|byte|void|code)\s*\*+\s*([A-Za-z_]\w*)",
+                body):
+            ptr_vars.add(m.group(1))
+        if not ptr_vars:
+            continue
+        for m in re.finditer(r"\b(g_[0-9a-fA-F]+)\b", body):
+            g = m.group(1)
+            if g not in names or g in hits:
+                continue
+            pre = body[max(0, m.start() - 60):m.start()]
+            post = body[m.end():m.end() + 80]
+            mm = re.search(r"([A-Za-z_]\w*)\s*=\s*(?:\([^;=]*\)\s*)?$", pre)
+            if mm and mm.group(1) in ptr_vars:
+                hits.add(g)
+                continue
+            mm2 = re.match(r"\s*=(?!=)\s*\(?\s*([A-Za-z_]\w*)\s*\)?\s*;", post)
+            if mm2 and mm2.group(1) in ptr_vars:
+                hits.add(g)
+                continue
+    return hits
+
+
 def _infer_global_width(name: str, bodies: str, ptrs: set[str]) -> str:
     """影子 DGROUP 别名宽度: 'ptr' / 'word' / 'byte'.
 
@@ -2133,15 +3293,22 @@ def _infer_global_width(name: str, bodies: str, ptrs: set[str]) -> str:
     """
     if name in ptrs:
         return "ptr"
-    # 收集函数内局部变量声明宽度 (byte / word)
-    var_w: dict[str, str] = {}
+    # 收集局部变量声明宽度 (byte / word). 同名局部在不同函数里声明可能不同
+    # (Ghidra 的 param_1/iVar1 命名复用), 必须记录全部出现过的宽度, 不能只留
+    # 第一次 setdefault —— 否则某处 `char *param_1` 会把全局推断污染成 byte
+    # (G48: edit 的 g_771c 堆链表头因此被定义成 unsigned char, 写入降位截断).
+    var_w: dict[str, set[str]] = {}
     for m in re.finditer(
             r"\b(byte|char|undefined1|bool)\s+\*?\s*([A-Za-z_]\w*)", bodies):
-        var_w.setdefault(m.group(2), "byte")
+        var_w.setdefault(m.group(2), set()).add("byte")
     for m in re.finditer(
             r"\b(undefined2|int|uint|unsigned|word|ushort|short|long|ulong|code)\s+\*?\s*([A-Za-z_]\w*)",
             bodies):
-        var_w.setdefault(m.group(2), "word")
+        var_w.setdefault(m.group(2), set()).add("word")
+    for m in re.finditer(
+            r"\b(?:undefined2|int|uint|char|undefined1|byte|void|code)\s*\*+\s*([A-Za-z_]\w*)",
+            bodies):
+        var_w.setdefault(m.group(1), set()).add("ptr")
     word_ev = False
     byte_ev = False
     for m in re.finditer(r"(?<!\w)" + re.escape(name) + r"(?!\w)", bodies):
@@ -2173,10 +3340,10 @@ def _infer_global_width(name: str, bodies: str, ptrs: set[str]) -> str:
                 if "<<" in expr or ">>" in expr or "(" in expr and ")" in expr:
                     word_ev = True
                 elif re.match(r"^([A-Za-z_]\w*)", expr):
-                    v = var_w.get(re.match(r"^([A-Za-z_]\w*)", expr).group(1))
-                    if v == "word":
+                    v = var_w.get(re.match(r"^([A-Za-z_]\w*)", expr).group(1)) or set()
+                    if "word" in v or "ptr" in v:
                         word_ev = True
-                    elif v == "byte":
+                    elif "byte" in v:
                         byte_ev = True
                 if re.search(r"unaff_[A-Z]{2}\b", expr):
                     word_ev = True
@@ -2192,9 +3359,77 @@ def _infer_global_width(name: str, bodies: str, ptrs: set[str]) -> str:
     return "byte"
 
 
+def _machine_dgroup_widths(orig_exe: str | None, export: dict,
+                           load_base: int, dseg_seg: int, window: int,
+                           named_offsets: set[int] | None = None) -> dict[int, str]:
+    """G49 硬证据: 反汇编原 MZ, 记录 DGROUP 绝对偏移 [imm16] 的访问宽度.
+
+    `mov bx, word ptr [0x7711]` => 0x7711 是 word; `mov byte ptr [x],al` => byte.
+    另检测相邻两条 `mov [off],ax; mov [off+2],dx` (同一 long 值的高低字) => off
+    是 4 字节对象, 避免 Ghidra 把一个 long 别名成 1 字节变量而截断写入.
+    返回 {offset: "word"/"byte"/"long"}; 只统计落在 DGROUP 窗口内的偏移.
+    """
+    out: dict[int, str] = {}
+    if not orig_exe or not Path(orig_exe).exists():
+        return out
+    try:
+        import capstone
+        from capstone.x86 import X86_OP_MEM, X86_OP_REG
+        from machine_flow import read_mz_image
+    except Exception:
+        return out
+    try:
+        img = read_mz_image(orig_exe)
+        md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_16)
+        md.detail = True
+    except Exception:
+        return out
+
+    def add(off: int, w: str):
+        rank = {"byte": 1, "word": 2, "long": 3}
+        if rank[w] > rank.get(out.get(off, "byte"), 0):
+            out[off] = w
+
+    for ef in export.get("functions") or []:
+        try:
+            entry = int(str(ef["entry"]), 16)
+            size = int(ef.get("size") or 0)
+        except (ValueError, TypeError, KeyError):
+            continue
+        start = entry - load_base
+        if start < 0 or start >= len(img) or size <= 0:
+            continue
+        insns = list(md.disasm(img[start:start + min(size, 0x2000)], entry))
+        for i, ins in enumerate(insns):
+            memops = [o for o in ins.operands
+                      if o.type == X86_OP_MEM and not o.mem.base and not o.mem.index]
+            for o in memops:
+                off = o.mem.disp & 0xFFFF
+                if off < window:
+                    add(off, "word" if o.size == 2 else "byte")
+                # 相邻 mov [off],reg16 / mov [off+2],reg16 => 4 字节对象
+                if o.size == 2 and ins.mnemonic.lower() == "mov" and len(ins.operands) == 2 \
+                        and ins.operands[0].type == X86_OP_MEM \
+                        and ins.operands[1].type == X86_OP_REG and i + 1 < len(insns):
+                    nxt = insns[i + 1]
+                    hi_off = (o.mem.disp + 2) & 0xFFFF
+                    # 若高字偏移也被 Ghidra 单独命名 (独立 DAT 符号), 说明这是两个
+                    # 独立的 word 变量 (如 0x7711/0x7713 各存一段寄存器), 不能合并
+                    # 成 long —— 否则读 0x7711 会连带读到 0x7713 的值.
+                    hi_named = bool(named_offsets and hi_off in named_offsets)
+                    if nxt.mnemonic.lower() == "mov" and len(nxt.operands) == 2 \
+                            and nxt.operands[0].type == X86_OP_MEM \
+                            and nxt.operands[1].type == X86_OP_REG \
+                            and (nxt.operands[0].mem.disp & 0xFFFF) == hi_off \
+                            and not nxt.operands[0].mem.base and not hi_named:
+                        add(off, "long")
+    return out
+
+
 def shadow_global_aliases(export: dict, functions: list[dict],
                           smap: dict[str, str], lay: dict,
-                          ptr_globals: set[str]) -> dict[str, dict]:
+                          ptr_globals: set[str],
+                          orig_exe: str | None = None) -> dict[str, dict]:
     """G23 影子模式修正: `DAT_12ba_02c0` 等命名全局是**原 DGROUP 里的绝对偏移**,
     不能生成独立 `_DATA` 变量 (会与 SHADOW 镜像脱节, 启动代码写的标志/指针读不到).
     这里把每个属于当前 DGROUP 段的命名符号映射到 `*(TYPE *)(offset)` 宏, 直接读写
@@ -2202,9 +3437,35 @@ def shadow_global_aliases(export: dict, functions: list[dict],
     """
     load_base = int(str((export.get("program") or {}).get("load_base", "0x0")), 16)
     dseg_seg = ((load_base + int(lay["dseg_off"])) >> 4) & 0xFFFF
+    dseg_linear = load_base + int(lay["dseg_off"])
+    window = int(lay.get("window") or 0x10000)
     bodies = "\n".join(f["body"] for f in functions)
     out: dict[str, dict] = {}
     raw_text = "\n".join(f.get("pseudocode") or "" for f in export.get("functions", []))
+    # G49: 机器码硬证据 (DGROUP 绝对偏移访问宽度) 优先于生成 C 的启发式.
+    # 相邻两字是否被 Ghidra 各起一个 DAT 名, 用来区分"两个独立 word"和"一个 long".
+    named_offsets = {int(m.group(3), 16)
+                     for m in re.finditer(r"\b(DAT|UNK|PTR)_([0-9a-fA-F]+)_([0-9a-fA-F]+)\b",
+                                          raw_text)
+                     if int(m.group(2), 16) == dseg_seg}
+    mach_w = _machine_dgroup_widths(orig_exe, export, load_base, dseg_seg, window,
+                                    named_offsets=named_offsets)
+    ctype_of = {"ptr": "char *", "long": "unsigned long", "word": "unsigned short",
+                "byte": "unsigned char"}
+
+    def add_sym(val: str, off: int, src: str):
+        width = _infer_global_width(val, bodies, ptr_globals)
+        if off in mach_w:
+            mw = mach_w[off]
+            # 机器码证实为 word/long 时升宽 (硬证据压过 C 文本启发式); 指针维持 ptr
+            if width != "ptr" and mw in ("word", "long"):
+                width = mw
+        out[val] = {"seg": dseg_seg, "off": off, "width": width,
+                    "ctype": ctype_of[width], "src": src}
+
+    cand_names = {("g_" + m.group(3).lower())
+                  for m in re.finditer(r"\b(DAT|UNK|PTR)_([0-9a-fA-F]+)_([0-9a-fA-F]+)\b", raw_text)}
+    ptr_globals = set(ptr_globals) | _ptr_globals_by_assignment(functions, cand_names)
     seen: set[str] = set()
     for m in re.finditer(r"\b(DAT|UNK|PTR)_([0-9a-fA-F]+)_([0-9a-fA-F]+)\b", raw_text):
         pre, seg_s, off_s = m.group(1), m.group(2), m.group(3)
@@ -2214,11 +3475,30 @@ def shadow_global_aliases(export: dict, functions: list[dict],
         if val in seen:
             continue
         seen.add(val)
-        off = int(off_s, 16)
-        width = _infer_global_width(val, bodies, ptr_globals)
-        ctype = {"ptr": "char *", "word": "unsigned short", "byte": "unsigned char"}[width]
-        out[val] = {"seg": dseg_seg, "off": off, "width": width,
-                    "ctype": ctype, "src": f"{pre}_{seg_s}_{off_s}"}
+        add_sym(val, int(off_s, 16), f"{pre}_{seg_s}_{off_s}")
+
+    # G49: Ghidra `uRam0003b1f4` 一类符号是线性地址 (load_base + DGROUP 偏移),
+    # 之前被当独立 unsigned char 全局生成, 与原 SHADOW 镜像脱节. 线性地址落在
+    # DGROUP 窗口内的一律别名到 SHADOW 偏移; 宽度用机器码证据定 (0x8c38 是 long).
+    for m in re.finditer(r"\b([iupc]?Ram)([0-9a-fA-F]{5,})\b", bodies):
+        name, addr_s = m.group(1) + m.group(2), m.group(2)
+        try:
+            addr = int(addr_s, 16)
+        except ValueError:
+            continue
+        off = addr - dseg_linear
+        if not (0 <= off < window):
+            continue
+        if name in seen:
+            continue
+        seen.add(name)
+        width = "word"
+        if off in mach_w:
+            width = mach_w[off]
+        if name in ptr_globals:
+            width = "ptr"
+        out[name] = {"seg": dseg_seg, "off": off, "width": width,
+                     "ctype": ctype_of[width], "src": f"{name}@linear:0x{addr:x}"}
     return out
 
 
@@ -2272,6 +3552,41 @@ def _dgroup_code_ptr_cells(export: dict) -> set[int]:
     return cells
 
 
+def _mz_far_code_ptr_cells(shadow_lay: dict) -> list[tuple[int, int, int]]:
+    """G48: 解析原 exe 的 MZ 重定位表, 找出影子 DGROUP init 区里 far 代码指针.
+
+    判据: 重定位表项指向的字落在 DGROUP init 区内, 且当前裸值 == MZ e_cs
+    (代码段段值, 运行时 loader 会加上装载段). 该字是 far 指针的段字, 其前
+    2 字节 (DGROUP 偏移 dg-2) 是偏移字. 返回 [(DGROUP偏移(off字), off字, 裸段字)].
+    """
+    path = str(shadow_lay.get("orig_exe") or "")
+    if not path:
+        return []
+    data = Path(path).read_bytes()
+    if data[:2] != b"MZ":
+        return []
+    crlc = struct.unpack_from("<H", data, 6)[0]
+    roff = struct.unpack_from("<H", data, 0x18)[0]
+    raw_cs = struct.unpack_from("<H", data, 0x16)[0]
+    init: bytes = shadow_lay.get("init_bytes") or b""
+    dseg = int(shadow_lay["dseg_off"])
+    out: list[tuple[int, int, int]] = []
+    if roff + crlc * 4 > len(data):
+        return out
+    for i in range(crlc):
+        off, seg = struct.unpack_from("<HH", data, roff + i * 4)
+        mod = seg * 16 + off
+        if mod < dseg or mod + 2 > dseg + len(init):
+            continue
+        dg = mod - dseg
+        w = init[dg] | (init[dg + 1] << 8)
+        if w != raw_cs or dg < 2:
+            continue
+        offw = init[dg - 2] | (init[dg - 1] << 8)
+        out.append((dg - 2, offw, raw_cs))
+    return out
+
+
 def code_table_relocations(export: dict, functions: list[dict],
                            shadow_lay: dict) -> tuple[list[dict], list[dict]]:
     """G31/G31b: 影子 DGROUP 里保存的是**原程序**的代码指针 (near 偏移),
@@ -2286,6 +3601,7 @@ def code_table_relocations(export: dict, functions: list[dict],
     init: bytes = shadow_lay.get("init_bytes") or b""
     lb = int(str((export.get("program") or {}).get("load_base", "0x0")), 16)
     off2sym: dict[int, tuple[str, str]] = {}
+    mod2sym: dict[int, tuple[str, str]] = {}
     for f in functions:
         if f.get("orig", "").startswith("(unexported"):
             continue
@@ -2294,6 +3610,8 @@ def code_table_relocations(export: dict, functions: list[dict],
                 off = int(ef["entry"], 16) - lb
                 if 0 <= off < 0x10000:
                     off2sym[off] = (f["name"], f["orig"])
+                if 0 <= off < 0x100000:
+                    mod2sym[off] = (f["name"], f["orig"])
                 break
     img = _orig_image_bytes(shadow_lay) if shadow_lay.get("orig_exe") else b""
     out: list[dict] = []
@@ -2337,7 +3655,116 @@ def code_table_relocations(export: dict, functions: list[dict],
     # 2) 伪代码证据: 作为 code 指针读取的 DGROUP 字
     for cell in sorted(_dgroup_code_ptr_cells(export)):
         add_cell(cell, "data_code_ptr")
+    # 3) G48 far 代码指针 (4 字节 off+seg, seg 字经 MZ 重定位到代码段):
+    #    Watcom 6 字节 init/exit 记录 [flag, prio, off_word, seg_word] 里的
+    #    far 指针, 及数据段里其它 far 函数指针. 影子 DGROUP 拷贝的是重定位前
+    #    的裸值, 必须改写成 recon 中对应符号的 far 地址 (off + seg).
+    for cell, offw, raw_seg in _mz_far_code_ptr_cells(shadow_lay):
+        if cell in seen:
+            continue
+        target_mod = (raw_seg << 4) + offw
+        if target_mod in mod2sym:
+            sym, orig = mod2sym[target_mod]
+        else:
+            unresolved.append({"off": cell, "orig_off": offw, "seg_raw": raw_seg,
+                               "kind": "far_code_ptr"})
+            continue
+        seen.add(cell)
+        out.append({"off": cell, "sym": sym, "orig": orig, "orig_off": offw,
+                    "kind": "far_code_ptr", "far": True})
     return out, unresolved
+
+
+def bind_runtime_segments(functions: list[dict], shadow_lay: dict,
+                          export: dict) -> dict:
+    """G48: 影子模式入口 PSP/段寄存器运行时段语义绑定.
+
+    原程序入口 DS=ES=PSP: Watcom 启动代码在切入 DGROUP 之前用 DS 读 PSP 的
+    0002(可用内存顶)/002C(环境段)/0080(命令行长度)/0081(命令行尾). Ghidra 把
+    这些 DS 相对访问拍平成裸偏移 `*(int *)0x2` / `*(byte *)0x80` /
+    `*(undefined2 *)0x2c` / `(char *)0x81`; recon 里 DS 恒为 DGROUP, 直接编译
+    会误读 SHADOW 镜像低地址 (0x0..0x20 是 DGROUP 数据, 不能覆盖).
+    启动桩在 DOS 入口保存 PSP 段并把 PSP/环境块拷进 C 全局 psp_copy/env_copy;
+    本函数只做「有机器证据的伪代码形态」改写 (不针对函数名):
+      * 含上述裸偏移 PSP 访问的启动类函数: 访问改到 psp_copy/env_copy,
+        `unaff_DS` 绑定为 psp_seg;
+      * 其它读 `unaff_DS` (未自行赋值) 的函数: 绑为 dgroup_seg (C 侧 DS 恒
+        为 DGROUP);
+      * 伪代码里的 DGROUP 段常量 (导出坐标, 如 0x3259; 对应原 exe 里被 MZ
+        重定位的立即数) 在赋值/比较/传参/CONCAT22 位置换成运行段变量 dgroup_seg;
+        位运算/加法里的同值常量可能是真数据常量, 不动.
+    """
+    load_base = int(str((export.get("program") or {}).get("load_base", "0x0")), 16)
+    dseg_seg = ((load_base + int(shadow_lay["dseg_off"])) >> 4) & 0xFFFF
+    # Ghidra 坐标段 (dseg_seg) 与原 exe 里 MZ 装载前的运行段常量差 load_base>>4:
+    # 例如 dseg_seg=0x3259 而机器码立即数是 0x2259 (`mov ax,0x2259; mov ds,ax`).
+    # 两者都是 DGROUP 段, 生成 C 里都该绑到运行时 dgroup_seg.
+    run_seg = ((int(shadow_lay["dseg_off"]) >> 4)) & 0xFFFF
+    lit = re.escape(f"0x{dseg_seg:x}")
+    seg_hexes = sorted({format(dseg_seg, "x"), format(run_seg, "x")},
+                       key=len, reverse=True)
+    lit_re = re.compile(r"\b0x(?:" + "|".join(seg_hexes) + r")\b", re.I)
+    deref_re = re.compile(
+        r"\*\(\s*(int|byte|undefined2|undefined1|char|undefined)\s*\*\s*\)\s*"
+        r"0x(0*2|0*2c|0*80)\b", re.I)
+    ptr81_re = re.compile(r"\(\s*char\s*\*\s*\)\s*0x81\b")
+    env_ptr_re = re.compile(
+        r"(=\s*\*\(\s*undefined2\s*\*\s*\)\s*\(psp_copy \+ 0x2c\);"
+        r"\s*\r?\n\s*\w+\s*=\s*)\(uint \*\)0x0\b")
+    stats = {"dseg_seg": dseg_seg, "startup_functions": [],
+             "unaff_ds_psp": [], "unaff_ds_dgroup": [],
+             "psp_access_rewrites": 0, "env_copy_rewrites": 0,
+             "dgroup_seg_literal_rewrites": 0}
+
+    def _sub_lit(body: str) -> tuple[str, int]:
+        n = 0
+        for hx in seg_hexes:
+            rules = [
+                (re.compile(r"=\s*0x" + hx + r"\s*;", re.I), "= dgroup_seg;"),
+                (re.compile(r"=\s*0x" + hx + r"\s*,", re.I), "= dgroup_seg,"),
+                (re.compile(r"(==|!=)\s*0x" + hx + r"\b", re.I), r"\1 dgroup_seg"),
+                (re.compile(r",\s*0x" + hx + r"\s*\)", re.I), ",dgroup_seg)"),
+                (re.compile(r"\(\s*0x" + hx + r"\s*,", re.I), "(dgroup_seg,"),
+                (re.compile(r"CONCAT22\(\s*0x" + hx + r"\s*,", re.I),
+                 "CONCAT22(dgroup_seg,"),
+            ]
+            for rx, rep in rules:
+                body, k = rx.subn(rep, body)
+                n += k
+        return body, n
+
+    for f in functions:
+        body = f.get("body") or ""
+        touches_psp = bool(deref_re.search(body) or ptr81_re.search(body))
+        has_unaff = bool(re.search(r"\bunaff_DS\b", body))
+        has_decl = bool(re.search(r"(?:undefined2|uint|ushort|int)\s+unaff_DS\s*;", body))
+        assigned = bool(re.search(r"\bunaff_DS\s*=(?!=)", body))
+        if touches_psp:
+            stats["startup_functions"].append(f["name"])
+            for _ in range(8):
+                def _rep(m):
+                    stats["psp_access_rewrites"] += 1
+                    off = int(m.group(2), 16)
+                    return f"*({m.group(1)} *)(psp_copy + 0x{off:x})"
+                nb = deref_re.sub(_rep, body)
+                nb, k = ptr81_re.subn("(char *)(psp_copy + 0x81)", nb)
+                stats["psp_access_rewrites"] += k
+                nb, k = env_ptr_re.subn(r"\1(uint *)env_copy", nb)
+                stats["env_copy_rewrites"] += k
+                if nb == body:
+                    break
+                body = nb
+            if has_decl and re.search(r"undefined2 unaff_DS;", body):
+                body = body.replace("undefined2 unaff_DS;", "undefined2 unaff_DS = psp_seg;", 1)
+                stats["unaff_ds_psp"].append(f["name"])
+        elif has_decl and has_unaff and not assigned:
+            body = body.replace("undefined2 unaff_DS;", "undefined2 unaff_DS = dgroup_seg;", 1)
+            stats["unaff_ds_dgroup"].append(f["name"])
+        if lit_re.search(body):
+            body, k = _sub_lit(body)
+            stats["dgroup_seg_literal_rewrites"] += k
+        f["body"] = body
+    return stats
 
 
 _LOCAL_DECL_RE = re.compile(
@@ -2381,12 +3808,19 @@ def emit_c(functions: list[dict], order: list[str], smap: dict[str, str],
            shadow_globals: dict[str, dict] | None = None,
            code_relocs: list[dict] | None = None,
            zero_init_locals: bool = False,
-           volatile_locals: set[str] | None = None) -> str:
+           volatile_locals: set[str] | None = None,
+           runtime_segs: bool = False) -> str:
     by_name = {f["name"]: f for f in functions}
     out = [PRELUDE, ""]
     sh = shadow_globals or {}
     # asm INT21 thunk 捕获的 FLAGS + 影子 DGROUP 命名全局别名
     out.append("unsigned short dos_flags = 0;")
+    if runtime_segs:
+        # G48: 启动桩在 DOS 入口捕获的运行时段寄存器 + PSP/环境块副本
+        out.append("unsigned char psp_copy[0x100];")
+        out.append("unsigned char env_copy[0x800];")
+        out.append("unsigned short psp_seg;")
+        out.append("unsigned short dgroup_seg;")
     for sym, spec in sorted(sh.items()):
         out.append(f"#define {sym} (*( {spec['ctype']} *)0x{spec['off']:04x})  "
                    f"/* {spec['src']} @DGROUP:{spec['off']:04x} */")
@@ -2413,8 +3847,14 @@ def emit_c(functions: list[dict], order: list[str], smap: dict[str, str],
         out.append("void relocate_code_tables(void)")
         out.append("{")
         for r in code_relocs:
-            out.append(f"    *(unsigned short *)0x{r['off']:04x} = "
-                       f"(unsigned short)(void *){r['sym']};  /* {r['orig']} @0x{r['orig_off']:04x} [{r.get('kind','')}] */")
+            if r.get("far"):
+                out.append(f"    {{ farcode _fp; _fp = (farcode){r['sym']}; "
+                           f"*(unsigned short *)0x{r['off']:04x} = *(unsigned short *)&_fp; "
+                           f"*(unsigned short *)0x{r['off'] + 2:04x} = *((unsigned short *)&_fp + 1); }}"
+                           f"  /* {r['orig']} @0x{r['orig_off']:04x} [far_code_ptr] */")
+            else:
+                out.append(f"    *(unsigned short *)0x{r['off']:04x} = "
+                           f"(unsigned short)(void *){r['sym']};  /* {r['orig']} @0x{r['orig_off']:04x} [{r.get('kind','')}] */")
         out.append("    return;")
         out.append("}")
         out.append("")
@@ -2594,7 +4034,8 @@ def emit_parts(functions: list[dict], order: list[str], smap: dict[str, str],
                shadow_globals: dict[str, dict] | None = None,
                code_relocs: list[dict] | None = None,
                zero_init_globals: bool = False,
-               emit_main: bool = True) -> list[str]:
+               emit_main: bool = True,
+               runtime_segs: bool = False) -> list[str]:
     """大程序分片发射: 每个 TU 只定义 chunk 个函数, 其余用 extern 声明.
 
     groups/seg_names 给出时按二级制的段表分组, 每片打 `#pragma code_seg`
@@ -2634,6 +4075,17 @@ def emit_parts(functions: list[dict], order: list[str], smap: dict[str, str],
         # (edit round1 60 处). 与 g_* 同构: 首片定义, 其余片 extern, 链接期共享同一符号.
         out.append("unsigned short dos_flags = 0;" if idx == 0
                    else "extern unsigned short dos_flags;")
+        if runtime_segs:
+            if idx == 0:
+                out.append("unsigned char psp_copy[0x100];")
+                out.append("unsigned char env_copy[0x800];")
+                out.append("unsigned short psp_seg;")
+                out.append("unsigned short dgroup_seg;")
+            else:
+                out.append("extern unsigned char psp_copy[];")
+                out.append("extern unsigned char env_copy[];")
+                out.append("extern unsigned short psp_seg;")
+                out.append("extern unsigned short dgroup_seg;")
         if idx == 0 and code_relocs is not None:
             # G31: 影子 DGROUP 代码指针重定位 (启动桩在 entry_ 之前调用)
             stubs = []
@@ -2648,9 +4100,15 @@ def emit_parts(functions: list[dict], order: list[str], smap: dict[str, str],
             out.append("void relocate_code_tables(void)")
             out.append("{")
             for r in code_relocs:
-                out.append(f"    *(unsigned short *)0x{r['off']:04x} = "
-                           f"(unsigned short)(void *){r['sym']};  "
-                           f"/* {r['orig']} @0x{r['orig_off']:04x} [{r.get('kind','')}] */")
+                if r.get("far"):
+                    out.append(f"    {{ farcode _fp; _fp = (farcode){r['sym']}; "
+                               f"*(unsigned short *)0x{r['off']:04x} = *(unsigned short *)&_fp; "
+                               f"*(unsigned short *)0x{r['off'] + 2:04x} = *((unsigned short *)&_fp + 1); }}"
+                               f"  /* {r['orig']} @0x{r['orig_off']:04x} [far_code_ptr] */")
+                else:
+                    out.append(f"    *(unsigned short *)0x{r['off']:04x} = "
+                               f"(unsigned short)(void *){r['sym']};  "
+                               f"/* {r['orig']} @0x{r['orig_off']:04x} [{r.get('kind','')}] */")
             out.append("    return;")
             out.append("}")
         if idx == 0 and strings:
@@ -3067,6 +4525,27 @@ def int21_service_map(export: dict, orig_exe: str | Path | None = None,
                     break
         except (OSError, struct.error, ValueError):
             pass
+    # G48: Ghidra 可能把恰好位于 int21 指令处的地址误切成独立函数 (edit:
+    # FUN_29c4_8885 的 int21 4A 指令 0x32500 同时是后建 FUN_29c4_88c0 的 entry),
+    # 静态 site 只归属后建函数, 原函数 swi 数对上却拿到空列表 -> raw thunk.
+    # 按 [entry, next_entry] (含 next entry 边界) 重新收集该函数伪代码里的 site.
+    try:
+        fns = export.get("functions") or []
+        ent = sorted((int(str(f.get("entry", "0")), 16), f.get("name"))
+                     for f in fns if f.get("name"))
+        pcs = {f.get("name"): (f.get("pseudocode") or "") for f in fns}
+        for idx, (ea, name) in enumerate(ent):
+            sc = pcs.get(name, "").count("swi(0x21)")
+            if sc == 0 or len(ah_by_fn.get(name, [])) == sc:
+                continue
+            nxt = ent[idx + 1][0] if idx + 1 < len(ent) else ea + 0x10000
+            cand = sorted((s for s in sites
+                           if ea <= int(str(s.get("addr", "0")), 16) <= nxt),
+                          key=lambda s: int(str(s.get("addr", "0")), 16))
+            if len(cand) == sc:
+                ah_by_fn[name] = [s.get("ah") for s in cand]
+    except (ValueError, TypeError):
+        pass
     applied = []
     for name, vals in (overrides or {}).items():
         if isinstance(vals, list):
@@ -3406,7 +4885,8 @@ def real_int21_decls(svc: dict) -> str:
 
 def emit_shadow_asm(lay: dict, svc: dict | None = None,
                     call_relocs: bool = False,
-                    large_code: bool = False) -> str:
+                    large_code: bool = False,
+                    runtime_segs: bool = False) -> str:
     """生成无 CRT 的启动桩汇编 (wasm): 布置 SHADOW 段 + 自建栈 + 调 entry_.
 
     svc 非 None 时追加 INT 21h thunk: 每个 AH 一个近过程, `mov ah,NN; int 21h; ret`.
@@ -3442,28 +4922,106 @@ def emit_shadow_asm(lay: dict, svc: dict | None = None,
     ]
     if call_relocs:
         lines.append(f"    extrn relocate_code_tables_:{'far' if large_code else 'near'}")
+    if runtime_segs:
+        # G48: C 侧运行时段变量/PSP+环境块副本 (DGROUP 内实体定义在首片 C TU)
+        lines += [
+            "    extrn _psp_seg:word",
+            "    extrn _dgroup_seg:word",
+            "    extrn _psp_copy:byte",
+            "    extrn _env_copy:byte",
+        ]
     lines += [
         "    public _cstart_",
         f"    public _{'big' if large_code else 'small'}_code_",
         "_cstart_ proc near",
-        "    mov bx, DGROUP",
-        "    mov es, bx",
-        f"    mov di, {len(init)}",
-        f"    mov cx, {max(0, tail)}",
-        "    xor al, al",
-        "    cld",
-        "    rep stosb",
-        "    mov ds, bx",
-        "    mov ss, bx",
-        f"    mov sp, {lay['stack_top']}",
     ]
-    if call_relocs:
-        lines.append("    call relocate_code_tables_")
+    if runtime_segs:
+        # 入口寄存器语义: DOS 加载 EXE 时 DS=ES=PSP. Watcom 启动代码在切到
+        # DGROUP 之前读 PSP:0002/002C/0080/0081; Ghidra 把这些拍成裸偏移.
+        # 这里保存入口 PSP 段/DGROUP 段, 把 PSP(256B) 与环境块(双 NUL 或
+        # 上限 0x800B) 拷进 C 全局 psp_copy/env_copy; 之后 C 代码恒以
+        # DS=ES=DGROUP 运行 (所有绝对偏移别名/全局变量都按 DGROUP 寻址),
+        # entry_ 的裸偏移访问已由 bind_runtime_segments 改指向副本.
+        lines += [
+            "    mov bp, ds",
+            "    mov bx, DGROUP",
+            "    mov es, bx",
+            f"    mov di, {len(init)}",
+            f"    mov cx, {max(0, tail)}",
+            "    xor al, al",
+            "    cld",
+            "    rep stosb",
+            "    mov ds, bx",
+            "    mov ss, bx",
+            f"    mov sp, {lay['stack_top']}",
+            "    mov word ptr ds:_psp_seg, bp",
+            "    mov word ptr ds:_dgroup_seg, bx",
+        ]
+        if call_relocs:
+            lines.append("    call relocate_code_tables_")
+        lines += [
+            "    mov ds, bp",
+            "    mov si, 0",
+            "    mov di, offset _psp_copy",
+            "    mov cx, 128",
+            "    rep movsw",
+            "    mov ax, ds:[0x2c]",
+            "    or ax, ax",
+            "    jz L_env_done",
+            "    mov ds, ax",
+            "    mov si, 0",
+            "    mov di, offset _env_copy",
+            "    mov dx, 0x800",
+            "    xor bl, bl",
+            "L_env_loop:",
+            "    lodsb",
+            "    mov es:[di], al",
+            "    inc di",
+            "    test al, al",
+            "    jnz L_env_reset",
+            "    inc bl",
+            "    cmp bl, 2",
+            "    jae L_env_done",
+            "    jmp L_env_next",
+            "L_env_reset:",
+            "    xor bl, bl",
+            "L_env_next:",
+            "    dec dx",
+            "    jnz L_env_loop",
+            "L_env_done:",
+            "    mov bx, DGROUP",
+            "    mov ds, bx",
+            "    mov es, bx",
+            "    mov ax, bp",
+            "    call entry_",
+            "    mov bx, DGROUP",
+            "    mov ds, bx",
+            "    mov ax, 4c00h",
+            "    int 21h",
+            "_cstart_ endp",
+        ]
+    else:
+        lines += [
+            "    mov bx, DGROUP",
+            "    mov es, bx",
+            f"    mov di, {len(init)}",
+            f"    mov cx, {max(0, tail)}",
+            "    xor al, al",
+            "    cld",
+            "    rep stosb",
+            "    mov ds, bx",
+            "    mov ss, bx",
+            f"    mov sp, {lay['stack_top']}",
+        ]
+        if call_relocs:
+            lines.append("    call relocate_code_tables_")
+        lines += [
+            "    call entry_",
+            "    mov ax, 4c00h",
+            "    int 21h",
+            "_cstart_ endp",
+        ]
     lines += [
-        "    call entry_",
-        "    mov ax, 4c00h",
-        "    int 21h",
-        "_cstart_ endp",
         f"_{'big' if large_code else 'small'}_code_ label byte",
         "_TEXT ends",
         "    end",
@@ -3665,9 +5223,15 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
     # P13/G21: 恢复后的 switch 伪代码补丁 (重复目标丢 case / trivial 回退地址标签)
     switch_recovery = apply_switch_recovery(raw, export)
     smap = symbol_map(export.get("functions", []))
+    func0x_map = resolve_func0x_refs(export, orig_exe) if orig_exe else {}
     functions, skipped = [], []
     for name, info in raw.items():
-        tr = translate_function(name, info["pc"], smap, info)
+        pc = info["pc"]
+        _rep = func0x_map.get(name)
+        if _rep:
+            pc = re.sub(r"\bfunc_0x([0-9a-fA-F]+)\b",
+                        lambda mm: _rep.get(int(mm.group(1), 16), mm.group(0)), pc)
+        tr = translate_function(name, pc, smap, info)
         if tr is None:
             skipped.append({"orig": name, "why": "no signature match / thunk"})
         else:
@@ -3701,12 +5265,25 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
     # P13/G34: INT21 asm thunk 直调的寄存器实参恢复 (机器码数据流求 INT21 站点
     # 前 AX/DX/BX/CX -> watcall 4 槽实参; 纯机器证据, 不针对样本).
     # 放在形参提升之后: 提升出来的槽才有名字可写进实参表达式.
-    int21_args = (rewrite_int21_args(functions, export, orig_exe)
+    int21_args = (rewrite_int21_args(
+                      functions, export, orig_exe,
+                      dseg_para=((shadow_lay["dseg_off"] >> 4) & 0xFFFF)
+                      if shadow_lay else None)
                   if (svc and orig_exe) else None)
     arity_trimmed = trim_extra_args(functions)
     arity_recovered = recover_missing_call_args(functions)
     machine_recovered = recover_args_from_machine(functions, export, abi_decision)
     stack_recovered = promote_stack_args(functions, export, abi_decision)
+    # G49: 混合寄存器+栈参数函数 (Ghidra 只声明前 4 个寄存器形参, 栈参数留成体内
+    # 未初始化 in_stack_*): 用机器码压栈证据补尾随形参和调用点实参. 必须在
+    # trim_extra_args/mark_loose 之后不能修的位置之前完成 (形参数与新实参数同步).
+    mixed_stack = (promote_mixed_stack_args(
+                       functions, export, orig_exe,
+                       int(str((export.get("program") or {}).get("load_base", "0x10000")), 16),
+                       smap, bool(shadow_mem),
+                       dseg_raw=((int(shadow_lay["dseg_off"]) >> 4) & 0xFFFF)
+                       if shadow_lay else None)
+                   if shadow_mem else None)
     # P13/G34: 缺实参调用用机器码寄存器数据流求真实实参 (替代一律补 0).
     machine_args_filled = (fill_args_from_machine(functions, export, orig_exe)
                            if orig_exe else None)
@@ -3817,11 +5394,15 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
     # P13/G23c: 影子模式下命名 DGROUP 全局 (DAT_/UNK_) 必须直接别名到 SHADOW 偏移,
     # 否则会生成独立 _DATA 副本, 与原镜像/启动代码读写脱节; in_CF 等输入标志
     # 绑定到 asm INT21 thunk 捕获的 dos_flags, 否则是未初始化局部 (随机分支).
-    shadow_globals = (shadow_global_aliases(export, functions, smap, shadow_lay, ptr_globals)
+    shadow_globals = (shadow_global_aliases(export, functions, smap, shadow_lay,
+                                            ptr_globals, orig_exe=orig_exe)
                       if shadow_lay else {})
     code_relocs, code_ptr_unresolved = (
         code_table_relocations(export, functions, shadow_lay)
         if shadow_lay else ([], []))
+    # G48: 影子模式入口寄存器语义 (PSP 段/环境段/DGROUP 段) 绑定 + 裸偏移改写
+    runtime_segs_stats = (bind_runtime_segments(functions, shadow_lay, export)
+                          if shadow_lay else None)
     flags_bound = bind_input_flags(functions)
     # P13: 指针实参→指针形参处的类型不匹配 (E1176) 用显式强转修掉, 不桩化函数.
     arg_casts = cast_pointer_args(functions)
@@ -3863,7 +5444,8 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
                                volatile_locals=volatile_locals,
                                shadow_globals=(shadow_globals if shadow_mem else None),
                                code_relocs=(code_relocs if shadow_mem else None),
-                               zero_init_globals=bool(shadow_mem))
+                               zero_init_globals=bool(shadow_mem),
+                               runtime_segs=bool(shadow_lay))
             if svc:
                 parts = [p.replace("#include <dos.h>",
                                    real_int21_decls(svc) + "\n#include <dos.h>", 1)
@@ -3901,7 +5483,8 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
                     init_bytes = lay.pop("init_bytes")
                     asm_res = assemble_shadow(work, emit_shadow_asm(
                         {**lay, "init_bytes": init_bytes}, svc,
-                        call_relocs=bool(code_relocs), large_code=True))
+                        call_relocs=bool(code_relocs), large_code=True,
+                        runtime_segs=True))
                     link_info = None
                     if asm_res["ok"]:
                         link_info = link_shadow_objs(asm_res["obj"], objs,
@@ -3945,7 +5528,8 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
                           zero_init_globals=bool(shadow_mem), string_xrefs=string_xrefs,
                           shadow_globals=shadow_globals, code_relocs=code_relocs,
                           zero_init_locals=zero_init_locals,
-                          volatile_locals=volatile_locals)
+                          volatile_locals=volatile_locals,
+                          runtime_segs=bool(shadow_lay))
             if svc:
                 text = text.replace("#include <dos.h>",
                                     real_int21_decls(svc) + "\n#include <dos.h>", 1)
@@ -3967,7 +5551,8 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
             init_bytes = lay.pop("init_bytes")
             asm_res = assemble_shadow(
                 work, emit_shadow_asm({**lay, "init_bytes": init_bytes}, svc,
-                                      call_relocs=bool(code_relocs)))
+                                      call_relocs=bool(code_relocs),
+                                      runtime_segs=True))
             link_info = None
             if asm_res["ok"] and r.get("obj"):
                 out_exe = work / "new.exe"
@@ -4030,6 +5615,7 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         "input_flags_bound": flags_bound,
         "code_table_relocations": code_relocs,
         "code_ptr_unresolved": code_ptr_unresolved,
+        "runtime_segments": runtime_segs_stats,
         "loose_params": sorted(f["name"] for f in functions if f.get("loose")),
         "arity_padded_calls": arity_padded,
         "arity_trimmed_calls": arity_trimmed,
@@ -4041,6 +5627,7 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         "switch_call_args": switch_args,
         "register_inputs": register_inputs,
         "stack_recovered_calls": stack_recovered,
+        "mixed_stack_args": mixed_stack,
         # ARL 试错闭环: 本轮注入并实际生效的旋钮 (可追溯, 不含源码信息)
         "applied_hints": {
             "force_unloose": sorted(applied_unloose),

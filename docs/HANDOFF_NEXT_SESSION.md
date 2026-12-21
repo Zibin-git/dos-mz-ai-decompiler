@@ -31,8 +31,8 @@
 | 最新提交 | `88c5430` G47 shadow-mem + 分片编译（medium far-code） |
 | 工作区 | 干净 |
 | main | `a802ff1`（未动，禁止合并） |
-| 全量测试 | 240 passed |
-| 当前阻塞 | parity 仍 `behavior_diverged`：shadow 版已不崩，但 4AA8≠4A12（entry DS=PSP 语义）且 36382 条后 far 回调指针跳 0000:2B60 |
+| 全量测试 | 244 passed（G49 新增 4 条） |
+| 当前阻塞 | parity 仍 `behavior_diverged`：G49 修好混合栈参数后 f_317f 不再桩化、错误的 `4800` 分支消失（recon INT21 `[4A12,3000]`），但第 3 条 INT21 前卡住（f_60e0 后 insn_limit），原版此时已发 `4A12/6300/4A7B`；更深一层语义 gap |
 
 最近提交链：`fb4479e` → `3e5f7c3` → `d9ae705` → `da51596` → `0fd9694` → `4f41bb6` → `4611dc8`。
 
@@ -51,6 +51,7 @@
 | G45 | 攻关 E2120：折叠 138 个数据假函数 | 编译/链接通过，生成 exe 130,742 B，`4f41bb6` |
 | G46 | 真机双跑字节对齐诊断（edit 原版 vs G45 recon） | verdict=`run_failed`，recon 崩溃，`4611dc8` |
 | G47 | shadow-mem × 分片兼容：medium(-mm) 分片 + para BEGDATA SHADOW@DGROUP:0 + far-code 启动桩 + clibm/clib 自动补桩 | 19 片 compile_ok、stub=76(real_int21)、link_ok、exe 129,154B；30000 条内不崩并发出真实 INT21 `4AA8,3000`，`88c5430` |
+| G49 | 混合寄存器+栈参数恢复（机器码压栈符号执行）+ 影子全局宽度/uRam 别名 + 运行段常量绑定 | f_3069/f_317f/f_30d7 提升尾随形参并补实参；f_317f 不再桩化；recon INT21 `[4A12,3000,4800]→[4A12,3000]`（错分支消失）；stub 89→88；4 单测，未提交 |
 
 ---
 
@@ -106,7 +107,11 @@
 
 ## 6. 下一步（优先级队列，供新 session 直接开工）
 
-1. **entry 寄存器语义**：G47 A/B 首对 INT21 为 `4AA8` vs 原版 `4A12`——原版入口 DS=PSP，读 `PSP:0002` 做内存检查；Ghidra 拍平段后 recon 入口 DS 是 DGROUP，且 `unaff_DS` 等仍是未初始化局部。修法方向：启动桩以 DS=PSP/ES=PSP 调 entry_，把 entry 的 `unaff_DS/unaff_SS/unaff_BP` 绑定为机器码寄存器输入（或让启动桩在调用前先按原版建立 DGROUP 并用寄存器帧注入）。
+> 状态更新（2026-12-21）：第 1 项（entry DS=PSP）与第 2 项（far 回调指针）已由 G48 修复并验证——recon 首对 INT21 现为 `4A12,3000`（与原版一致），36382 条跳 `0000:2B60` 已消失。G49 又修好混合栈参数，错误的 `4800` 分支也消失。当前最新 gap 见下面第 0 项。
+
+0. **G49 之后的卡点（最新）**：recon INT21 停在 `[4A12,3000]` 两条，第 3 条前卡住——trace 显示 `f_3264→f_4211(ax=0x000a 分配成功)→f_1680→f_0cc2→f_2275→f_1586→f_5e7b→f_5eb4→f_00a1→f_2b9e→f_0000→f_53c8→f_60e0` 后无新函数/无中断，到 insn_limit；原版此时 `f_4211→f_4225→f_7790…→INT21 4A12(2f40,2a7b,cd70)`。需定位 f_60e0 后是否死循环、以及 recon 在 f_4211 之后为何不走 f_4225（Ghidra 把 f_4225 误当独立函数/调用者衔接待查）。
+1. **entry 寄存器语义**（G48 已修，保留记录）：G47 A/B 首对 INT21 为 `4AA8` vs 原版 `4A12`——原版入口 DS=PSP；修法：启动桩以 DS=PSP/ES=PSP 调 entry_，绑定 `unaff_DS`。G48 后 recon 首对已 `4A12,3000`。
+2. **DGROUP far 回调指针重定位**（G48 已修，保留记录）：Watcom 退出记录 far 指针被 Ghidra 当 2 字节 int，seg=0 → 跳 `0000:2B60`。G48 按 4 字节 far 指针恢复并 `CALL_FAR_PTR` 调用后已消除。
 2. **DGROUP far 回调指针重定位**：Watcom 退出记录（DGROUP:0x7946 起 6B：flag/prio/offset/seg）是 far 指针；Ghidra 生成 `(*(code *)*param_1)(0x29c4)` 把 16 位 int 转 far `code *`，seg=0 → 36382 条跳 `0000:2B60` 执行全 0。需按 4 字节 far 指针恢复，并把记录里的 offset/seg 重定位到 recon 对应分片符号（扩 `code_table_relocations`）。
 3. **备用路线**：换有 stdout 的样本（find）做严格 stdout SHA256 parity——先确认 find 的 recon exe 是否存在/可复现。
 4. TUI 相关（int10/int16 覆盖）仍是后续大工程；orig 在 9672 条停 int10，recon 30000 条未到。

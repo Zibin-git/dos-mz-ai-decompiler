@@ -11,6 +11,15 @@
   ("s", k, part) 函数入口 ABI 槽 k 的参数 (part: "w"/"l"/"h")
   ("u",)         未知
   ("p",)         探针 (仅 preserves 检查用, 唯一常量)
+
+G48 可选符号段模式 (seg_mode=True, 仅由 rewrite_int21_args 显式启用):
+  ("sym", name)  运行时段寄存器符号 (psp_seg / dgroup_seg)
+  ("lin", c, ((name, coef), ...))  线性组合 c + Σ coef*sym (mod 0x10000)
+  ("lb", v) / ("hb", v)            16 位线性值的低/高字节
+  段模式额外: DS/ES 入口=psp_seg, SP=原 MZ 头 e_sp; 写段寄存器时把原始
+  DGROUP 基址常量 (dseg_para) 归一为 dgroup_seg; 跟踪 ES/DS 寻址的
+  直接位移内存读写 (如 es:[76ee] 保存 PSP 段), 使启动代码的段基址算术
+  能被还原成 psp_seg/dgroup_seg 表达式.
 """
 from __future__ import annotations
 
@@ -110,7 +119,45 @@ def _byte_of(v, part: str):
         return v[1] if part == "l" else v[2]
     if v[0] == "p":
         return v
+    if v[0] in ("sym", "lin"):
+        return ("lb", v) if part == "l" else ("hb", v)
+    if v[0] == "w":
+        return v[1] if part == "l" else v[2]
     return UNK
+
+
+def _sym(name: str):
+    return ("sym", name)
+
+
+def _lin_of(v):
+    """抽象值 -> (const, {sym: coef}) 或 None."""
+    if v is None:
+        return None
+    if v[0] == "c":
+        return (v[1] & 0xFFFF, {})
+    if v[0] == "sym":
+        return (0, {v[1]: 1})
+    if v[0] == "lin":
+        return (v[1] & 0xFFFF, {k: (coef % 0x10000) for k, coef in v[2]})
+    return None
+
+
+def _lin_val(c: int, terms: dict):
+    terms = {k: (v % 0x10000) for k, v in terms.items() if v % 0x10000}
+    c &= 0xFFFF
+    if not terms:
+        return ("c", c)
+    norm = []
+    for k, v in sorted(terms.items()):
+        norm.append((k, v - 0x10000 if v > 0x7FFF else v))
+    if len(norm) == 1 and c == 0 and norm[0][1] == 1:
+        return ("sym", norm[0][0])
+    return ("lin", c, tuple(norm))
+
+
+def _is_seg_name(name: str | None) -> bool:
+    return name in ("DS", "ES", "SS", "CS")
 
 
 def _read_reg(regs: dict, rid: int):
@@ -147,19 +194,27 @@ def _write_reg(regs: dict, rid: int, val):
         regs[name] = _pack(_byte_of(old, "l"), bval)
 
 
-def _entry_state(probe_reg: str | None = None):
+def _entry_state(probe_reg: str | None = None, seg_mode: bool = False,
+                 init_sp: int | None = None):
     r = {}
     for name in _GPRS:
         slot = _SLOT_OF.get(name)
         r[name] = ("s", slot, "w") if slot is not None else UNK
+    if seg_mode:
+        # DOS 入口: DS=ES=PSP; 栈指针取 MZ 头 e_sp (原程序启动代码据此算新栈顶)
+        r["DS"] = _sym("psp_seg")
+        r["ES"] = _sym("psp_seg")
+        r["SS"] = UNK
+        if init_sp is not None:
+            r["SP"] = ("c", init_sp & 0xFFFF)
     if probe_reg and probe_reg in r:
         r[probe_reg] = PROBE
-    return {"r": r, "st": (), "bp_len": None}
+    return {"r": r, "st": (), "bp_len": None, "mem": {}}
 
 
 def _clone(st):
     return {"r": dict(st["r"]), "st": st["st"],
-            "bp_len": st["bp_len"]}
+            "bp_len": st["bp_len"], "mem": dict(st.get("mem") or {})}
 
 
 def _merge_state(a, b):
@@ -167,9 +222,18 @@ def _merge_state(a, b):
         return _clone(b)
     if b is None:
         return _clone(a)
-    out = {"r": {}, "st": None, "bp_len": None}
+    out = {"r": {}, "st": None, "bp_len": None, "mem": {}}
+    ma, mb = a.get("mem") or {}, b.get("mem") or {}
+    for k in set(ma) & set(mb):
+        if ma[k] == mb[k]:
+            out["mem"][k] = ma[k]
     for name in _GPRS:
         out["r"][name] = _merge(a["r"].get(name, UNK), b["r"].get(name, UNK))
+    for name in ("DS", "ES", "SS", "CS"):
+        va, vb = a["r"].get(name), b["r"].get(name)
+        if va is not None or vb is not None:
+            out["r"][name] = _merge(va if va is not None else UNK,
+                                    vb if vb is not None else UNK)
     out["bp_len"] = a["bp_len"] if a["bp_len"] == b["bp_len"] else None
     sa, sb = a["st"], b["st"]
     if sa is not None and sb is not None and len(sa) == len(sb):
@@ -181,7 +245,8 @@ def _merge_state(a, b):
 
 def _state_eq(a, b) -> bool:
     return (a["r"] == b["r"] and a["st"] == b["st"]
-            and a["bp_len"] == b["bp_len"])
+            and a["bp_len"] == b["bp_len"]
+            and (a.get("mem") or {}) == (b.get("mem") or {}))
 
 
 def read_mz_image(path: str | Path) -> bytes:
@@ -200,10 +265,20 @@ class ImageFlow:
     """对 MZ 装载镜像做函数级寄存器抽象解释 (按需分析 + 缓存)."""
 
     def __init__(self, exe_path: str | Path, max_steps: int = 6000,
-                 known_entries: set[int] | None = None):
+                 known_entries: set[int] | None = None,
+                 seg_mode: bool = False, dseg_para: int | None = None):
         if not _HAVE_CAPSTONE:
             raise RuntimeError("capstone not available")
         self.img = read_mz_image(exe_path)
+        self.seg_mode = bool(seg_mode)
+        self.dseg_para = dseg_para
+        try:
+            raw = Path(exe_path).read_bytes()
+            self.hdr_sp = struct.unpack_from("<H", raw, 0x10)[0]
+            self.hdr_ss = struct.unpack_from("<H", raw, 0x0E)[0]
+        except (OSError, struct.error, IndexError):
+            self.hdr_sp = None
+            self.hdr_ss = None
         self.md = Cs(CS_ARCH_X86, CS_MODE_16)
         self.md.detail = True
         self.max_steps = max_steps
@@ -244,7 +319,8 @@ class ImageFlow:
         return res
 
     def _analyze(self, entry_off: int, probe_reg: str | None) -> dict:
-        entry = _entry_state(probe_reg)
+        entry = _entry_state(probe_reg, seg_mode=self.seg_mode,
+                             init_sp=self.hdr_sp)
         states = {entry_off: entry}
         work = [entry_off]
         sites: dict[int, dict] = {}
@@ -291,11 +367,11 @@ class ImageFlow:
 
             if mn == "mov":
                 if len(ops) == 2:
-                    d, s = ops
-                    if d.type == X86_OP_REG and s.type == X86_OP_REG:
+                    d, s_op = ops
+                    if d.type == X86_OP_REG and s_op.type == X86_OP_REG:
                         # 栈帧 bookkeeping
                         dn = _PARENT.get(d.reg, (None, None))
-                        sn = _PARENT.get(s.reg, (None, None))
+                        sn = _PARENT.get(s_op.reg, (None, None))
                         if dn == ("SP", "w") and sn == ("BP", "w"):
                             if nstate["st"] is not None and nstate["bp_len"] is not None:
                                 nstate["st"] = nstate["st"][:nstate["bp_len"]]
@@ -307,12 +383,34 @@ class ImageFlow:
                                                 if nstate["st"] is not None else None)
                             _write_reg(nstate["r"], d.reg, UNK)
                         elif dn[1] == "w":
-                            _write_reg(nstate["r"], d.reg, _read_reg(nstate["r"], s.reg))
+                            val = _read_reg(nstate["r"], s_op.reg)
+                            if (self.seg_mode and _is_seg_name(dn[0])
+                                    and self.dseg_para is not None
+                                    and val[0] == "c" and val[1] == self.dseg_para):
+                                val = _sym("dgroup_seg")
+                            _write_reg(nstate["r"], d.reg, val)
                         else:
                             # 8 位寄存器: 读取低/高字节值
-                            _write_reg(nstate["r"], d.reg, _read_reg(nstate["r"], s.reg))
-                    elif d.type == X86_OP_REG and s.type == X86_OP_IMM:
-                        _write_reg(nstate["r"], d.reg, ("c", s.imm & 0xFFFF))
+                            _write_reg(nstate["r"], d.reg, _read_reg(nstate["r"], s_op.reg))
+                    elif d.type == X86_OP_REG and s_op.type == X86_OP_IMM:
+                        _write_reg(nstate["r"], d.reg, ("c", s_op.imm & 0xFFFF))
+                    elif d.type == X86_OP_REG and s_op.type == X86_OP_MEM:
+                        key = self._mem_key(s_op, nstate["r"]) if self.seg_mode else None
+                        val = nstate["mem"].get(key, UNK) if key is not None else UNK
+                        _write_reg(nstate["r"], d.reg, val)
+                    elif d.type == X86_OP_MEM and s_op.type in (X86_OP_REG, X86_OP_IMM):
+                        if self.seg_mode:
+                            key = self._mem_key(d, nstate["r"])
+                            if key is not None:
+                                if s_op.type == X86_OP_IMM:
+                                    val = ("c", s_op.imm & 0xFFFF)
+                                else:
+                                    val = _read_reg(nstate["r"], s_op.reg)
+                                    sn = _PARENT.get(s_op.reg, (None, None))
+                                    if (_is_seg_name(sn[0]) and self.dseg_para is not None
+                                            and val[0] == "c" and val[1] == self.dseg_para):
+                                        val = _sym("dgroup_seg")
+                                nstate["mem"][key] = val
                     elif d.type == X86_OP_REG:
                         _write_reg(nstate["r"], d.reg, UNK)
                 push_state(nxt, nstate, addr)
@@ -332,6 +430,25 @@ class ImageFlow:
                     b = ops[1].imm & 0xFFFF
                     if a[0] == "c":
                         _write_reg(nstate["r"], d.reg, ("c", _ALU_BIN[mn](a[1], b)))
+                    elif (self.seg_mode and mn in ("add", "sub")
+                          and _lin_of(a) is not None):
+                        lc, lt = _lin_of(a)
+                        sign = 1 if mn == "add" else -1
+                        _write_reg(nstate["r"], d.reg,
+                                   _lin_val(lc + sign * b, lt))
+                    else:
+                        _write_reg(nstate["r"], d.reg, UNK)
+                elif (self.seg_mode and mn in ("add", "sub")
+                      and len(ops) == 2 and ops[1].type == X86_OP_REG):
+                    la = _lin_of(_read_reg(nstate["r"], d.reg))
+                    lb = _lin_of(_read_reg(nstate["r"], ops[1].reg))
+                    if la is not None and lb is not None:
+                        sign = 1 if mn == "add" else -1
+                        c = (la[0] + sign * lb[0]) & 0xFFFF
+                        terms = dict(la[1])
+                        for k, v in lb[1].items():
+                            terms[k] = terms.get(k, 0) + sign * v
+                        _write_reg(nstate["r"], d.reg, _lin_val(c, terms))
                     else:
                         _write_reg(nstate["r"], d.reg, UNK)
                 else:
@@ -471,6 +588,25 @@ class ImageFlow:
         return {"sites": sites, "stack_sites": stack_sites, "int21": uniq21,
                 "tails": tails, "exits": exits,
                 "unknown_exit": unknown_exit, "steps": steps}
+
+    @staticmethod
+    def _mem_key(op, rdict: dict):
+        """直接位移内存操作数 -> (seg, disp) token (仅 seg_mode 使用)."""
+        m = op.mem
+        if m.base != 0 or m.index != 0:
+            return None
+        disp = m.disp & 0xFFFF
+        seg_rid = m.segment or 0
+        if seg_rid:
+            sname = _PARENT.get(seg_rid, (None, None))[0] or "DS"
+        else:
+            sname = "DS"
+        sv = rdict.get(sname, UNK)
+        if sv[0] == "c":
+            return ("imm", sv[1] & 0xFFFF, disp)
+        if sv[0] == "sym":
+            return ("sym", sv[1], disp)
+        return None
 
     # ---- 被调函数是否保留寄存器 ----
     def preserves(self, callee_off: int, reg: str) -> bool:
