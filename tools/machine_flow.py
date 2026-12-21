@@ -261,6 +261,29 @@ def read_mz_image(path: str | Path) -> bytes:
     return raw[off:]
 
 
+def _norm_mnemonic(text: str) -> str:
+    """规范化 capstone 助记符: 去掉指令前缀, 只留真正的 opcode.
+
+    capstone 对带前缀的指令会把前缀拼进 mnemonic (实测 16 位 edit 里
+    `3e e8 ..` → ``notrack call``, ``f3 a5`` → ``rep movsw``). 下游用
+    ``mn == "call"`` / ``mn.startswith("j")`` 判断控制流; 若不去前缀,
+    带 ``notrack``/``rep``/``lock`` 的 CALL/JMP/INT 会被漏判 → 调用点丢失
+    实参 (G50: f_4225 的 ``notrack call f_42f0`` 因此没补上 3 个形参,
+    拖累 f_42f0 被 mark_loose 降级, f_4211 分配循环空转). 前缀词表用通用
+    x86 前缀, 不针对任何样本.
+    """
+    s = (text or "").strip().lower()
+    prefixes = ("notrack ", "repne ", "repe ", "rep ", "lock ", "bnd ")
+    changed = True
+    while changed:
+        changed = False
+        for p in prefixes:
+            if s.startswith(p):
+                s = s[len(p):]
+                changed = True
+    return s
+
+
 class ImageFlow:
     """对 MZ 装载镜像做函数级寄存器抽象解释 (按需分析 + 缓存)."""
 
@@ -346,7 +369,7 @@ class ImageFlow:
                 unknown_exit = True
                 continue
             nxt = addr + ins.size
-            mn = ins.mnemonic.lower()
+            mn = _norm_mnemonic(ins.mnemonic)
             ops = ins.operands
             cur = st
             nstate = _clone(cur)

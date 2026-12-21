@@ -31,8 +31,8 @@
 | 最新提交 | `88c5430` G47 shadow-mem + 分片编译（medium far-code） |
 | 工作区 | 干净 |
 | main | `a802ff1`（未动，禁止合并） |
-| 全量测试 | 244 passed（G49 新增 4 条） |
-| 当前阻塞 | parity 仍 `behavior_diverged`：G49 修好混合栈参数后 f_317f 不再桩化、错误的 `4800` 分支消失（recon INT21 `[4A12,3000]`），但第 3 条 INT21 前卡住（f_60e0 后 insn_limit），原版此时已发 `4A12/6300/4A7B`；更深一层语义 gap |
+| 全量测试 | 248 passed（G49 +4，G50 +4） |
+| 当前阻塞 | parity 仍 `behavior_diverged`：G50 修好前缀 CALL + 栈变量指针类型后桩数 87→82，f_f39e/f_42f0 均不再桩化、f_f39e 真实执行分配逻辑，但 recon INT21 仍停在 `[4A12,3000]` 两条；第 3 条前卡在 `f_1586→f_5e7b` 分支（清视频内存而非分配内存）。根因定位到 `in_ZF` 跨函数标志位传递：Ghidra 的 `in_ZF` 绑到 dos_flags（仅 INT21 thunk 捕获），但此处需要 f_4211 内 `call f_1680` 后设置的 ZF；原版此时已发 `4A12(2f40,2a7b,cd70)/6300/4A7B` |
 
 最近提交链：`fb4479e` → `3e5f7c3` → `d9ae705` → `da51596` → `0fd9694` → `4f41bb6` → `4611dc8`。
 
@@ -51,7 +51,8 @@
 | G45 | 攻关 E2120：折叠 138 个数据假函数 | 编译/链接通过，生成 exe 130,742 B，`4f41bb6` |
 | G46 | 真机双跑字节对齐诊断（edit 原版 vs G45 recon） | verdict=`run_failed`，recon 崩溃，`4611dc8` |
 | G47 | shadow-mem × 分片兼容：medium(-mm) 分片 + para BEGDATA SHADOW@DGROUP:0 + far-code 启动桩 + clibm/clib 自动补桩 | 19 片 compile_ok、stub=76(real_int21)、link_ok、exe 129,154B；30000 条内不崩并发出真实 INT21 `4AA8,3000`，`88c5430` |
-| G49 | 混合寄存器+栈参数恢复（机器码压栈符号执行）+ 影子全局宽度/uRam 别名 + 运行段常量绑定 | f_3069/f_317f/f_30d7 提升尾随形参并补实参；f_317f 不再桩化；recon INT21 `[4A12,3000,4800]→[4A12,3000]`（错分支消失）；stub 89→88；4 单测，未提交 |
+| G49 | 混合寄存器+栈参数恢复（机器码压栈符号执行）+ 影子全局宽度/uRam 别名 + 运行段常量绑定 | f_3069/f_317f/f_30d7 提升尾随形参并补实参；f_317f 不再桩化；recon INT21 `[4A12,3000,4800]→[4A12,3000]`（错分支消失）；stub 89→88；4 单测 |
+| G50 | 前缀 CALL 识别（notrack/rep/lock）+ 栈变量指针类型修正 | `_norm_mnemonic` 剥离 x86 前缀→f_4225 的 notrack call f_42f0 补上实参、f_42f0 不被 mark_loose 降级；`fix_stack_var_pointer_types` 把被 `*var` 解引用的标量栈变量升级为指针→f_f39e 消除 E1029 不再空桩；stub 87→82；recon 仍 `[4A12,3000]`，新 gap 为 in_ZF 跨函数标志位；4 单测 |
 
 ---
 
@@ -107,9 +108,9 @@
 
 ## 6. 下一步（优先级队列，供新 session 直接开工）
 
-> 状态更新（2026-12-21）：第 1 项（entry DS=PSP）与第 2 项（far 回调指针）已由 G48 修复并验证——recon 首对 INT21 现为 `4A12,3000`（与原版一致），36382 条跳 `0000:2B60` 已消失。G49 又修好混合栈参数，错误的 `4800` 分支也消失。当前最新 gap 见下面第 0 项。
+> 状态更新（2026-12-21）：第 1 项（entry DS=PSP）与第 2 项（far 回调指针）已由 G48 修复并验证——recon 首对 INT21 现为 `4A12,3000`（与原版一致），36382 条跳 `0000:2B60` 已消失。G49 修好混合栈参数，错误的 `4800` 分支消失。G50 修好前缀 CALL + 栈变量指针类型，桩数 87→82，f_f39e/f_42f0 恢复。当前最新 gap 见下面第 0 项。
 
-0. **G49 之后的卡点（最新）**：recon INT21 停在 `[4A12,3000]` 两条，第 3 条前卡住——trace 显示 `f_3264→f_4211(ax=0x000a 分配成功)→f_1680→f_0cc2→f_2275→f_1586→f_5e7b→f_5eb4→f_00a1→f_2b9e→f_0000→f_53c8→f_60e0` 后无新函数/无中断，到 insn_limit；原版此时 `f_4211→f_4225→f_7790…→INT21 4A12(2f40,2a7b,cd70)`。需定位 f_60e0 后是否死循环、以及 recon 在 f_4211 之后为何不走 f_4225（Ghidra 把 f_4225 误当独立函数/调用者衔接待查）。
+0. **G50 之后的卡点（最新，in_ZF 跨函数标志位）**：recon INT21 仍停在 `[4A12,3000]` 两条，第 3 条前卡在 `f_4211(ax=0x000a)→f_1680→f_f39e(真实执行)→f_1586→f_5e7b(清视频内存)` 循环；原版此时 `f_1586` 首条 `jne` 用 call f_1680 后的 ZF，走内存分配分支 → `INT21 4A12(2f40,2a7b,cd70)`。根因：Ghidra 把该标志写成 `in_ZF`，`bind_input_flags` 统一绑到 `dos_flags`（仅 INT21 thunk 里 pushf 捕获），但此处要的是 f_4211 内普通 `call f_1680` 后 test 设的 ZF，值过期 → 分支走反。修法方向：对"非 INT21 调用后的 in_ZF"在 C 调用点捕获真实 FLAGS（如 `__asm pushf/pop` 或用比较结果显式传参），区别于 INT21 thunk 的 dos_flags；需机器码证据界定哪些 in_ZF 属于入口标志、哪些属于调用后标志，不硬编码样本。已定位到机理层，是独立的一轮工程。
 1. **entry 寄存器语义**（G48 已修，保留记录）：G47 A/B 首对 INT21 为 `4AA8` vs 原版 `4A12`——原版入口 DS=PSP；修法：启动桩以 DS=PSP/ES=PSP 调 entry_，绑定 `unaff_DS`。G48 后 recon 首对已 `4A12,3000`。
 2. **DGROUP far 回调指针重定位**（G48 已修，保留记录）：Watcom 退出记录 far 指针被 Ghidra 当 2 字节 int，seg=0 → 跳 `0000:2B60`。G48 按 4 字节 far 指针恢复并 `CALL_FAR_PTR` 调用后已消除。
 2. **DGROUP far 回调指针重定位**：Watcom 退出记录（DGROUP:0x7946 起 6B：flag/prio/offset/seg）是 far 指针；Ghidra 生成 `(*(code *)*param_1)(0x29c4)` 把 16 位 int 转 far `code *`，seg=0 → 36382 条跳 `0000:2B60` 执行全 0。需按 4 字节 far 指针恢复，并把记录里的 offset/seg 重定位到 recon 对应分片符号（扩 `code_table_relocations`）。

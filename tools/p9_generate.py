@@ -170,6 +170,47 @@ def fix_stack_alias(body: str) -> str:
     return body
 
 
+def fix_stack_var_pointer_types(body: str) -> str:
+    """把被当作指针使用的标量栈变量升级为指针声明 (G50).
+
+    Ghidra 对栈传参常标错类型: 例如 edit 的 f_f39e 把 far 指针参数
+    `uStack0004` 声明成 `undefined1`, 正文却写 `*uStack0004` / 把它赋给
+    `undefined2 *puVar4` → WATCOM E1029 让整个函数降级成 return 0 (该函数是
+    内存分配链的核心, 桩化后 f_4211 分配循环空转). 判据纯语法+用法证据,
+    不针对样本名: 若某标量局部变量在正文里出现 ``*var`` 解引用 (C 里对标量
+    解引用必是 E1029), 则把它声明改成指针. 只动 ``Stack``/``stack`` 类
+    栈变量与下划线别名, 不碰普通局部 (避免误改乘法表达式).
+    """
+    decl_re = re.compile(
+        r"^(\s+)(undefined1|undefined2|undefined4|uint|int|char|byte|ulong|long)"
+        r"(\s+)(\*[A-Za-z_]?\w*(?:\s*\*)*\s*)?([iu]?Stack[\w]*|in_stack_[0-9a-fA-F]+)"
+        r"(\s*;)(\s*)$")
+    upgrades: list[tuple[str, str]] = []       # (变量名, 新声明)
+    for line in body.splitlines():
+        m = decl_re.match(line)
+        if not m:
+            continue
+        indent, ty, sp, stars, name, semi, tail = m.groups()
+        if stars:                              # 已是指针
+            continue
+        # 正文里是否存在 *name 解引用 (排除声明行自身)
+        if re.search(r"\*\s*" + re.escape(name) + r"\b",
+                     "\n".join(ln for ln in body.splitlines() if ln != line)):
+            upgrades.append((name, f"{indent}{ty} *{sp}{name}{semi}{tail}"))
+    if not upgrades:
+        return body
+    lines = body.splitlines()
+    for name, newdecl in upgrades:
+        old_re = re.compile(
+            r"^\s+(?:undefined1|undefined2|undefined4|uint|int|char|byte|ulong|long)"
+            r"\s+" + re.escape(name) + r"\s*;\s*$")
+        for i, ln in enumerate(lines):
+            if old_re.match(ln):
+                lines[i] = newdecl
+                break
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------- L2 符号
 def symbol_map(functions: list[dict]) -> dict[str, str]:
     m: dict[str, str] = {}
@@ -620,6 +661,7 @@ def translate_function(name: str, pc: str, smap: dict[str, str],
     body = pc[m.end() - 1:]                       # 含开头 '{'
     body = apply_symbols(normalize(body), smap)
     body = fix_stack_alias(body)
+    body = fix_stack_var_pointer_types(body)
     body = fix_dangling_labels(body)
     # G48: Ghidra 把同段 far 调用 `lcall [bx]` 渲染为
     # `(*(code *)*bx)(0xSEG)` (0xSEG = 当前函数代码段). 改成从内存读 4 字节
