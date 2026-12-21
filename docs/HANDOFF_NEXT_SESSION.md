@@ -28,11 +28,11 @@
 |---|---|
 | 仓库 | `/d/Users/Hezb/WorkBuddy/spaces/2026_12_12_09-17-08/dos-decompiler-platform`（Python 里用 `D:/tmp/...`，别用 `/d/tmp`） |
 | 分支 | `feat/p13-semantic-recovery` |
-| 最新提交 | `88c5430` G47 shadow-mem + 分片编译（medium far-code） |
-| 工作区 | 干净 |
+| 最新提交 | `ee91023` G50（本地未推；本轮 G51 工作树待提交） |
+| 工作区 | 有 G51 改动（未提交） |
 | main | `a802ff1`（未动，禁止合并） |
-| 全量测试 | 248 passed（G49 +4，G50 +4） |
-| 当前阻塞 | parity 仍 `behavior_diverged`：G50 修好前缀 CALL + 栈变量指针类型后桩数 87→82，f_f39e/f_42f0 均不再桩化、f_f39e 真实执行分配逻辑，但 recon INT21 仍停在 `[4A12,3000]` 两条；第 3 条前卡在 `f_1586→f_5e7b` 分支（清视频内存而非分配内存）。根因定位到 `in_ZF` 跨函数标志位传递：Ghidra 的 `in_ZF` 绑到 dos_flags（仅 INT21 thunk 捕获），但此处需要 f_4211 内 `call f_1680` 后设置的 ZF；原版此时已发 `4A12(2f40,2a7b,cd70)/6300/4A7B` |
+| 全量测试 | 251 passed（G51 +6） |
+| 当前阻塞 | parity 仍 `behavior_diverged`：G51 加了跨 CALL 标志捕获和 far 指针段常量重写后，桩数维持 82，编译/链接通过，recon INT21 仍停在 `[4A12,3000]`。进程内 120000 条无崩溃，但卡在 `f_4211(ax=0x000a)→f_1680→f_f39e→f_1586→f_5e7b(清视频内存)` 循环；手工把 dos_flags 的 ZF 显式按 `uVar5==0` 设置也不改变分支 ⇒ 根因比「标志过期」更深一层：f_1680/f_f39e 的返回状态与原版不同。原版此时已发 `4A12(2f40,2a7b,cd70)/6300/4A7B` |
 
 最近提交链：`fb4479e` → `3e5f7c3` → `d9ae705` → `da51596` → `0fd9694` → `4f41bb6` → `4611dc8`。
 
@@ -110,7 +110,7 @@
 
 > 状态更新（2026-12-21）：第 1 项（entry DS=PSP）与第 2 项（far 回调指针）已由 G48 修复并验证——recon 首对 INT21 现为 `4A12,3000`（与原版一致），36382 条跳 `0000:2B60` 已消失。G49 修好混合栈参数，错误的 `4800` 分支消失。G50 修好前缀 CALL + 栈变量指针类型，桩数 87→82，f_f39e/f_42f0 恢复。当前最新 gap 见下面第 0 项。
 
-0. **G50 之后的卡点（最新，in_ZF 跨函数标志位）**：recon INT21 仍停在 `[4A12,3000]` 两条，第 3 条前卡在 `f_4211(ax=0x000a)→f_1680→f_f39e(真实执行)→f_1586→f_5e7b(清视频内存)` 循环；原版此时 `f_1586` 首条 `jne` 用 call f_1680 后的 ZF，走内存分配分支 → `INT21 4A12(2f40,2a7b,cd70)`。根因：Ghidra 把该标志写成 `in_ZF`，`bind_input_flags` 统一绑到 `dos_flags`（仅 INT21 thunk 里 pushf 捕获），但此处要的是 f_4211 内普通 `call f_1680` 后 test 设的 ZF，值过期 → 分支走反。修法方向：对"非 INT21 调用后的 in_ZF"在 C 调用点捕获真实 FLAGS（如 `__asm pushf/pop` 或用比较结果显式传参），区别于 INT21 thunk 的 dos_flags；需机器码证据界定哪些 in_ZF 属于入口标志、哪些属于调用后标志，不硬编码样本。已定位到机理层，是独立的一轮工程。
+0. **G51 之后的卡点（最新，分配链返回状态不一致）**：G51 已做「未赋值 in_* 函数的调用点前只读捕获 FLAGS」和「写内存的代码段常量改取运行时段」，编译/链接通过、桩数 82、31 个标志捕获点、32 处 far 段常量重写，但 INT21 仍 `[4A12,3000]`。进程内 trace 显示 `f_4211(ax=0x000a)` 调用 `f_1680→f_f39e→f_1586`，f_1586 首条 `jne` 仍走 `f_5e7b`（清视频内存）而非分配分支。临时把 dos_flags 的 ZF 显式设成 `uVar5==0` 后分支不变 ⇒ 不是单纯标志绑定；下一步应对比原版与 recon 在 `f_1680/f_f39e` 的返回 AX/DX 与 DGROUP 堆状态（g_771c/g_771e/g_7720），找出返回状态偏差来源，而不是继续堆标志补丁。不硬编码样本。
 1. **entry 寄存器语义**（G48 已修，保留记录）：G47 A/B 首对 INT21 为 `4AA8` vs 原版 `4A12`——原版入口 DS=PSP；修法：启动桩以 DS=PSP/ES=PSP 调 entry_，绑定 `unaff_DS`。G48 后 recon 首对已 `4A12,3000`。
 2. **DGROUP far 回调指针重定位**（G48 已修，保留记录）：Watcom 退出记录 far 指针被 Ghidra 当 2 字节 int，seg=0 → 跳 `0000:2B60`。G48 按 4 字节 far 指针恢复并 `CALL_FAR_PTR` 调用后已消除。
 2. **DGROUP far 回调指针重定位**：Watcom 退出记录（DGROUP:0x7946 起 6B：flag/prio/offset/seg）是 far 指针；Ghidra 生成 `(*(code *)*param_1)(0x29c4)` 把 16 位 int 转 far `code *`，seg=0 → 36382 条跳 `0000:2B60` 执行全 0。需按 4 字节 far 指针恢复，并把记录里的 offset/seg 重定位到 recon 对应分片符号（扩 `code_table_relocations`）。

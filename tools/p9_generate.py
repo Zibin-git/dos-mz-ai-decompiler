@@ -3297,6 +3297,144 @@ def bind_input_flags(functions: list[dict]) -> int:
     return changed
 
 
+def capture_live_flags_at_calls(functions: list[dict], enabled: bool = True) -> dict:
+    """G51: 在调用「入口标志位仍存活」的函数前捕获真实 CPU FLAGS。
+
+    Ghidra 把跨 CALL 存活的 FLAGS 写成被调函数的 `in_ZF`/`in_CF` 输入变量
+    (原程序里 `call` 本身不改 FLAGS，调用者此前的 test/cmp 结果直接传进被调函数)。
+    C 里 CALL 会重新生成 FLAGS，上一轮把这些变量统一绑到 dos_flags 只能覆盖
+    INT21 thunk 捕获的 FLAGS，普通 CALL 边界仍是过期值 (edit 实测 f_1586 首条
+    `jne` 走反分支)。本规则对每个「声明未赋值」的输入标志函数，在所有直接调用
+    点前插入 `capture_flags_();`；该 asm 助手只读 FLAGS 到 dos_flags，不改任何
+    寄存器/标志位，所以被调函数仍看到调用者原本的 ZF/CF。
+
+    判据完全来自 Ghidra 伪代码结构 (未赋值输入标志) + C 调用图，不含样本名或偏移。
+    """
+    res: dict = {"enabled": bool(enabled), "sensitive": [], "sites": 0,
+                 "bindings": []}
+    if not enabled:
+        return res
+    sensitive: list[tuple[str, list[str]]] = []
+    for f in functions:
+        body = f.get("body") or ""
+        flags: list[str] = []
+        for name in FLAG_BITS:
+            m = re.search(FLAG_DECL_RE % name, body, re.M)
+            if not m:
+                continue
+            outside = body[:m.start()] + body[m.end():]
+            if re.search(r"\b" + name + r"\s*(?:[|&^+\-]?=)", outside):
+                continue
+            flags.append(name)
+        if flags:
+            sensitive.append((f["name"], flags))
+    res["sensitive"] = [{"function": n, "flags": fl} for n, fl in sensitive]
+    if not sensitive:
+        return res
+    for caller in functions:
+        body = caller.get("body") or ""
+        positions: dict[int, list[str]] = {}
+        for callee, flags in sensitive:
+            pat = re.compile(r"(?<![\w])" + re.escape(callee) + r"\s*\(")
+            for m in pat.finditer(body):
+                positions.setdefault(m.start(), []).append(callee)
+        edits: list[tuple[int, int, str]] = []
+        for pos, callees in positions.items():
+            open_pos = body.find("(", pos)
+            if open_pos < 0:
+                continue
+            close_pos = _match_call_paren(body, open_pos)
+            if close_pos < 0:
+                continue
+            # 用逗号表达式包住整个调用: 既能放进赋值/条件表达式, 又能保证
+            # 捕获助手紧邻调用 (语句式插入会在 `x = f(...)` / `if (...)` 里语法错).
+            edits.append((pos, close_pos + 1,
+                          "(capture_flags_(), " + body[pos:close_pos + 1] + ")"))
+            res["sites"] += 1
+            res["bindings"].append({"caller": caller["name"],
+                                    "callees": sorted(set(callees)),
+                                    "at": len(body[:pos].splitlines())})
+        for start, end, text in sorted(edits, reverse=True):
+            body = body[:start] + text + body[end:]
+        caller["body"] = body
+    return res
+
+
+def collect_code_segment_reps(functions: list[dict],
+                              orig2name: dict[str, str]) -> dict[int, str]:
+    """从 Ghidra 函数名的段号收集「代码段值 → 可代表该段的 C 函数符号」。
+
+    edit 实测: 生成的 entry_ 把 0x3b4/0x29c4 这类 Ghidra 代码段值直接写进
+    DGROUP 的 far 指针槽 (0x76fd/0x76ff...), 而 relocate_code_tables_ 在
+    entry_ 之前跑, 这些写入把已重定位的段值又改回原坐标 → 跳 0101:7220
+    死循环。映射依据只是 Ghidra 导出的段号, 不含样本名/偏移。
+    """
+    reps: dict[int, str] = {}
+    for f in functions:
+        m = re.match(r"FUN_([0-9a-fA-F]{4})_", f.get("orig") or "")
+        if not m:
+            continue
+        seg = int(m.group(1), 16)
+        reps.setdefault(seg, orig2name.get(f["orig"], f["name"]))
+    return reps
+
+
+def relocate_code_segment_stores(functions: list[dict],
+                                  code_segments: dict[int, str]) -> dict:
+    """把「写内存的代码段常量」替换为运行时段值助手, 不碰局部/实参里的同值常量。
+
+    只改 LHS 是 `*(...)=` 的赋值: 这类写法在 Ghidra 里就是把 far 指针的段字
+    写进 DGROUP。像 `uVar7 = 0x29c4;` / `f_4211(0x29c4,0)` 是参数或局部值,
+    必须保留原语义, 不在此规则内。
+    """
+    res: dict = {"rewritten": 0, "sites": []}
+    if not code_segments:
+        return res
+    pat = re.compile(r"(\*\([^\n;=]*\)[^\n;=]*=\s*)0x([0-9a-fA-F]+)\s*;")
+    for f in functions:
+        body = f.get("body") or ""
+
+        def repl(m: re.Match) -> str:
+            seg = int(m.group(2), 16)
+            if seg not in code_segments:
+                return m.group(0)
+            res["rewritten"] += 1
+            res["sites"].append({"function": f["name"], "seg": hex(seg),
+                                 "rep": code_segments[seg]})
+            return m.group(1) + f"code_seg_{seg:04x}();"
+
+        new = pat.sub(repl, body)
+        if new != body:
+            f["body"] = new
+    return res
+
+
+def _match_call_paren(text: str, open_pos: int) -> int:
+    """返回与 open_pos 处 '(' 匹配的 ')' 下标; 跳过字符串/字符常量里的括号."""
+    depth = 0
+    quote: str | None = None
+    esc = False
+    for i in range(open_pos, len(text)):
+        ch = text[i]
+        if quote:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in "\"'":
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
 def _ptr_globals_by_assignment(functions: list[dict], names: set[str]) -> set[str]:
     """G48: 全局若在赋值里和指针变量互传 (piVar = g_x; g_x = ptrVar;) 则必为
     2 字节 near 指针/字, 否则会被宽度推断误判成 byte (g_771c 堆链表头)."""
@@ -3841,6 +3979,26 @@ def postprocess_locals(body: str, zero_init: bool = False, volatile: bool = Fals
     return "\n".join(lines)
 
 
+def _code_seg_helper_lines(code_segments: dict[int, str] | None,
+                           definitions: bool = False) -> list[str]:
+    """G51b: 把 Ghidra 代码段常量翻译成 recon 运行时段号的助手。"""
+    if not code_segments:
+        return []
+    out: list[str] = []
+    for seg, rep in sorted(code_segments.items()):
+        name = f"code_seg_{seg:04x}"
+        if definitions:
+            out += [f"unsigned short {name}(void)",
+                    "{",
+                    "    farcode _fp;",
+                    f"    _fp = (farcode){rep};",
+                    "    return *((unsigned short *)&_fp + 1);",
+                    "}"]
+        else:
+            out.append(f"extern unsigned short {name}(void);")
+    return out
+
+
 def emit_c(functions: list[dict], order: list[str], smap: dict[str, str],
            stubbed: set[str], main_sym: str | None, strings: list[str] | None = None,
            globals_extra: list[str] | None = None,
@@ -3851,12 +4009,14 @@ def emit_c(functions: list[dict], order: list[str], smap: dict[str, str],
            code_relocs: list[dict] | None = None,
            zero_init_locals: bool = False,
            volatile_locals: set[str] | None = None,
-           runtime_segs: bool = False) -> str:
+           runtime_segs: bool = False,
+           code_segments: dict[int, str] | None = None) -> str:
     by_name = {f["name"]: f for f in functions}
     out = [PRELUDE, ""]
     sh = shadow_globals or {}
     # asm INT21 thunk 捕获的 FLAGS + 影子 DGROUP 命名全局别名
     out.append("unsigned short dos_flags = 0;")
+    out.append("extern void capture_flags_(void);")
     if runtime_segs:
         # G48: 启动桩在 DOS 入口捕获的运行时段寄存器 + PSP/环境块副本
         out.append("unsigned char psp_copy[0x100];")
@@ -3899,6 +4059,9 @@ def emit_c(functions: list[dict], order: list[str], smap: dict[str, str],
                            f"(unsigned short)(void *){r['sym']};  /* {r['orig']} @0x{r['orig_off']:04x} [{r.get('kind','')}] */")
         out.append("    return;")
         out.append("}")
+        out.append("")
+    out.extend(_code_seg_helper_lines(code_segments, definitions=True))
+    if code_segments:
         out.append("")
     # 全局数据符号 (Ghidra DAT_): 未落在影子 DGROUP 的才给实体
     gnames = {sym for sym in smap.values() if sym.startswith("g_")}
@@ -4077,7 +4240,8 @@ def emit_parts(functions: list[dict], order: list[str], smap: dict[str, str],
                code_relocs: list[dict] | None = None,
                zero_init_globals: bool = False,
                emit_main: bool = True,
-               runtime_segs: bool = False) -> list[str]:
+               runtime_segs: bool = False,
+               code_segments: dict[int, str] | None = None) -> list[str]:
     """大程序分片发射: 每个 TU 只定义 chunk 个函数, 其余用 extern 声明.
 
     groups/seg_names 给出时按二级制的段表分组, 每片打 `#pragma code_seg`
@@ -4117,6 +4281,10 @@ def emit_parts(functions: list[dict], order: list[str], smap: dict[str, str],
         # (edit round1 60 处). 与 g_* 同构: 首片定义, 其余片 extern, 链接期共享同一符号.
         out.append("unsigned short dos_flags = 0;" if idx == 0
                    else "extern unsigned short dos_flags;")
+        # G51: asm 启动桩提供只读 FLAGS 助手；只在有跨 CALL 标志输入时被引用，
+        # 始终声明不会造成未解析符号。
+        out.append("extern void capture_flags_(void);")
+        out.extend(_code_seg_helper_lines(code_segments))
         if runtime_segs:
             if idx == 0:
                 out.append("unsigned char psp_copy[0x100];")
@@ -4153,6 +4321,7 @@ def emit_parts(functions: list[dict], order: list[str], smap: dict[str, str],
                                f"/* {r['orig']} @0x{r['orig_off']:04x} [{r.get('kind','')}] */")
             out.append("    return;")
             out.append("}")
+            out.extend(_code_seg_helper_lines(code_segments, definitions=True))
         if idx == 0 and strings:
             out.append("/* 字符串常量表: 从 exe 字符串区恢复 (xref 未绑定) */")
             out.extend(strings)
@@ -5068,8 +5237,17 @@ def emit_shadow_asm(lay: dict, svc: dict | None = None,
         "_TEXT ends",
         "    end",
     ]
+    # G51: 阴影构建下 C 入口/调用边界都可读 CPU FLAGS。dos_flags 既被 INT21
+    # thunk 写，也被 capture_flags_ 在普通 CALL 边界写；thunk 与 C 片共享 DGROUP。
+    thunks = ["    extrn _dos_flags:word"]
+    thunks.extend([
+        "    public capture_flags_",
+        "capture_flags_ proc near",
+        "    push ax", "    pushf", "    pop ax",
+        "    mov word ptr ds:_dos_flags, ax", "    pop ax", "    ret",
+        "capture_flags_ endp",
+    ])
     if svc:
-        thunks = ["    extrn _dos_flags:word"]
         # 捕获 INT21 后的 FLAGS 到 C 全局 dos_flags (保持 AX/DX 返回值不变):
         # Ghidra 把 `if (in_CF)` 作为包装函数输入, C 侧无法跨 call 读 CPU CF.
         for ah in svc.get("ah_values") or []:
@@ -5107,8 +5285,8 @@ def emit_shadow_asm(lay: dict, svc: dict | None = None,
                        "    mov word ptr ds:_dos_flags, ax", "    pop ax"])
         thunks.append("    ret")
         thunks.append("dos_int21_raw_ endp")
-        # thunk 必须放进 _TEXT 段 (在 _TEXT ends 之前)
-        lines[-3:-3] = thunks
+    # thunk 必须放进 _TEXT 段 (在 _TEXT ends 之前)
+    lines[-3:-3] = thunks
     return "\n".join(lines) + "\n"
 
 
@@ -5445,6 +5623,14 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
     # G48: 影子模式入口寄存器语义 (PSP 段/环境段/DGROUP 段) 绑定 + 裸偏移改写
     runtime_segs_stats = (bind_runtime_segments(functions, shadow_lay, export)
                           if shadow_lay else None)
+    # G51b: 影子构建里 entry_ 会把 Ghidra 代码段值直接写进 DGROUP far 指针槽,
+    # 覆盖启动桩已做的重定位 → 跳回原坐标段执行全 0 (edit: 0101:7220 死循环).
+    code_segments = collect_code_segment_reps(functions, orig2name) if shadow_mem else {}
+    code_seg_rewrites = relocate_code_segment_stores(functions, code_segments)
+    # G51: 阴影构建有 asm 启动桩, 可在普通 CALL 边界读真实 FLAGS。必须先于
+    # bind_input_flags 调用: 检测依据正是「未被函数体赋值的 in_* 声明」。
+    live_flag_captures = capture_live_flags_at_calls(functions,
+                                                    enabled=bool(shadow_mem))
     flags_bound = bind_input_flags(functions)
     # P13: 指针实参→指针形参处的类型不匹配 (E1176) 用显式强转修掉, 不桩化函数.
     arg_casts = cast_pointer_args(functions)
@@ -5487,7 +5673,8 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
                                shadow_globals=(shadow_globals if shadow_mem else None),
                                code_relocs=(code_relocs if shadow_mem else None),
                                zero_init_globals=bool(shadow_mem),
-                               runtime_segs=bool(shadow_lay))
+                               runtime_segs=bool(shadow_lay),
+                               code_segments=code_segments)
             if svc:
                 parts = [p.replace("#include <dos.h>",
                                    real_int21_decls(svc) + "\n#include <dos.h>", 1)
@@ -5571,7 +5758,8 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
                           shadow_globals=shadow_globals, code_relocs=code_relocs,
                           zero_init_locals=zero_init_locals,
                           volatile_locals=volatile_locals,
-                          runtime_segs=bool(shadow_lay))
+                          runtime_segs=bool(shadow_lay),
+                          code_segments=code_segments)
             if svc:
                 text = text.replace("#include <dos.h>",
                                     real_int21_decls(svc) + "\n#include <dos.h>", 1)
@@ -5655,6 +5843,8 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         "shadow_global_aliases": {k: {kk: vv for kk, vv in v.items() if kk != "src"}
                                   for k, v in sorted(shadow_globals.items())},
         "input_flags_bound": flags_bound,
+        "live_flag_captures": live_flag_captures,
+        "code_segment_stores": code_seg_rewrites,
         "code_table_relocations": code_relocs,
         "code_ptr_unresolved": code_ptr_unresolved,
         "runtime_segments": runtime_segs_stats,
