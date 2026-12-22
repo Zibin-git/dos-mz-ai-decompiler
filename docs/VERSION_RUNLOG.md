@@ -269,3 +269,30 @@ f_f39e 真的开始执行分配逻辑了。
 错误分支——说明根因比「标志位过期」更深一层：f_1680 / f_f39e 这条分配链在 recon 里的返回状态
 与原版不同。手工改的那处只是验证假说的临时补丁，没有提交、没有并入生成器。全量测试 251 passed。
 证据等级: 进程内 Unicorn 半虚拟，非真机 DOSBox-X。
+
+## P13-G52 / G53 — 分配链语义恢复：INT21 符号实参、路径敏感数据流与桩化根因（2026-12-22）
+
+| 检查点 | 主题 | 运行/验证证据 | finding / 下一步 |
+|---|---|---|---|
+| G52-callref | 直接函数名指向错误实体 | `resolve_call_name_refs`: 对 Ghidra 直接写的 `FUN_xxxx_yyyy` 调用按机器码 CALL 目标低 16 位±0x10000 纠错; 45 函数有重命名; f_4211 正确调 `f_7790(param_1,iVar2)` 与 `f_7696()` | 6 个单测; 消除 f_7790 被幽灵函数少参调用拖成 loose |
+| G53a-global | 全局宽度误判收紧 | `_ptr_globals_by_assignment`: 仅「被指针中转赋值」不足以判 ptr; 无指针消费用法 (`g[`, `*g`, `g->`, `(T*)g`) 且有 >0xff 整数字面量赋值时降为 word; g_76f6 变 `unsigned short` | f_8885 (INT21 4A 分配核心) 不再 E1010 桩化; g_771c/g_76ec 仍 ptr |
+| G53b-runtime | 段寄存器与 INT21 边界/返回 | `bind_runtime_segments` 把未赋值 `unaff_SS/ES` 绑 `dgroup_seg`(289 处); `rewrite_int21_args` 纳入 `a == hi` 边界站点; `emit_shadow_asm` medium 模型 thunk 改 `retf` | 修掉 f_8885 调 `dos_int21_4a` 后 near ret 残留 CS 跳飞; recon 不再 40184 条 `cpu_error` |
+| G53c-loose / G41 | 可达性与形参名提取 | `mark_loose` 只统计 `orig=="entry"` 静态可达调用点 (loose_params 59→15); `promote_stack_args` G41 判据用 `\b(param_\d+)\b` 取形参名, 不再把 `char *param_1` 当成 `*param_1` 未使用 | 9 个被 E1151 连锁桩化的函数恢复; 桩数 85→69 |
+| G53d-newline | 生成物换行符规范化 | `_norm_newlines` + `write_bytes`: Ghidra 伪代码 CRLF 在 Windows `write_text` 下变 `CRCRLF`, 磁盘行号与 `function_ranges(text)` 错位约 1964 行, 编译错误归责到无关函数 | 编译错误行号与函数映射一致 (单测覆盖) |
+| G53e-flow | ImageFlow 符号内存 + 有限路径敏感 | 段模式 DGROUP 绝对位移读取 → `("g",disp,size)`; SS=dgroup_seg; slot/shr/lin 结构化项与 `_term_cexpr` 渲染; 每地址最多 4 个不同状态再合并, 站点按信息量选最优; entry 2B jmp 跳板跟随到真实启动函数 | f_8885 的 4A 实参恢复为 `AX=*(u16*)0x76ee & 0xff`, `BX=((param_1+15)>>4)+dgroup_seg-*(u16*)0x76ee`, `CX=dgroup_seg`; entry 首条 4A 实参 `AX=psp_seg & 0xff` |
+| G53-A/B | 重建 + 双跑 | compile_ok, 21 片, stub=69(原 82/85), link_ok; 进程内 Unicorn 200000 条无崩溃; INT21 序列: ORIG `[4A12,3000,4A12,6300,4A7B,4A12,3800]` vs RECON `[4A12,3000,4A12,4826,4AEA,3000,4AEA]` | 前 3 条系统服务完全一致; #3 时 g_76ec/g_76ee/g_76f6/g_771c 堆状态一致; 第 4 条仍分叉 (orig 6300 vs recon 4826) |
+
+大白话: 这轮专门追「为什么 recon 在内存分配这一步跟原版不一样」。一层层挖下来有五个通用问题：
+1) 全局变量 `g_76f6` 被误认为指针，导致比较语句编译不过，分配函数整个被降级成空桩；
+2) 影子程序是 far 代码（medium 模型），汇编小助手却用近返回 `ret`，每次调用在栈上多留 2 字节，函数返回直接跳飞；
+3) Ghidra 的伪代码带 CRLF，Windows 写盘又转了一次，磁盘行号比内存多近两千行，编译器报错被算到不相干函数头上，连累 9 个好函数变空桩；
+4) 提取形参名时把 `char *param_1` 读成 `*param_1`，误判「形参没用过」把 4 个参数的 `f_1377` 原型清空，9 个调用点全部参数个数不符；
+5) 机器流分析把内存读取和分支汇合都当成「不知道」，于是 INT21 4A 的 AL/BX 实参只能补 0，分配长度算错。
+五个都按通用规则修了（不写死样本函数名/偏移）。结果：桩数从 82/85 降到 69，recon 不再崩溃，前三条系统服务调用
+与原版逐字节一致（`4A12, 3000, 4A12`），分配后的堆变量 `g_76ec`（0xAD70→0xCD70）、`g_771c/g_771e`（0xAD70）
+也对上了。
+
+诚实话: 第 4 条系统服务仍不一致——原版发 `6300`、recon 发 `4826`。状态对比显示分叉点在 `g_7720`
+（最大空闲块提示）：原版是 0，recon 是 0xffff，导致 `f_4211` 后续走 `f_5f49` 的 48 分配而不是原版的
+`4c3f→9140→0555→6300` 路径。这是下一轮要追的堆空闲链语义差。
+证据等级: 进程内 Unicorn 半虚拟，非真机 DOSBox-X。8 个 G53 单测 + 全量 265 passed / 11 subtests。

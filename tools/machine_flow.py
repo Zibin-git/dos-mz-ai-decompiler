@@ -16,6 +16,11 @@ G48 可选符号段模式 (seg_mode=True, 仅由 rewrite_int21_args 显式启用
   ("sym", name)  运行时段寄存器符号 (psp_seg / dgroup_seg)
   ("lin", c, ((name, coef), ...))  线性组合 c + Σ coef*sym (mod 0x10000)
   ("lb", v) / ("hb", v)            16 位线性值的低/高字节
+
+G53 段模式符号内存/算术扩展:
+  ("g", disp, size)  DGROUP 直接位移内存读取 (在 recon 中映射为 *(T*)disp)
+  ("shr", v, n)      逻辑右移表达式
+  lin 的项可为 ("seg", name) / ("g", disp, size) / ("slot", k) / ("shr", v, n)
   段模式额外: DS/ES 入口=psp_seg, SP=原 MZ 头 e_sp; 写段寄存器时把原始
   DGROUP 基址常量 (dseg_para) 归一为 dgroup_seg; 跟踪 ES/DS 寻址的
   直接位移内存读写 (如 es:[76ee] 保存 PSP 段), 使启动代码的段基址算术
@@ -85,6 +90,10 @@ _ALU_BIN = {
 def _merge(a, b):
     if a == b:
         return a
+    if a == UNK:
+        return b
+    if b == UNK:
+        return a
     if a[0] == "b" or b[0] == "b":
         la = _byte_of(a, "l")
         ha = _byte_of(a, "h")
@@ -119,7 +128,7 @@ def _byte_of(v, part: str):
         return v[1] if part == "l" else v[2]
     if v[0] == "p":
         return v
-    if v[0] in ("sym", "lin"):
+    if v[0] in ("sym", "lin", "g", "shr", "shl"):
         return ("lb", v) if part == "l" else ("hb", v)
     if v[0] == "w":
         return v[1] if part == "l" else v[2]
@@ -131,13 +140,19 @@ def _sym(name: str):
 
 
 def _lin_of(v):
-    """抽象值 -> (const, {sym: coef}) 或 None."""
+    """抽象值 -> (const, {term: coef}) 或 None (term 为可哈希结构化项)."""
     if v is None:
         return None
     if v[0] == "c":
         return (v[1] & 0xFFFF, {})
     if v[0] == "sym":
-        return (0, {v[1]: 1})
+        return (0, {("seg", v[1]): 1})
+    if v[0] == "g":
+        return (0, {("g", v[1], v[2]): 1})
+    if v[0] == "s" and v[2] == "w":
+        return (0, {("slot", v[1]): 1})
+    if v[0] in ("shr", "shl"):
+        return (0, {(v[0], v[1], v[2]): 1})
     if v[0] == "lin":
         return (v[1] & 0xFFFF, {k: (coef % 0x10000) for k, coef in v[2]})
     return None
@@ -154,6 +169,39 @@ def _lin_val(c: int, terms: dict):
     if len(norm) == 1 and c == 0 and norm[0][1] == 1:
         return ("sym", norm[0][0])
     return ("lin", c, tuple(norm))
+
+
+def _val_score(v) -> int:
+    if not v:
+        return 0
+    k = v[0]
+    if k == "u" or k == "p":
+        return 0
+    if k == "c":
+        return 1
+    if k == "b" and len(v) >= 3:
+        return _val_score(v[1]) + _val_score(v[2])
+    if k in ("lb", "hb"):
+        return _val_score(v[1])
+    if k in ("s", "sym", "g"):
+        return 3
+    if k == "lin":
+        # 含依赖入口参数的项 (slot/shr) 比纯常量路径更能代表真实实参
+        rich = sum(3 for term, _ in v[2]
+                   if isinstance(term, tuple) and term[0] in ("shr", "shl", "slot"))
+        return 4 + rich
+    if k in ("shr", "shl"):
+        lo = _lin_of(v[1])
+        return 4 + (1 if lo and any(
+            isinstance(t, tuple) and t[0] in ("shr", "shl", "slot")
+            for t in lo[1]) else 0)
+    return 1
+
+
+def _state_score(regs: dict) -> int:
+    """站点寄存器状态的信息量评分 (用于多路径去重时保留更完整的一条)."""
+    return sum(_val_score(regs.get(k))
+               for k in ("AX", "DX", "BX", "CX"))
 
 
 def _is_seg_name(name: str | None) -> bool:
@@ -204,7 +252,10 @@ def _entry_state(probe_reg: str | None = None, seg_mode: bool = False,
         # DOS 入口: DS=ES=PSP; 栈指针取 MZ 头 e_sp (原程序启动代码据此算新栈顶)
         r["DS"] = _sym("psp_seg")
         r["ES"] = _sym("psp_seg")
-        r["SS"] = UNK
+        # G53: 影子构建启动时把 DS=ES=SS=DGROUP (见 emit_shadow_asm);
+        # 原始代码里 `mov ax,ss; sub ax,[0x76ee]` 这类堆顶算术才能与
+        # recon 的 dgroup_seg 对齐.
+        r["SS"] = _sym("dgroup_seg")
         if init_sp is not None:
             r["SP"] = ("c", init_sp & 0xFFFF)
     if probe_reg and probe_reg in r:
@@ -344,8 +395,11 @@ class ImageFlow:
     def _analyze(self, entry_off: int, probe_reg: str | None) -> dict:
         entry = _entry_state(probe_reg, seg_mode=self.seg_mode,
                              init_sp=self.hdr_sp)
-        states = {entry_off: entry}
-        work = [entry_off]
+        # G53: 有限路径敏感 (每地址最多 4 个不同状态, 超出再合并).
+        # 过早合并会让条件分支上的符号实参退化为 UNK (如 INT21 4A 的
+        # BX/AX 参数), 从而丢失真实寄存器实参.
+        states: dict[int, list[dict]] = {entry_off: [entry]}
+        work: list[tuple[int, dict]] = [(entry_off, entry)]
         sites: dict[int, dict] = {}
         stack_sites: dict[int, list] = {}
         tails: dict[int, int] = {}
@@ -355,14 +409,11 @@ class ImageFlow:
         steps = 0
         seen_edges: set[tuple[int, int]] = set()
         while work:
-            addr = work.pop()
+            addr, st = work.pop()
             if steps > self.max_steps:
                 unknown_exit = True
                 break
             steps += 1
-            st = states.get(addr)
-            if st is None:
-                continue
             # 同地址重复访问时, 只把"新状态"合并后重跑一次
             ins = self._decode(addr)
             if ins is None:
@@ -378,14 +429,20 @@ class ImageFlow:
                 if not (0 <= target < len(self.img)):
                     return False
                 nonlocal unknown_exit
-                if target in states:
-                    merged = _merge_state(states[target], s)
-                    if not _state_eq(merged, states[target]):
-                        states[target] = merged
-                        work.append(target)
+                hist = states.setdefault(target, [])
+                if any(_state_eq(x, s) for x in hist):
+                    return True
+                if len(hist) < 4:
+                    hist.append(_clone(s))
+                    work.append((target, _clone(s)))
                 else:
-                    states[target] = _clone(s)
-                    work.append(target)
+                    merged = hist[0]
+                    for x in hist[1:]:
+                        merged = _merge_state(merged, x)
+                    merged = _merge_state(merged, s)
+                    if not _state_eq(merged, hist[0]):
+                        hist[:] = [merged]
+                        work.append((target, _clone(merged)))
                 return True
 
             if mn == "mov":
@@ -419,7 +476,9 @@ class ImageFlow:
                         _write_reg(nstate["r"], d.reg, ("c", s_op.imm & 0xFFFF))
                     elif d.type == X86_OP_REG and s_op.type == X86_OP_MEM:
                         key = self._mem_key(s_op, nstate["r"]) if self.seg_mode else None
-                        val = nstate["mem"].get(key, UNK) if key is not None else UNK
+                        val = nstate["mem"].get(key) if key is not None else None
+                        if val is None:
+                            val = self._sym_load(key, s_op.size)
                         _write_reg(nstate["r"], d.reg, val)
                     elif d.type == X86_OP_MEM and s_op.type in (X86_OP_REG, X86_OP_IMM):
                         if self.seg_mode:
@@ -446,6 +505,23 @@ class ImageFlow:
                 push_state(nxt, nstate, addr)
                 continue
 
+            if (self.seg_mode and mn in ("shr", "shl") and len(ops) == 2
+                    and ops[0].type == X86_OP_REG):
+                # G53: 把 `shr bx,cl` (cl 为常量) 记成带符号表达式, 使后续
+                # `add bx,ax` 能构造出 `(param_1 + 15) >> 4 + ...` 的实参.
+                a = _read_reg(nstate["r"], ops[0].reg)
+                sh = None
+                if ops[1].type == X86_OP_IMM:
+                    sh = ops[1].imm & 0xFF
+                elif ops[1].type == X86_OP_REG and ops[1].reg == X86_REG_CL:
+                    cv = _read_reg(nstate["r"], X86_REG_CL)
+                    if cv[0] == "c":
+                        sh = cv[1]
+                if sh is not None and 0 < sh < 16 and _lin_of(a) is not None:
+                    _write_reg(nstate["r"], ops[0].reg, (mn, a, sh))
+                    push_state(nxt, nstate, addr)
+                    continue
+
             if mn in _ALU_BIN and len(ops) >= 1 and ops[0].type == X86_OP_REG:
                 d = ops[0]
                 if len(ops) == 2 and ops[1].type == X86_OP_IMM:
@@ -462,9 +538,16 @@ class ImageFlow:
                     else:
                         _write_reg(nstate["r"], d.reg, UNK)
                 elif (self.seg_mode and mn in ("add", "sub")
-                      and len(ops) == 2 and ops[1].type == X86_OP_REG):
+                      and len(ops) == 2 and ops[1].type in (X86_OP_REG, X86_OP_MEM)):
+                    if ops[1].type == X86_OP_REG:
+                        bv = _read_reg(nstate["r"], ops[1].reg)
+                    else:
+                        key = self._mem_key(ops[1], nstate["r"])
+                        bv = nstate["mem"].get(key) if key is not None else None
+                        if bv is None:
+                            bv = self._sym_load(key, ops[1].size)
                     la = _lin_of(_read_reg(nstate["r"], d.reg))
-                    lb = _lin_of(_read_reg(nstate["r"], ops[1].reg))
+                    lb = _lin_of(bv)
                     if la is not None and lb is not None:
                         sign = 1 if mn == "add" else -1
                         c = (la[0] + sign * lb[0]) & 0xFFFF
@@ -600,17 +683,28 @@ class ImageFlow:
             push_state(nxt, nstate, addr)
             continue
 
-        # 去重: 同一地址可能被多次弹出 / 同一 int21 指令可经多条路径到达
-        seen21 = set()
-        uniq21 = []
+        self.last_int21_visits = list(int21)
+        # 去重: 同一地址可能被多条路径到达; 保留信息量最高的那条寄存器状态
+        # (G53: 分支汇合会被 _merge 降级为 UNK, 不能让首次到达的退化状态
+        #  覆盖掉另一条路径上完整的符号实参表达式).
+        best21: dict[int, dict] = {}
         for a, regs in int21:
-            if a in seen21:
-                continue
-            seen21.add(a)
-            uniq21.append((a, regs))
+            if a not in best21 or _state_score(regs) > _state_score(best21[a]):
+                best21[a] = regs
+        uniq21 = sorted(best21.items())
         return {"sites": sites, "stack_sites": stack_sites, "int21": uniq21,
                 "tails": tails, "exits": exits,
                 "unknown_exit": unknown_exit, "steps": steps}
+
+    @staticmethod
+    def _sym_load(key, size_bytes: int | None):
+        """DGROUP 直接位移内存读取 -> 符号值 ("g", disp, size)."""
+        if key is None:
+            return UNK
+        kind, a, disp = key
+        if kind == "sym" and a == "dgroup_seg":
+            return ("g", disp & 0xFFFF, 2 if (size_bytes or 2) >= 2 else 1)
+        return UNK
 
     @staticmethod
     def _mem_key(op, rdict: dict):

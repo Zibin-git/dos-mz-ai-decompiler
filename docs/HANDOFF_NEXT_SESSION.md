@@ -1,4 +1,4 @@
-# 接手文档 — DOS 反编译平台（截至 2026-12-20）
+# 接手文档 — DOS 反编译平台（截至 2026-12-22）
 
 > 用途：会话过大、重开子 session 时，新接手的人先读这一份就能接上。
 > 读法：第 1 节（规则）→ 第 2 节（状态）→ 第 5 节（证据边界）→ 第 6 节（下一步）。
@@ -28,11 +28,12 @@
 |---|---|
 | 仓库 | `/d/Users/Hezb/WorkBuddy/spaces/2026_12_12_09-17-08/dos-decompiler-platform`（Python 里用 `D:/tmp/...`，别用 `/d/tmp`） |
 | 分支 | `feat/p13-semantic-recovery` |
-| 最新提交 | `ee91023` G50（本地未推；本轮 G51 工作树待提交） |
-| 工作区 | 有 G51 改动（未提交） |
+| 最新提交 | `c78248e` G51（本地未推；G52/G53 工作树本轮提交） |
+| 工作区 | G52+G53 改动（见本轮 commit） |
 | main | `a802ff1`（未动，禁止合并） |
-| 全量测试 | 251 passed（G51 +6） |
-| 当前阻塞 | parity 仍 `behavior_diverged`：G51 加了跨 CALL 标志捕获和 far 指针段常量重写后，桩数维持 82，编译/链接通过，recon INT21 仍停在 `[4A12,3000]`。进程内 120000 条无崩溃，但卡在 `f_4211(ax=0x000a)→f_1680→f_f39e→f_1586→f_5e7b(清视频内存)` 循环；手工把 dos_flags 的 ZF 显式按 `uVar5==0` 设置也不改变分支 ⇒ 根因比「标志过期」更深一层：f_1680/f_f39e 的返回状态与原版不同。原版此时已发 `4A12(2f40,2a7b,cd70)/6300/4A7B` |
+| 全量测试 | 265 passed + 11 subtests（G52 +6、G53 +8） |
+| 当前状态 | parity 仍 `behavior_diverged` 但明显推进：G52/G53 修掉 5 类通用根因后 stub 82/85→69，21 片编译/链接通过，进程内 Unicorn 200000 条无崩溃；INT21 序列 ORIG `[4A12,3000,4A12,6300,4A7B,4A12,3800]` vs RECON `[4A12,3000,4A12,4826,4AEA,3000,4AEA]`，**前 3 条完全一致**，#3 时 g_76ec/g_76ee/g_76f6/g_771c 堆状态一致 |
+| 当前阻塞 | 第 4 条系统服务分叉：orig `6300` vs recon `4826`。#4 时 g_76ec=0xcd70、g_771c=g_771e=0xad70 两边一致，但 `g_7720`（最大空闲块提示）orig=0、recon=0xffff，导致 recon 走 `f_4211→f_42f0→f_7696→f_03ab→f_2b60→f_20e0→f_5f49`（INT21 48）而非原版 `4c3f→9140→0555`（INT21 63）。下一轮追 g_7720 / 空闲链语义 |
 
 最近提交链：`fb4479e` → `3e5f7c3` → `d9ae705` → `da51596` → `0fd9694` → `4f41bb6` → `4611dc8`。
 
@@ -170,6 +171,9 @@ python -m pytest -q -p no:cacheprovider
 8. 折叠首版把 body 换成 `return 0;` 丢花括号触发 E1077；必须 `{ return 0; }`。
 9. G45b/c 两个隐藏 bug：栈证据文本混入 `undefined2 *param_1` 当实参；`_val_cexpr` 的 `("s",k)` 分支返回完整声明。修法：只取纯形参名。
 10. 想找历史生成命令可从会话 transcript `C:/Users/hezb/.workbuddy/projects/d-Users-Hezb-WorkBuddy-spaces-2026_12_12_09-17-08/f79a39e6-...jsonl` 的 `argumentsDisplayText` 字段抽（不要 `cat` 整份，太大）。
+11. G53 CRLF 陷阱：Ghidra 伪代码自带 `\r\n`，Windows `Path.write_text` 会翻倍成 `\r\r\n`（edit 分片多出 1964 行），wcc 报错行号与 `function_ranges(text)` 错位，误桩化无关函数。生成物必须先 `_norm_newlines` 再 `write_bytes`。
+12. G53 G41 形参名提取：不能用 `p.split()[-1]`（`char *param_1` → `*param_1` 匹配不到 body），必须用 `\b(param_\d+)\b`。
+13. G53 medium 模型：分片影子构建是 `-mm`（far code/near data），所有 asm 助手（含 `capture_flags_`、各 `dos_int21_XX_`）必须 `retf`，用 `ret` 会每次残留 2 字节 CS 跳飞。
 
 ---
 
