@@ -355,6 +355,74 @@ def resolve_func0x_refs(export: dict, orig_exe: str | None) -> dict[str, dict[in
 
 
 # ---------------------------------------------------------------- G52 调用名纠错
+def pushcs_call_targets(orig_exe: str | None) -> set[int]:
+    """G54: 原镜像中所有 `push cs; [前缀]* call near` 目标偏移的低 16 位集合.
+
+    Watcom medium 模型的远调用由 `push cs; call near` 组成; `push cs` 是压入
+    返回段地址, 不是调用实参. Ghidra 反编译器却常把它当成被调函数的第一个参数.
+    纯机器码判据, 不针对任何样本/函数/地址.
+    """
+    if not orig_exe or not Path(orig_exe).exists():
+        return set()
+    try:
+        raw = Path(orig_exe).read_bytes()
+    except OSError:
+        return set()
+    if raw[:2] != b"MZ":
+        return set()
+    hdr = struct.unpack_from("<H", raw, 8)[0] * 16
+    img = raw[hdr:]
+    out: set[int] = set()
+    for off in range(len(img) - 6):
+        if img[off] != 0x0E:                       # push cs
+            continue
+        i = off + 1
+        while i < len(img) and img[i] in _CALL_PREFIXES:
+            i += 1
+        if i + 3 <= len(img) and img[i] == 0xE8:   # call near rel16
+            rel = struct.unpack_from("<h", img, i + 1)[0]
+            out.add((i + 3 + rel) & 0xFFFF)
+    return out
+
+
+def strip_push_cs_call_args(name: str, pc: str, targets: set[int]) -> tuple[str, int]:
+    """G54: 去掉 Ghidra 把 `push cs; call near` 误算成首参的段常量.
+
+    背景: Ghidra 把 `func_0xXXXX(0x29c4, real_arg)` 里的 0x29c4 (CS) 当成
+    参数; 下游 trim_extra_args 保留前 N 个实参时会留下这个段常量、丢掉真正的
+    寄存器实参, 导致堆块指针被段常量顶替、分配链走偏.
+
+    判据 (纯机器证据):
+      1) 调用者函数名 FUN_<seg>_<off> 的段前缀 == 首参字面量 0x<seg>;
+      2) 原镜像存在 `push cs; call near` 站点, 其目标低 16 位 == func_0x 地址低 16 位.
+    """
+    seg = _func_segment_prefix(name)
+    if seg is None or not targets or "func_0x" not in pc:
+        return pc, 0
+    lit = f"0x{seg:x}"
+    pat = re.compile(r"\bfunc_0x([0-9a-fA-F]+)\s*\(")
+    edits: list[tuple[int, int, str]] = []
+    for m in pat.finditer(pc):
+        if (int(m.group(1), 16) & 0xFFFF) not in targets:
+            continue
+        j, depth = m.end(), 1
+        while j < len(pc) and depth:
+            if pc[j] == "(":
+                depth += 1
+            elif pc[j] == ")":
+                depth -= 1
+            j += 1
+        if depth:
+            continue
+        inner = pc[m.end():j - 1]
+        args = _split_top_args(inner)
+        if args and args[0].strip().lower() == lit:
+            edits.append((m.end(), j - 1, ",".join(a.strip() for a in args[1:])))
+    for s, e, txt in sorted(edits, reverse=True):
+        pc = pc[:s] + txt + pc[e:]
+    return pc, len(edits)
+
+
 def _func_segment_prefix(name: str) -> int | None:
     """从 Ghidra 函数名 FUN_<seg>_<off> 取段前缀 (Ghidra 地址 = 段前缀*16 + 偏移)."""
     m = re.match(r"^(?:thunk_)?FUN_([0-9a-fA-F]{4})_", name or "")
@@ -2511,6 +2579,34 @@ _EXTRAOUT_DECL_RE = re.compile(
     r"^\s*(?:unsigned\s+|signed\s+)?[A-Za-z_]\w*\s*\**\s*(extraout_[A-Za-z0-9_]+)\s*;\s*$")
 _C_KEYWORDS = {"if", "for", "while", "switch", "return", "sizeof", "else", "do",
                "goto", "case", "break", "continue"}
+
+
+def guard_unresolved_in_stack_pointers(functions: list[dict]) -> dict:
+    """G54b: 保守桩化仍含未初始化栈参指针的函数, 预防野指针打坏栈的死循环.
+
+    Ghidra 对 `push reg; lcall 0,0` 一类重定位远调用常把调用者保存的寄存器误认
+    为 `in_stack_*` 栈参; promote_mixed_stack_args 在缺少完整调用点证据时跳过,
+    生成物里便留下未初始化的指针局部. 只要函数写通过它, 就会破坏栈帧/远返回
+    地址: retf 弹出 DGROUP 段值 -> CPU 把数据段当代码执行 -> 掉进段 0 -> 撞上
+    C 启动代码并重启整个程序, 表现为"死循环".
+
+    通用预防: 对证据不足、仍留指针型 in_stack_* 的函数一律保守桩化 (返回 0);
+    不针对具体样本/函数/地址. 调用方只得到 0 返回值, 不会执行野指针写.
+    """
+    guarded = []
+    for f in functions:
+        body = f.get("body") or ""
+        if "in_stack_" not in body:
+            continue
+        ptr_vars = set()
+        for ln in body.splitlines():
+            di = _decl_line_info(ln)
+            if di and di[2] and re.fullmatch(r"in_stack_[0-9a-fA-F]{8}", di[1]):
+                ptr_vars.add(di[1])
+        if ptr_vars:
+            guarded.append({"func": f["name"], "ptr_vars": sorted(ptr_vars)})
+    return {"enabled": bool(guarded), "guarded": guarded,
+            "names": {g["func"] for g in guarded}}
 
 
 def _extraout_parent(name: str) -> tuple[str, str] | None:
@@ -5734,9 +5830,15 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
     smap = symbol_map(export.get("functions", []))
     func0x_map = resolve_func0x_refs(export, orig_exe) if orig_exe else {}
     call_name_map = resolve_call_name_refs(export, orig_exe) if orig_exe else {}
+    pushcs_tgts = pushcs_call_targets(orig_exe) if orig_exe else set()
     functions, skipped = [], []
+    pushcs_stripped: dict[str, int] = {}
     for name, info in raw.items():
         pc = info["pc"]
+        # G54: 必须在 func_0x 名字替换之前剥掉 push cs 伪实参 (替换后无 func_0x 可匹配)
+        pc, _ncs = strip_push_cs_call_args(name, pc, pushcs_tgts)
+        if _ncs:
+            pushcs_stripped[name] = _ncs
         _rep = func0x_map.get(name)
         if _rep:
             pc = re.sub(r"\bfunc_0x([0-9a-fA-F]+)\b",
@@ -5937,6 +6039,10 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
     arg_casts = cast_pointer_args(functions)
 
     stubbed: set[str] = set(force_stub)      # ARL 旋钮: 初始强制桩化集合
+    # G54b: 无法可靠恢复的栈参指针一律保守桩化, 防止未初始化野指针写打坏栈帧
+    # 与远返回地址 (跳进数据段 -> 段 0 -> 重启 C 启动代码的"死循环").
+    in_stack_guard = guard_unresolved_in_stack_pointers(functions)
+    stubbed |= in_stack_guard["names"]
     out_path = Path(out_c)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     work = out_path.parent / "build"
@@ -6149,6 +6255,10 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
         "call_name_refs": {"functions": len(call_name_map),
                            "renames": [{"func": k, "map": v}
                                        for k, v in sorted(call_name_map.items())][:80]},
+        "pushcs_args_stripped": sum(pushcs_stripped.values()),
+        "in_stack_guard": {"enabled": in_stack_guard["enabled"],
+                           "count": len(in_stack_guard["names"]),
+                           "guarded": in_stack_guard["guarded"]},
         "live_flag_captures": live_flag_captures,
         "code_segment_stores": code_seg_rewrites,
         "code_table_relocations": code_relocs,

@@ -28,12 +28,12 @@
 |---|---|
 | 仓库 | `/d/Users/Hezb/WorkBuddy/spaces/2026_12_12_09-17-08/dos-decompiler-platform`（Python 里用 `D:/tmp/...`，别用 `/d/tmp`） |
 | 分支 | `feat/p13-semantic-recovery` |
-| 最新提交 | `c78248e` G51（本地未推；G52/G53 工作树本轮提交） |
-| 工作区 | G52+G53 改动（见本轮 commit） |
+| 最新提交 | `36a52d8` G52/G53（本地未推；G54 工作树待提交） |
+| 工作区 | G54 改动（见本轮 commit） |
 | main | `a802ff1`（未动，禁止合并） |
-| 全量测试 | 265 passed + 11 subtests（G52 +6、G53 +8） |
-| 当前状态 | parity 仍 `behavior_diverged` 但明显推进：G52/G53 修掉 5 类通用根因后 stub 82/85→69，21 片编译/链接通过，进程内 Unicorn 200000 条无崩溃；INT21 序列 ORIG `[4A12,3000,4A12,6300,4A7B,4A12,3800]` vs RECON `[4A12,3000,4A12,4826,4AEA,3000,4AEA]`，**前 3 条完全一致**，#3 时 g_76ec/g_76ee/g_76f6/g_771c 堆状态一致 |
-| 当前阻塞 | 第 4 条系统服务分叉：orig `6300` vs recon `4826`。#4 时 g_76ec=0xcd70、g_771c=g_771e=0xad70 两边一致，但 `g_7720`（最大空闲块提示）orig=0、recon=0xffff，导致 recon 走 `f_4211→f_42f0→f_7696→f_03ab→f_2b60→f_20e0→f_5f49`（INT21 48）而非原版 `4c3f→9140→0555`（INT21 63）。下一轮追 g_7720 / 空闲链语义 |
+| 全量测试 | 271 passed + 11 subtests（G54 +6） |
+| 当前状态 | parity 仍 `behavior_diverged`：G54 消除了「重启死循环」，stub 69→84（含 20 个主动保守桩化），21 片编译/链接通过，runaway=None，recon `exit0` @35945 条；INT21 ORIG `[4A12,3000,4A12,6300,4A7B,4A12,3800]` vs RECON `[4A12,3000,4A12,4826,0001]`，**前 3 条完全一致** |
+| 当前阻塞 | 第 4 条系统服务分叉：orig `6300` vs recon `4826`。符号对齐后的逐指令轨迹显示**第一处分叉在 `f_452d` 入口实参**：ORIG `AX=0xad88`（堆块指针）vs RECON `0x29c4`（CS 段常量），两边堆变量此时完全一致。机器码 `2148b: lea ax,[di+2]; 21491: push cs; 21494: call 0x1e16d` 中 Ghidra 把 CS 当实参、完全丢了 AX；下一步把机器码 AX 与 Ghidra 的 `puVar4/di` 关联恢复，不要继续追 `g_7720`（那是下游连锁现象） |
 
 最近提交链：`fb4479e` → `3e5f7c3` → `d9ae705` → `da51596` → `0fd9694` → `4f41bb6` → `4611dc8`。
 
@@ -174,6 +174,8 @@ python -m pytest -q -p no:cacheprovider
 11. G53 CRLF 陷阱：Ghidra 伪代码自带 `\r\n`，Windows `Path.write_text` 会翻倍成 `\r\r\n`（edit 分片多出 1964 行），wcc 报错行号与 `function_ranges(text)` 错位，误桩化无关函数。生成物必须先 `_norm_newlines` 再 `write_bytes`。
 12. G53 G41 形参名提取：不能用 `p.split()[-1]`（`char *param_1` → `*param_1` 匹配不到 body），必须用 `\b(param_\d+)\b`。
 13. G53 medium 模型：分片影子构建是 `-mm`（far code/near data），所有 asm 助手（含 `capture_flags_`、各 `dos_int21_XX_`）必须 `retf`，用 `ret` 会每次残留 2 字节 CS 跳飞。
+14. G54 死循环真相：不是 `while(1)`，是未初始化指针型 `in_stack_*` 写坏栈帧 → `retf` 弹出 DGROUP 段 → 数据段/段 0 当代码执行 → 撞进 `_cstart` 重启。预防三件套：`strip_push_cs_call_args`（必须在 `func_0x` 名字替换**前**调）、`guard_unresolved_in_stack_pointers` 保守桩化、`dual_run_align` 的 `guard_runaway` 早停并报现场。
+15. G54 诊断脚本坑：原版函数符号映射不要再加 `load_seg*16`（`_trace_orig_range.py` 曾因此函数名整体错位一轮）；`push cs; call near` 目标计算里 `i` 已是镜像绝对偏移，别再加 `off`。
 
 ---
 

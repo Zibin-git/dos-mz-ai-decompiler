@@ -296,3 +296,28 @@ f_f39e 真的开始执行分配逻辑了。
 （最大空闲块提示）：原版是 0，recon 是 0xffff，导致 `f_4211` 后续走 `f_5f49` 的 48 分配而不是原版的
 `4c3f→9140→0555→6300` 路径。这是下一轮要追的堆空闲链语义差。
 证据等级: 进程内 Unicorn 半虚拟，非真机 DOSBox-X。8 个 G53 单测 + 全量 265 passed / 11 subtests。
+
+## P13-G54 — 第 4 条中断分叉定位与「重启死循环」根因/预防（2026-12-22）
+
+| 检查点 | 主题 | 运行/验证证据 | finding / 下一步 |
+|---|---|---|---|
+| G54a | `push cs; call near` 伪实参 | `pushcs_call_targets` 扫原镜像 `0x0E E8` 目标低 16 位; `strip_push_cs_call_args` 在 `func_0x` 名字替换**之前**剥掉首参 CS 常量 (82 处) | Ghidra 把 medium 模型远调用的返回段压栈当成函数实参; 以前 `trim_extra_args` 保留 CS、丢真参, 例 `f_7790` 给 `f_452d` 传 `0x29c4` 而原版传堆块指针 `0xad88` |
+| G54b | 死循环根因: 未初始化 `in_stack_*` 指针 | `guard_unresolved_in_stack_pointers` 保守桩化 20 个仍含指针型 `in_stack_*` 的函数 (实测 18 个) | 阻断「野指针写坏栈帧 → `retf` 弹出 DGROUP 段 → 数据段当代码执行 → 段 0 → 撞进 `_cstart` 重启程序」的无限重启链 |
+| G54c | 跑飞早期守卫 | `tools/dual_run_align.py` `TraceDosVM.guard_runaway`: 识别 `startup_rerun` / `ivt_data_exec` / `data_segment_exec`, 在 n=36025 精确停止并记录 CS:IP/DS/ES/SS | 不再白烧 200000 条指令; 6 个 G54 单测 (含合成 MZ 跑飞用例) |
+| G54-A/B | 重建 + 双跑 | compile_ok, 21 片, link_ok; stub 69→84 (含 20 个主动保守桩化); `pushcs_args_stripped=82`; 进程内 Unicorn `runaway=None`, recon `exit0` @35945 条; INT21 ORIG `[4A12,3000,4A12,6300,4A7B,4A12,3800]` vs RECON `[4A12,3000,4A12,4826,0001]` | 死循环已消除、无崩溃; 第 4 条系统服务仍分叉 (orig 6300 vs recon 4826), #3→#4 路径在 `f_452d` 实参处即已偏离 |
+
+大白话: 这轮先回答「死循环到底是什么」。它不是程序里写了个 `while(1)`，而是**栈被打坏后的地址跑飞**：
+`f_0000` 这类函数里有 Ghidra 留下的未初始化栈参指针 `in_stack_00000004/8`（本来是调用者 `push bx/cx` 保存的寄存器，被误认成参数），
+recon 往野指针里写结果，把栈上的远返回地址覆盖成 DGROUP 段值；`retf` 一返回就跳到 `20ea:0000` 把数据当代码执行，
+再掉到 `0000:0020` 沿段 0 一路跑约 1.6 万条指令，撞进 C 启动代码 `_cstart`，**整个程序从头重启**，如此无限循环。
+沙盒实验证实：只把 `f_0000` 置空（`return 0`），recon 立刻在 35938 条干净退出，跑飞消失。
+
+于是做了三件事（都是通用规则，不写死样本）：
+1) 剥掉 Ghidra 把 `push cs; call near` 误算进实参列表的 CS 段常量（82 处，必须在函数名替换前做）；
+2) 对证据不足、仍含指针型 `in_stack_*` 的函数一律保守桩化（20 个），不再允许野指针写打坏栈；
+3) 双跑器加跑飞守卫，一旦发现「启动重入 / 执行段 0 / 把数据段当代码」立即停下并报出精确指令位置。
+
+诚实话: 跑飞/无限重启已预防，但第 4 条系统服务仍未对齐。根因比上轮猜的 `g_7720` 更早：进 `f_452d` 时堆变量两边完全一致，
+原版 `AX=0xad88`（堆块指针），recon 传 `0x29c4`（段常量）；Ghidra 对 `lea ax,[di+2]; push cs; call 452d` 把 CS 当成实参、
+完全丢了 AX 的真实值，还需把「机器码 AX + Ghidra 局部变量」关联起来恢复。桩数因主动保守桩化从 69 升到 84。
+证据等级: 进程内 Unicorn 半虚拟，非真机 DOSBox-X；全量 271 passed + 11 subtests。

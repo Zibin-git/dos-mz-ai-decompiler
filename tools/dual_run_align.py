@@ -66,15 +66,20 @@ class TraceDosVM(dv.DosVM):
     """
 
     def __init__(self, *args, trace_limit: int = 20_000,
-                 stub_bios: bool = False, **kwargs):
+                 stub_bios: bool = False, guard_runaway: bool = True, **kwargs):
         super().__init__(*args, **kwargs)
         self.trace_limit = trace_limit
         self.stub_bios = stub_bios
+        self.guard_runaway = guard_runaway
         self.trace: list[dict] = []          # [{n, cs, ip, bytes, size}]
         self.invalid: dict | None = None     # 非法指令地址 + 机器码
         self.mem_fault: dict | None = None   # 内存越界访问 (读/写/取指)
         self.ints: list[dict] = []           # 非 21 中断序列 (int10/16/...)
         self.bios_stubbed = False
+        # 跑飞/重启死循环早期诊断 (不修改被运行的程序, 只提前停止并记录现场)
+        self.runaway: dict | None = None
+        self._start_csip: tuple[int, int] | None = None
+        self._data_run = 0
 
     def run_traced(self, exe_path: str | Path, cmdline: str = "prog.exe > out.txt",
                    max_insn: int = 5_000) -> dict:
@@ -96,8 +101,46 @@ class TraceDosVM(dv.DosVM):
         mu.mem_map(0, 0x100000)
         self.mu = mu
         info = self._load_mz(data, parsed["args_tail"] + "\r")
+        self.runaway = None
+        self._start_csip = (info["cs"], info["ip"])
+        self._data_run = 0
+
+        def _check_runaway(uc):
+            """提前识别跑飞/重启死循环, 避免白烧 instruction budget.
+
+            典型症状 (G54 实测): 栈被未初始化的栈参指针打坏 -> retf 弹出 DGROUP
+            段值 -> 把数据段当代码执行 -> 一路执行到段 0 -> 撞进 C 启动代码 ->
+            重启整个程序, 无限循环. 这些都是"地址跑飞", 不是真循环, 用简单
+            段寄存器/入口重入/同址自环证据即可无样本依赖地识别.
+            """
+            if not self.guard_runaway:
+                return False
+            cs = uc.reg_read(UC_X86_REG_CS) & 0xFFFF
+            ip = uc.reg_read(UC_X86_REG_IP) & 0xFFFF
+            ds = uc.reg_read(dv.UC_X86_REG_DS) & 0xFFFF
+            es = uc.reg_read(dv.UC_X86_REG_ES) & 0xFFFF
+            ss = uc.reg_read(UC_X86_REG_SS) & 0xFFFF
+            kind = None
+            if self.insn_count > 200 and (cs, ip) == self._start_csip:
+                kind = "startup_rerun"
+            elif cs == 0 and ip < 0x400:
+                kind = "ivt_data_exec"
+            if kind is None:
+                self._data_run = self._data_run + 1 if cs in (ds, es, ss) else 0
+                if self._data_run >= 32:
+                    kind = "data_segment_exec"
+            if kind is None:
+                return False
+            self.runaway = {"kind": kind, "n": self.insn_count,
+                            "cs": cs, "ip": ip, "ds": ds, "es": es, "ss": ss,
+                            "int21": len(self.intrs)}
+            self.done = "runaway_" + kind
+            uc.emu_stop()
+            return True
 
         def hook_code(uc, addr, size, ud):
+            if _check_runaway(uc):
+                return
             if self.insn_count < self.trace_limit:
                 try:
                     raw = bytes(uc.mem_read(addr, size)) if size else b""
@@ -205,6 +248,7 @@ class TraceDosVM(dv.DosVM):
             "int21_seq": [{"ah": x["ah"], "al": x["al"], "n": i}
                           for i, x in enumerate(self.intrs[:200])],
             "non21_ints": self.ints[:50],
+            "runaway": self.runaway,
             "bios_stubbed": self.bios_stubbed,
             "out_len": len(out_bytes),
             "out_sha256": hashlib.sha256(out_bytes).hexdigest(),
@@ -251,11 +295,13 @@ def int21_divergence(orig: dict, recon: dict) -> dict:
 
 def align_pair(orig_exe: str | Path, recon_exe: str | Path,
                cmdline: str = "prog.exe > out.txt", max_insn: int = 5_000,
-               stub_bios: bool = False, trace_limit: int = 20_000) -> dict:
+               stub_bios: bool = False, trace_limit: int = 20_000,
+               guard_runaway: bool = True) -> dict:
     """双跑两版并产出字节对齐诊断。"""
     runs = {}
     for label, exe in (("orig", orig_exe), ("recon", recon_exe)):
-        vm = TraceDosVM(trace_limit=trace_limit, stub_bios=stub_bios)
+        vm = TraceDosVM(trace_limit=trace_limit, stub_bios=stub_bios,
+                        guard_runaway=guard_runaway)
         runs[label] = vm.run_traced(exe, cmdline=cmdline, max_insn=max_insn)
 
     o, r = runs["orig"], runs["recon"]
@@ -299,6 +345,7 @@ def align_pair(orig_exe: str | Path, recon_exe: str | Path,
         "first_byte_divergence": first_div,
         "int21_divergence": i21_div,
         "recon_crash": r.get("mem_fault") or r.get("invalid"),
+        "runaway": {"orig": o.get("runaway"), "recon": r.get("runaway")},
         "orig": _slim(o),
         "recon": _slim(r),
         "boundary": (
