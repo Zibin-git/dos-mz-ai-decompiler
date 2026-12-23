@@ -32,6 +32,11 @@ import ghidra.program.model.mem.Memory;
 import ghidra.program.model.mem.MemoryBlock;
 import ghidra.program.model.lang.Register;
 import ghidra.program.model.pcode.JumpTable;
+import ghidra.program.model.pcode.HighFunction;
+import ghidra.program.model.pcode.HighVariable;
+import ghidra.program.model.pcode.PcodeOp;
+import ghidra.program.model.pcode.PcodeOpAST;
+import ghidra.program.model.pcode.Varnode;
 import ghidra.program.model.scalar.Scalar;
 import ghidra.app.cmd.disassemble.DisassembleCommand;
 import ghidra.app.cmd.function.CreateFunctionCmd;
@@ -1256,6 +1261,64 @@ public class ExportFunctions extends GhidraScript {
                 calls.append("[").append(String.join(",", callObjs)).append("]");
             }
 
+            // G55: 每个 CALL 指令处「机器寄存器 -> Ghidra HighVariable 名」快照.
+            // 背景: Ghidra 对 `push cs; call near` 的未知远调用 (func_0x...) 常丢掉
+            // 寄存器实参 (如 lea ax,[di+2] 被当死代码删掉), 但 pcode 中仍保留 DI/BX
+            // 等寄存器当时对应的 C 局部变量名 (HighVariable). 生成器用机器码恢复
+            // 出寄存器表达式后, 借助此快照把寄存器叶节点替换成生成 C 里的变量名.
+            StringBuilder regHigh = new StringBuilder();
+            {
+                java.util.Map<String, java.util.Map<String, String>> snaps = new java.util.TreeMap<>();
+                try {
+                    HighFunction hf = res != null ? res.getHighFunction() : null;
+                    if (hf != null) {
+                        java.util.Map<String, String> cur = new java.util.LinkedHashMap<>();
+                        java.util.Iterator<PcodeOpAST> oi = hf.getPcodeOps();
+                        while (oi.hasNext()) {
+                            PcodeOpAST o = oi.next();
+                            int opc = o.getOpcode();
+                            if (opc == PcodeOp.CALL || opc == PcodeOp.CALLIND) {
+                                long a = o.getSeqnum().getTarget().getOffset();
+                                snaps.put("0x" + Long.toHexString(a),
+                                          new java.util.LinkedHashMap<>(cur));
+                            }
+                            Varnode ov = o.getOutput();
+                            if (ov != null && ov.isRegister()) {
+                                Register rg = currentProgram.getRegister(ov.getAddress());
+                                if (rg != null) {
+                                    HighVariable hv = ov.getHigh();
+                                    String nm = hv == null ? null : hv.getName();
+                                    if (nm != null && !nm.isEmpty() && !nm.equals("UNNAMED")
+                                            && nm.matches("[A-Za-z_][A-Za-z0-9_]*")) {
+                                        cur.put(rg.getName(), nm);
+                                    } else {
+                                        cur.remove(rg.getName());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (Exception e) {
+                    println("ExportFunctions: reg_high dump failed " + f.getName() + ": " + e.getMessage());
+                }
+                regHigh.append("{");
+                boolean firstS = true;
+                for (java.util.Map.Entry<String, java.util.Map<String, String>> en : snaps.entrySet()) {
+                    if (!firstS) regHigh.append(",");
+                    firstS = false;
+                    regHigh.append("\"").append(en.getKey()).append("\":{");
+                    boolean firstR = true;
+                    for (java.util.Map.Entry<String, String> r : en.getValue().entrySet()) {
+                        if (!firstR) regHigh.append(",");
+                        firstR = false;
+                        regHigh.append("\"").append(r.getKey()).append("\":\"")
+                               .append(esc(r.getValue())).append("\"");
+                    }
+                    regHigh.append("}");
+                }
+                regHigh.append("}");
+            }
+
             fnJson.add(new String[]{
                 esc(f.getName()),
                 "0x" + Long.toHexString(f.getEntryPoint().getOffset()),
@@ -1263,7 +1326,8 @@ public class ExportFunctions extends GhidraScript {
                 String.valueOf(f.isThunk()),
                 esc(code),
                 probe.toString(),
-                calls.toString()});
+                calls.toString(),
+                regHigh.toString()});
             fnEntries.add(f.getEntryPoint());
         }
 
@@ -1376,6 +1440,7 @@ public class ExportFunctions extends GhidraScript {
                 .append("\"isThunk\": ").append(f[3]).append(", ")
                 .append(f[5]).append(", ")
                 .append("\"calls\": ").append(f[6]).append(", ")
+                .append("\"reg_high_at_calls\": ").append(f[7]).append(", ")
                 .append("\"pseudocode\": \"").append(f[4]).append("\"}");
         }
         json.append("\n  ]\n}\n");

@@ -321,3 +321,20 @@ recon 往野指针里写结果，把栈上的远返回地址覆盖成 DGROUP 段
 原版 `AX=0xad88`（堆块指针），recon 传 `0x29c4`（段常量）；Ghidra 对 `lea ax,[di+2]; push cs; call 452d` 把 CS 当成实参、
 完全丢了 AX 的真实值，还需把「机器码 AX + Ghidra 局部变量」关联起来恢复。桩数因主动保守桩化从 69 升到 84。
 证据等级: 进程内 Unicorn 半虚拟，非真机 DOSBox-X；全量 271 passed + 11 subtests。
+
+## P13-G55/G56/G59 — 恢复 func_0x 丢失寄存器实参、跨段命名冲突与链式栈参恢复（2026-12-23）
+
+| 检查点 | 主题 | 运行/验证证据 | finding / 下一步 |
+|---|---|---|---|
+| G55a | Ghidra CALL 寄存器快照导出 | `ExportFunctions.java` 新增 `reg_high_at_calls`（每个 CALL 地址 → 机器寄存器名 → HighVariable C 名），新导出 `/d/tmp/g55_ghidra/ghidra_export.json`（897 函数） | 确证 `3000:1492 CALL` 只带 `(const 0x29c4)` 与 `(stack ...)`，`0x148b lea ax,[di+2]` 的 pcode 被删，DI 对应 `puVar4` |
+| G55b | 机器码 + pcode 两层证据恢复实参 | `p9_generate.py` 新增 `_rc_eval_block`/`_rc_recover_site`/`recover_func0x_reg_args`/`apply_func0x_reg_args`（基本块符号求值 + 寄存器名归一化 + `notrack call` 识别）；`func0x_reg_args.sites=7`，`applied` 覆盖 7 个函数 | `f_7790 → f_452d` 恢复为 `f_452d((int *)(((char *)(puVar4) + (2))))`；不硬编码样本/地址 |
+| G56a | 跨段同名函数命名消解 | `symbol_map` 对同后缀冲突成员统一用 `f_<seg>_<off>`；修复 4 处按短名 `f_xxxx` 反查的解析 | `FUN_1000_0000`（真正启动主函数）与 `FUN_29c4_0000` 不再互相顶掉；此前启动主函数被小辅助函数覆盖 |
+| G56b | 混合栈参支持远调用 | `promote_mixed_stack_args` 识别 `lcall seg:off`，保留被调函数序言 push 的寄存器，忽略无引用死函数的坏调用点 | 远调用栈参证据不再丢失 |
+| G59a | `ret imm16` 恢复漏标栈参 | `_ret_info` + `_reads_stack_args` 为「只转发栈参、Ghidra 连 `in_stack_*` 都不生成」的函数合成漏标形参；`push cs` 伪实参剥离、`push ss` 绑定 DGROUP | 打通 `f_46e6 → f_00a1 → f_29c4_0000` 链式恢复，无 unresolved/skipped 缺口 |
+| G59b | 重叠入口碎片证据回退 + 漏标栈缓冲 | `_linear_fallback_events` 用已知函数入口作反汇编锚点、线性回退扫描补全符号执行不可达的机器调用；`_bp_addr` 为 `[bp-d]` 合成局部缓冲声明；形参/调用尾逗号统一清洗（E1127） | `mixed_promoted=209`（含 `f_1000_0000`/`f_29c4_0000`/`f_00a1`），`compile_ok=True`，stub=66，`in_stack_guard=18`，`func0x_sites=7` |
+| G59-A/B | 重建 + 双跑 | 21 片 `-mm` 编译/链接通过；进程内 Unicorn 200000 条无崩溃；INT21 ORIG `[4A12,3000,4A12,6300,4A7B,4A12,3800]` vs RECON `[4A12,3000,4A61,3000,4A61,3000,...]` | 前 2 条一致；第 3 条由 G58 的 `2524/3523`（跑飞）变为 `4A61`（内存分配参数错），仍落后于 G54h 的 `[4A12,3000,4A12,4826]`。下一步追第 3 条 `4A61` 的分配实参分叉（含 `f_29c4_0000` 内部 far pointer 语义） |
+
+大白话: 这轮修的是「Ghidra 把实参弄丢」这件事的三个层次。第一层，Ghidra 对 `push cs; call near` 会把 CS 当成函数实参、丢掉 AX 里的真实参数；我们直接拿原版机器码把调用前的寄存器算一遍，再从 Ghidra 的寄存器快照查出它对应 C 里的哪个变量，恢复了 7 处调用（包括最关键那处堆块指针 +2）。第二层，两个不同代码段里偏移相同的函数都被叫 `f_0000`，后编译的把启动主函数顶掉了；改成带段名后启动流程才真正跑起来。第三层，有些函数 Ghidra 连「栈参数」和「局部栈缓冲」都不生成，导致一串转发调用全断；我们按机器码的 `ret imm16`、压栈段寄存器和 `[bp-d]` 把这些漏标项补回来，形成完整证据链，编译通过、不再跑飞。
+
+诚实话: 第 3 条系统服务仍不一致（原版 `4A12`、recon `4A61`，AL=0x61 说明分配参数错乱），且前 2 条 BX 已有偏差（原版 11584、recon 8998）。这不是「已成功逆向」，只是把启动主函数和关键实参从 Ghidra 的误报里救回来，下一步要逐指令对齐第 3 条 INT21 之前的堆/段状态。
+证据等级: 进程内 Unicorn 半虚拟，非真机 DOSBox-X；新 G55/G56/G59 单测 5 个 + 全量回归通过。
