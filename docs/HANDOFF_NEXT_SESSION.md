@@ -28,12 +28,12 @@
 |---|---|
 | 仓库 | `/d/Users/Hezb/WorkBuddy/spaces/2026_12_12_09-17-08/dos-decompiler-platform`（Python 里用 `D:/tmp/...`，别用 `/d/tmp`） |
 | 分支 | `feat/p13-semantic-recovery` |
-| 最新提交 | `e635817` @ G54（本地未推；G55/G56/G59 工作树待提交） |
-| 工作区 | G55/G56/G59 改动（`ExportFunctions.java`、`tools/p9_generate.py`、新单测） |
+| 最新提交 | `7f09c58` @ G55/G56/G59（本地未推；G60/G61 工作树待提交） |
+| 工作区 | G60/G61 改动（`tools/p9_generate.py`、`tests/test_p13_g55_g56_recovery.py`、文档）；另手工补全 `D:/tmp/g55_ghidra/ghidra_export.json` 的 `compiler_fingerprint` |
 | main | `a802ff1`（未动，禁止合并） |
-| 全量测试 | 279 passed + 11 subtests（G55/G56/G59 +5） |
-| 当前状态 | parity 仍 `behavior_diverged`：G55 恢复 7 处 `func_0x` 丢失寄存器实参；G56 修跨段同名函数命名冲突（`FUN_1000_0000` 启动主函数不再被 `FUN_29c4_0000` 顶掉）+ 混合栈参支持 `lcall`；G59 从 `ret imm16`/`push cs`/`push ss`/`[bp-d]` 链式恢复漏标栈参与栈缓冲。21 片 `-mm` 编译/链接通过，stub=66，guard=18，`mixed_promoted=209`。INT21 ORIG `[4A12,3000,4A12,6300,4A7B,4A12,3800]` vs RECON `[4A12,3000,4A61,3000,4A61,3000,...]`，**前 2 条一致** |
-| 当前阻塞 | 第 3 条系统服务分叉：orig `4A12`（BX=12096,CX=10875,DX=52592）vs recon `4A61`（BX=2775,CX=0,DX=2775）；第 1 条 BX 也有偏差（orig 11584 vs recon 8998）。`f_29c4_0000`/`f_00a1` 已不再是桩、实参链已恢复，但 `f_29c4_0000` 内部对两个 far pointer 参数（`in_stack_00000004/00000008`）的语义与机器 `lds bx,ptr [bp+0xc/0x10]` 是否完全一致尚未逐指令核对。下一步按第 3 条 INT21 前的逐指令轨迹找第一处寄存器/内存分叉，不要回退到追 `g_7720` 或再加保守桩 |
+| 全量测试 | 282 passed + 11 subtests（G55/G56/G59 +5，G60/G61 +3） |
+| 当前状态 | parity 仍 `behavior_diverged`：G60 收紧机器证据窗口边界、禁止复制单一站点凑数、按 caller 局部替换事件；G61 撤掉「静态无引用跳过 caller」，修回 `f_3264 → f_317f` 被 G59 抹掉的 4 个栈参（`f_317f` 不再空桩）。21 片 `-mm` 编译/链接通过，stub=89，`mixed_promoted=230`，`calls=662`，`func0x_sites=7`。INT21 ORIG `[4A12,3000,4A12,6300,4A7B,4A12,3800]` vs RECON `[4A12,3000,4A12,2524,3523,2523,4A8F,3000]`，**前 3 条一致，第 3 条 DX=0xCD70 完全一致** |
+| 当前阻塞 | 第 4 条系统服务分叉（orig `6300` vs recon `2524`）。G61 状态取证把唯一根因链收敛到**启动首次 INT21 `4A` 的 BX 块大小差 0xAF4 节**：第 1 条 orig `BX=0x2D40(11584)` vs recon `0x2254(8788)`，该 0xAF4 一路传播到第 3 条 INT21 的 BX/CX/DX、DS/SS/ES 及 `g_770f`/`g_7713`（orig 0x2A7B vs recon 0x1F8F）；同期 `g_76ec/g_76ee/g_76f6/g_770d/g_7711/g_771c/771e/7720` 全一致。下一步查 `entry` 首条 4A 的 BX 计算依据（Watcom CRT 映像大小/堆布局），不要回退到追 `g_7720` 或再加保守桩 |
 
 最近提交链：`fb4479e` → `3e5f7c3` → `d9ae705` → `da51596` → `0fd9694` → `4f41bb6` → `4611dc8`。
 
@@ -112,7 +112,7 @@
 > 状态更新（2026-12-23，G55/G56/G59）：启动主函数 `f_1000_0000` 与 `f_29c4_0000` 已分离且均不再是桩，7 处 `func_0x` 丢失寄存器实参、209 处混合栈参已按机器码证据恢复；编译/链接通过，stub=66，不再跑飞。最新 gap 见下面第 0 项。
 > 状态更新（2026-12-21）：第 1 项（entry DS=PSP）与第 2 项（far 回调指针）已由 G48 修复并验证——recon 首对 INT21 现为 `4A12,3000`（与原版一致），36382 条跳 `0000:2B60` 已消失。G49 修好混合栈参数，错误的 `4800` 分支消失。G50 修好前缀 CALL + 栈变量指针类型，桩数 87→82，f_f39e/f_42f0 恢复。
 
-0. **G51 之后的卡点（最新，分配链返回状态不一致）**：G51 已做「未赋值 in_* 函数的调用点前只读捕获 FLAGS」和「写内存的代码段常量改取运行时段」，编译/链接通过、桩数 82、31 个标志捕获点、32 处 far 段常量重写，但 INT21 仍 `[4A12,3000]`。进程内 trace 显示 `f_4211(ax=0x000a)` 调用 `f_1680→f_f39e→f_1586`，f_1586 首条 `jne` 仍走 `f_5e7b`（清视频内存）而非分配分支。临时把 dos_flags 的 ZF 显式设成 `uVar5==0` 后分支不变 ⇒ 不是单纯标志绑定；下一步应对比原版与 recon 在 `f_1680/f_f39e` 的返回 AX/DX 与 DGROUP 堆状态（g_771c/g_771e/g_7720），找出返回状态偏差来源，而不是继续堆标志补丁。不硬编码样本。
+0. **G61 之后的卡点（最新，启动首次内存分配块大小差 0xAF4 节）**：前 3 条 INT21 `4A12,3000,4A12` 已对齐、第 3 条 DX=0xCD70 完全一致；第 4 条 orig `6300` vs recon `2524`。第 3 条 INT21 瞬间 DGROUP 仅 `g_770f`/`g_7713` 不同（orig 0x2A7B vs recon 0x1F8F，差 0xAF4=2796），DS/SS/ES/CX/DX 均取此值；回溯到第 1 条 INT21 `4A`，BX 已差 0xAF4（orig 0x2D40 vs recon 0x2254），且 `int21_args` 恢复的启动表达式两边相同 ⇒ 差来自运行时输入（Watcom CRT 按程序映像/堆布局算出的块大小），不是栈参证据。下一步逐指令核对 `entry` 首条 4A 前 BX 的取值链（含 `_load_mz` 加载的映像大小、PSP/DGROUP 布局与 `dos_int21_4a` thunk 实参传递），不硬编码样本、不再堆标志/保守桩补丁。G59 回归的教训见 `docs/VERSION_RUNLOG.md` G60/G61 条目：不要再用「静态无引用跳过 caller」这类粗粒度过滤。
 1. **entry 寄存器语义**（G48 已修，保留记录）：G47 A/B 首对 INT21 为 `4AA8` vs 原版 `4A12`——原版入口 DS=PSP；修法：启动桩以 DS=PSP/ES=PSP 调 entry_，绑定 `unaff_DS`。G48 后 recon 首对已 `4A12,3000`。
 2. **DGROUP far 回调指针重定位**（G48 已修，保留记录）：Watcom 退出记录 far 指针被 Ghidra 当 2 字节 int，seg=0 → 跳 `0000:2B60`。G48 按 4 字节 far 指针恢复并 `CALL_FAR_PTR` 调用后已消除。
 2. **DGROUP far 回调指针重定位**：Watcom 退出记录（DGROUP:0x7946 起 6B：flag/prio/offset/seg）是 far 指针；Ghidra 生成 `(*(code *)*param_1)(0x29c4)` 把 16 位 int 转 far `code *`，seg=0 → 36382 条跳 `0000:2B60` 执行全 0。需按 4 字节 far 指针恢复，并把记录里的 offset/seg 重定位到 recon 对应分片符号（扩 `code_table_relocations`）。

@@ -134,3 +134,113 @@ def test_g59_ret_imm_synthesis_push_cs_and_push_ss(tmp_path):
     assert "f_0014(0x21,0x1234,dgroup_seg)" in funcs[0]["body"]
     assert funcs[1]["params"].endswith(
         "undefined2 in_stack_00000002,undefined2 in_stack_00000004")
+
+
+def test_g60_caller_window_never_spills_into_next_function(tmp_path):
+    """G60: 短调用者的机器证据窗口不得串入紧邻函数的 CALL/压栈事件."""
+    img = bytearray(0x100)
+    # A @0x10000: 6 字节纯序言 (无 CALL)
+    img[0:6] = bytes.fromhex("5256575589e5")
+    # B @0x10006: mov ax,0x1234; push ax; call 0x10020; retf
+    b = bytes.fromhex("b8341250e81300cb")
+    img[6:6 + len(b)] = b
+    # callee @0x10020: push bp; mov bp,sp; mov ax,[bp+4]; ret 2; retf
+    cal = bytes.fromhex("5589e58b4604c20200cb")
+    img[0x20:0x20 + len(cal)] = cal
+    hdr = bytearray(0x40)
+    hdr[0:2] = b"MZ"
+    struct.pack_into("<H", hdr, 8, 4)
+    exe = tmp_path / "g60_a.exe"
+    exe.write_bytes(bytes(hdr) + bytes(img))
+    export = {"program": {"load_base": "0x10000"}, "functions": [
+        {"name": "FUN_2000_0000", "entry": "0x10000", "size": 6},
+        {"name": "FUN_2000_0006", "entry": "0x10006", "size": len(b)},
+        {"name": "FUN_2000_0020", "entry": "0x10020", "size": len(cal)},
+    ]}
+    smap = P.symbol_map(export["functions"])
+    funcs = [
+        {"orig": "FUN_2000_0000", "name": "f_0000", "entry": "0x10000",
+         "params": "undefined2 param_1", "body": "{ return 0; }"},
+        # A 的 C 体里并不存在对 f_0020 的调用; B 的机器 CALL 绝不能归到 A.
+        {"orig": "FUN_2000_0006", "name": "f_0006", "entry": "0x10006",
+         "params": "undefined2 param_1",
+         "body": "{\n  int in_stack_00000002;\n  f_0020(0x21);\n}"},
+        {"orig": "FUN_2000_0020", "name": "f_0020", "entry": "0x10020",
+         "params": "undefined2 param_1",
+         "body": "{\n  undefined2 in_stack_00000002;\n  return in_stack_00000002;\n}"},
+        {"orig": "entry", "name": "entry", "entry": "0x10050", "params": "",
+         "body": "{\n  f_0006(1);\n}"},
+    ]
+    res = P.promote_mixed_stack_args(funcs, export, str(exe), 0x10000, smap, True)
+    assert [c["caller"] for c in res["calls"]] == ["f_0006"]
+    assert res["calls"][0]["site"] == "0x1000a"
+
+
+def test_g60_never_duplicate_single_site_for_multiple_calls(tmp_path):
+    """G60: 机器证据少于 C 调用点时不得复制同一站点凑数."""
+    img = bytearray(0x100)
+    # caller @0x10000: mov ax,0x1234; push ax; call 0x10010; retf
+    c = bytes.fromhex("b8341250e80900cb")
+    img[:len(c)] = c
+    # callee @0x10010: push bp; mov bp,sp; mov ax,[bp+4]; ret 2
+    cal = bytes.fromhex("5589e58b4604c20200")
+    img[0x10:0x10 + len(cal)] = cal
+    hdr = bytearray(0x40)
+    hdr[0:2] = b"MZ"
+    struct.pack_into("<H", hdr, 8, 4)
+    exe = tmp_path / "g60_b.exe"
+    exe.write_bytes(bytes(hdr) + bytes(img))
+    export = {"program": {"load_base": "0x10000"}, "functions": [
+        {"name": "FUN_2000_0000", "entry": "0x10000", "size": 0x10},
+        {"name": "FUN_2000_0010", "entry": "0x10010", "size": len(cal)},
+    ]}
+    smap = P.symbol_map(export["functions"])
+    funcs = [
+        {"orig": "FUN_2000_0000", "name": "f_0000", "entry": "0x10000",
+         "params": "undefined2 param_1",
+         # C 体里有两个实参不同的调用点, 机器码只有一个 CALL 证据.
+         "body": "{\n  f_0010(0x21);\n  f_0010(0x22);\n}"},
+        {"orig": "FUN_2000_0010", "name": "f_0010", "entry": "0x10010",
+         "params": "undefined2 param_1",
+         "body": "{\n  int in_stack_00000002;\n  return in_stack_00000002;\n}"},
+        {"orig": "entry", "name": "entry", "entry": "0x10040", "params": "",
+         "body": "{\n  f_0000(1);\n}"},
+    ]
+    res = P.promote_mixed_stack_args(funcs, export, str(exe), 0x10000, smap, True)
+    assert res["promoted"] == []
+
+
+def test_g61_indirectly_called_caller_still_provides_evidence(tmp_path):
+    """G61: 经函数指针间接调用的 caller 静态无引用者, 不得跳过其机器证据."""
+    img = bytearray(0x100)
+    # caller @0x10000: mov ax,0x1234; push ax; call 0x10010; retf
+    c = bytes.fromhex("b8341250e80900cb")
+    img[:len(c)] = c
+    # callee @0x10010: push bp; mov bp,sp; mov ax,[bp+4]; ret 2
+    cal = bytes.fromhex("5589e58b4604c20200")
+    img[0x10:0x10 + len(cal)] = cal
+    hdr = bytearray(0x40)
+    hdr[0:2] = b"MZ"
+    struct.pack_into("<H", hdr, 8, 4)
+    exe = tmp_path / "g61.exe"
+    exe.write_bytes(bytes(hdr) + bytes(img))
+    export = {"program": {"load_base": "0x10000"}, "functions": [
+        {"name": "FUN_2000_0000", "entry": "0x10000", "size": 0x10},
+        {"name": "FUN_2000_0010", "entry": "0x10010", "size": len(cal)},
+    ]}
+    smap = P.symbol_map(export["functions"])
+    funcs = [
+        # f_0000 没有任何静态引用者 (在真实程序中由 CALL_FAR_PTR 间接调用).
+        {"orig": "FUN_2000_0000", "name": "f_0000", "entry": "0x10000",
+         "params": "undefined2 param_1",
+         "body": "{\n  f_0010(0x21);\n}"},
+        {"orig": "FUN_2000_0010", "name": "f_0010", "entry": "0x10010",
+         "params": "undefined2 param_1",
+         "body": "{\n  undefined2 *in_stack_00000002;\n  return *in_stack_00000002;\n}"},
+        {"orig": "entry", "name": "entry", "entry": "0x10040", "params": "",
+         "body": "{\n  CALL_FAR_PTR(param_1);\n}"},
+    ]
+    res = P.promote_mixed_stack_args(funcs, export, str(exe), 0x10000, smap, True)
+    assert [p["func"] for p in res["promoted"]] == ["f_0010"]
+    assert "f_0010(0x21,(undefined2 *)(0x1234))" in funcs[0]["body"]
+    assert "param_2" in funcs[1]["params"]

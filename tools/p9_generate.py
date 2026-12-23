@@ -2295,6 +2295,10 @@ def promote_mixed_stack_args(functions: list[dict], export: dict,
     md.detail = True
     by_name = {f["name"]: f for f in functions}
     orig_ef = {ef["name"]: ef for ef in export.get("functions", [])}
+    ef_size: dict[str, int] = {}
+    for _on, _ef in orig_ef.items():
+        _sn = smap.get(_on, _on)
+        ef_size[_sn] = max(ef_size.get(_sn, 0), int(_ef.get("size") or 0))
     flat2callee: dict[int, str] = {}
     entry_flats: list[int] = []
     for ef in export.get("functions", []):
@@ -2304,6 +2308,29 @@ def promote_mixed_stack_args(functions: list[dict], export: dict,
             continue
         flat2callee[flat] = smap.get(ef["name"], ef["name"])
         entry_flats.append(flat)
+    sorted_entries = sorted(set(entry_flats))
+
+    def _caller_bounds(entry_flat: int, size: int) -> tuple[int, int]:
+        """G60: 调用者机器证据窗口只取 Ghidra 已知函数体范围.
+
+        G59 把窗口无条件扩到 0x400 并以邻近入口作锚点线性回退, 会把相邻短
+        函数的 CALL/压栈事件串进当前调用者 (实测 6 字节的 FUN_1000_0000
+        收下了 FUN_1000_0006 在 0x1004a 的调用), 进而生成错位的实参.
+        size 异常小 (重叠入口/碎片) 时最多看 0x20 且截断到下一已知函数入口,
+        绝不跨进后一个函数.
+        """
+        off = entry_flat - load_base
+        if off < 0 or off >= len(img):
+            return 0, 0
+        import bisect as _bisect
+        i = _bisect.bisect_right(sorted_entries, entry_flat)
+        nxt = sorted_entries[i] if i < len(sorted_entries) else load_base + len(img)
+        span = size if 0 < size <= 0x1000 else 0
+        if span < 0x20:
+            hi = min(entry_flat + 0x20, nxt)
+        else:
+            hi = entry_flat + span
+        return off, max(0, min(hi, load_base + len(img)) - load_base)
 
     def _ret_info(entry_flat: int, size: int) -> tuple[int, int]:
         """返回 (返回地址字节数, ret imm16 带出的栈参数字节数)."""
@@ -2582,17 +2609,10 @@ def promote_mixed_stack_args(functions: list[dict], export: dict,
             return None
         ef = orig_ef.get(f.get("orig") or "")
         size = int(ef.get("size") or 0) if ef else 0
-        if size < 16:
-            # Ghidra 对重叠入口会给出 6 字节这类残缺 size; 线性窗口太短会看不到
-            # 远调用/压栈证据, 用保守窗口继续分析 (只做证据收集, 不改控制流).
-            size = 0x200
-        # Ghidra 的 size 有时在重叠入口/碎片函数处被截断; 扩展机器码证据窗口
-        # 到 0x400 覆盖尾部调用, 后续按 C 调用点数与地址顺序配对排除邻函数事件.
-        size = 0x400
-        off = entry_flat - load_base
-        if off < 0 or off >= len(img):
+        off, win = _caller_bounds(entry_flat, size)
+        if win <= 0:
             return None
-        insns = list(md.disasm(img[off:off + size], entry_flat))
+        insns = list(md.disasm(img[off:off + win], entry_flat))
         if not insns:
             return None
         frame = _frame_bias(insns)
@@ -3006,11 +3026,13 @@ def promote_mixed_stack_args(functions: list[dict], export: dict,
         except (ValueError, TypeError):
             return []
         target = cands[cname]["entry"]
-        hi = min(load_base + len(img), centry + 0x400)
-        # x86 变长指令必须从真实基本块/函数入口对齐线性解码, 不能从任意字节起扫;
-        # 取 <= centry 的最近几个已知函数入口作锚点, 覆盖重叠入口碎片的前驱块.
-        anchors = sorted((x for x in entry_flats if centry - 0x100 <= x <= centry),
-                         reverse=True)[:4] or [centry]
+        lo_off, win = _caller_bounds(centry, int(ef_size.get(caller_name, 0)))
+        if win <= 0:
+            return []
+        hi = centry + win
+        # G60: 只从当前调用者自身入口线性解码; G59 取 <= centry 的前驱入口作
+        # 锚点, 会把上一函数的 CALL 事件算到当前调用者名下.
+        anchors = [centry]
         found: list[dict] = []
         for lo in anchors:
             if lo >= hi:
@@ -3088,10 +3110,11 @@ def promote_mixed_stack_args(functions: list[dict], export: dict,
         body = f.get("body") or ""
         if not any(re.search(r"\b" + re.escape(n) + r"\s*\(", body) for n in cand_names):
             continue
-        if f.get("name") not in all_refs and f.get("orig") != "entry":
-            # 无人引用的死函数 (Ghidra 重叠入口碎片等): 其调用点证据缺失不应
-            # 否决仍被真实调用者使用的候选函数.
-            continue
+        # G60: 不得因「静态无引用」跳过调用者分析 — 通过函数指针/回调
+        # (CALL_FAR_PTR / 函数表) 间接调用的活函数在 Ghidra 静态调用图里同样
+        # 无引用 (实测 f_3264 是 f_317f 的唯一调用者), 跳过会连带抹掉后者的
+        # 真实栈参. 死函数坏调用点的连坐已由下方「只替换当前 caller 的事件」
+        # 与严格配对阻止, 不再需要在此粗粒度跳过.
         an = _analyze_caller(f)
         if an is None:
             continue
@@ -3128,8 +3151,8 @@ def promote_mixed_stack_args(functions: list[dict], export: dict,
             if not c_spans and not c_evs:
                 continue
             if len(c_evs) > len(c_spans):
-                # 宽窗口可能扫入邻函数/共享前驱的机器调用; 优先保留 >= 本函数入口
-                # 的自身事件, 再按地址顺序补足前驱事件, 数量与 C 调用点对齐.
+                # 优先保留 >= 本函数入口的自身事件; 只替换当前 caller 的事件,
+                # 不得连坐删掉其他 caller 的独立证据.
                 centry = int(str(by_name.get(caller_name, {}).get("entry", "0x0")), 16)
                 own = sorted((e for e in c_evs if e["site"] >= centry),
                              key=lambda e: e["site"])
@@ -3138,26 +3161,30 @@ def promote_mixed_stack_args(functions: list[dict], export: dict,
                 c_evs = (own + pre)[:len(c_spans)]
                 keep = {id(e) for e in c_evs}
                 all_events_by_callee[cname] = [
-                    e for e in all_events_by_callee[cname] if id(e) in keep
+                    e for e in all_events_by_callee[cname]
+                    if e.get("caller") != caller_name or id(e) in keep
                 ]
             if len(c_evs) < len(c_spans):
                 fb = _linear_fallback_events(caller_name, cname, len(c_spans))
-                if fb:
-                    # 同一机器调用可能被多个 Ghidra 碎片 C 体重复引用:
-                    # C 调用点实参完全相同时复用证据最全的一条站点.
-                    if (len(c_spans) > 1
-                            and len({tuple(s["args"]) for s in c_spans}) == 1):
-                        best = max(fb, key=lambda e: sum(1 for x in (e.get("mem") or []) if x is not None))
-                        fb = [dict(best) for _ in c_spans]
-                    else:
-                        while len(fb) < len(c_spans):
-                            fb.append(dict(fb[0]))
-                        fb = fb[:len(c_spans)]
+                if fb and len(fb) == len(c_spans):
                     c_evs = fb
                     all_events_by_callee[cname] = [
                         e for e in all_events_by_callee[cname]
                         if e.get("caller") != caller_name or e.get("callee") != cname
                     ] + c_evs
+                elif fb and len(c_spans) > 1 \
+                        and len({tuple(s["args"]) for s in c_spans}) == 1:
+                    # 同一机器调用被多个 Ghidra 碎片 C 体重复引用, 且 C 实参
+                    # 完全相同时才允许复用证据最全的一条站点.
+                    best = max(fb, key=lambda e: sum(1 for x in (e.get("mem") or []) if x is not None))
+                    c_evs = [dict(best) for _ in c_spans]
+                    all_events_by_callee[cname] = [
+                        e for e in all_events_by_callee[cname]
+                        if e.get("caller") != caller_name or e.get("callee") != cname
+                    ] + c_evs
+                # G60: 证据数量不足时不得复制单一站点凑齐多个调用点 — 那会
+                # 把同一组实参强塞给不同站点 (实测 f_000d/f_1000_0000 实参错位).
+                # 保留 c_evs 原样, 下方 len 不等即 pair_ok=False, 保守不提升.
             if len(c_evs) != len(c_spans):
                 pair_ok = False
                 break
