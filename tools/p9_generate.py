@@ -283,6 +283,8 @@ def resolve_func0x_refs(export: dict, orig_exe: str | None) -> dict[str, dict[in
     (E8 rel16, 允许前缀) 的真实目标 T; 伪代码 func_0xADDR 的低 16 位与 T 的
     低 16 位唯一匹配时, 以 T 为准 (优先落在导出函数入口上的候选). 兜底再查
     ADDR / ADDR±0x10000 / ADDR±0x20000 是否恰为某导出函数入口.
+    G65: 若目标紧邻某导出入口且之间的机器码全是 push reg/seg (包装前缀),
+    且该入口原型 0 参, 则解析到该入口, 避免空桩吞掉真实系统调用.
     返回 {函数名: {原打印整数: 替换文本}}; 未解析的保持原样 (仍走空桩并留痕).
     """
     if not orig_exe or not Path(orig_exe).exists():
@@ -312,6 +314,28 @@ def resolve_func0x_refs(export: dict, orig_exe: str | None) -> dict[str, dict[in
         if off < 0 or off >= len(data):
             return b""
         return data[off:off + n]
+
+    # G65: 解析「寄存器保存前缀入口」——某些 func_0x 目标 T 不是导出入口,
+    # 但紧邻其后的导出入口 E (T < E <= T+12, 同段), 且 [T,E) 全是 16 位
+    # push reg/seg 指令: T 是 E 多压几个寄存器的包装入口 (共享尾声). 纯机器
+    # 证据判据; 只在同一代码段且 E 的 C 原型为 0 参 (与空参 func_0x 调用
+    # 兼容) 时解析到 E, 避免误连带参函数造成调用点实参个数失配.
+    push_ops = set(range(0x50, 0x58)) | {0x06, 0x0E, 0x16, 0x1E}
+    ent_addrs = sorted(ents)
+    sig_params = {f.get("name"): _rc_sig_params(f.get("pseudocode") or "")
+                  for f in export.get("functions", [])}
+
+    def _prefix_entry(flat: int) -> int | None:
+        import bisect as _bisect
+        i = _bisect.bisect_right(ent_addrs, flat)
+        for e in ent_addrs[i:i + 4]:
+            if e - flat > 12 or (e >> 16) != (flat >> 16):
+                break
+            b = _rd(flat, e - flat)
+            if len(b) == e - flat and all(x in push_ops for x in b):
+                if not sig_params.get(ents[e]):
+                    return e
+        return None
 
     def _call_target(at: int) -> int | None:
         b = _rd(at, 8)
@@ -358,7 +382,18 @@ def resolve_func0x_refs(export: dict, orig_exe: str | None) -> dict[str, dict[in
                         chosen = a + d
                         break
             if chosen is None:
+                # G65: 打印地址 ±64K 段偏移的包装前缀入口
+                for d in (0, 0x10000, -0x10000, 0x20000, -0x20000):
+                    e = _prefix_entry(a + d)
+                    if e is not None:
+                        chosen = e
+                        break
+            if chosen is None:
                 continue
+            if chosen not in ents:
+                e = _prefix_entry(chosen)
+                if e is not None:
+                    chosen = e
             if chosen in ents:
                 rep[a] = ents[chosen]
             else:
@@ -1583,13 +1618,20 @@ def string_table(export: dict, limit: int = 400) -> list[str]:
 def detect_pointer_globals(functions: list[dict], extra_globals: list[str]) -> set[str]:
     """DAT 全局若被下标 (g[3]) / 解引用 (*g) 使用, 必须声明为指针型, 否则
     WATCOM E1045/E1029 -> 关键函数被降级成 return 0 (G23). 返回需指针化的符号名.
-    判据基于用法证据, 不针对具体地址, 可推广到其他样本.
+    G65: 判据从 g_* 扩展到所有 extra_globals (含 puRam*/pcRam* 等 Ghidra RAM
+    伪指针全局), 同样只依据下标/解引用/指针赋值等用法证据, 不针对具体地址.
     """
     body = "\n".join(f["body"] for f in functions)
-    subs = set(re.findall(r"\b(g_[0-9a-fA-F]+)\s*\[", body))
-    derefs = set(re.findall(r"\*\s*(g_[0-9a-fA-F]+)\b", body))
-    assign_ptr = set(re.findall(r"\b(g_[0-9a-fA-F]+)\s*=\s*\(?[a-zA-Z_]\w*\s*\*\)", body))
-    return (subs | derefs | assign_ptr) & set(extra_globals)
+    names = sorted(set(extra_globals), key=len, reverse=True)
+    if not names:
+        return set()
+    alt = "|".join(re.escape(g) for g in names)
+    pat = re.compile(
+        r"\b(" + alt + r")\s*\["
+        r"|\*\s*(" + alt + r")\b"
+        r"|\b(" + alt + r")\s*=\s*\(?[a-zA-Z_]\w*\s*\*\)")
+    return {m.group(1) or m.group(2) or m.group(3)
+            for m in pat.finditer(body)} & set(extra_globals)
 
 
 def _pointer_param_cast(prm: str) -> str | None:
@@ -2138,9 +2180,21 @@ def promote_stack_args(functions: list[dict], export: dict,
         # in_stack_00000002 -> param_1, 00000004 -> param_2 ...
         rename = {f"in_stack_{off:08x}": f"param_{i + 1}"
                   for i, off in enumerate(offsets)}
+        # G65: 提升后的 param_N 由函数签名声明; 若体内仍留着 in_stack_N 的局部
+        # 声明行, 删掉它并沿用其声明类型, 避免改名后 E1034 'param_N' already
+        # defined 把整个函数编译失败桩化.
+        decl_types: dict[str, str] = {}
+        kept_lines = []
+        for ln in body.splitlines(keepends=True):
+            di = _decl_line_info(ln)
+            if di and di[1] in rename and re.fullmatch(r"in_stack_[0-9a-fA-F]{8}", di[1]):
+                decl_types[di[1]] = di[0]
+                continue
+            kept_lines.append(ln)
+        body = "".join(kept_lines)
         for old, new in rename.items():
             body = re.sub(r"\b" + old + r"\b", new, body)
-            decl = inferred.get(old, "undefined2")
+            decl = inferred.get(old) or decl_types.get(old) or "undefined2"
             rename[old] = (new, decl)          # 复用 rename 存 (新名, 类型)
         f["body"] = body
         f["params"] = ",".join(
@@ -3941,6 +3995,12 @@ def bind_extraout_regs(functions: list[dict], export: dict,
             pnames.append(mm.group(1) if mm else f"param_{len(pnames) + 1}")
         edits: list[tuple[int, int, str]] = []
         fb = res["bindings"].setdefault(f["name"], [])
+        # G67: 同一个寄存器在循环内多次以 extraout_R / extraout_R_00 出现时,
+        # ImageFlow 的中间状态可能因循环合并丢失; 若其间所有可解析调用都被
+        # 机器证据证明保留该寄存器 (fl.preserves), 则沿用此前已定值的表达式,
+        # 不再退化为自赋值 (Ghidra 在循环回边常把 mov al,dl 表达为 extraout_DX).
+        known_by_reg: dict[str, str] = {}
+        known_anchor: dict[str, int] = {}
         for var, spans in occ_by_var.items():
             first_s = min(s for s, _ in spans)
             parent_part = _extraout_parent(var)
@@ -3984,8 +4044,32 @@ def bind_extraout_regs(functions: list[dict], export: dict,
                         {"slot": k, "reg": parent, "name": newname, "ctype": ctype})
                     expr = newname
             known_expr = expr
+            if known_expr is not None:
+                known_by_reg[parent] = known_expr
+                known_anchor[parent] = prev["start"] if prev else 0
+            preserved_expr: str | None = None
+            if known_expr is None and parent in known_by_reg:
+                anchor = known_anchor[parent]
+                limit = min(s for s, _ in spans)
+                ok = True
+                for bc in body_calls:
+                    if not (anchor <= bc["start"] < limit):
+                        continue
+                    if bc["name"].startswith("dos_int21_"):
+                        ok = False
+                        break
+                    toff = next((_export_call_target_off(c.get("target"), load_base)
+                                 for c in (f.get("calls") or [])
+                                 if _export_call_target_off(c.get("target"), load_base) is not None
+                                 and off2sym.get(_export_call_target_off(c.get("target"), load_base)) == bc["name"]),
+                                None)
+                    if toff is None or not fl.preserves(toff, parent):
+                        ok = False
+                        break
+                if ok:
+                    preserved_expr = known_by_reg[parent]
             for s, e in spans:
-                e_use = known_expr
+                e_use = known_expr or preserved_expr
                 if e_use is None:
                     # 推不出: `v = extraout_R;` / `v = extraout_R + k;` 视为自赋值
                     ls = body.rfind("\n", 0, s) + 1
@@ -4004,10 +4088,14 @@ def bind_extraout_regs(functions: list[dict], export: dict,
                         res["unknown"].append({"func": f["name"], "var": var,
                                                "call": prev["name"] if prev else None,
                                                "fallback": "0"})
+                elif known_expr is None and preserved_expr is not None:
+                    res["unknown"].append({"func": f["name"], "var": var,
+                                           "call": prev["name"] if prev else None,
+                                           "fallback": f"preserved_reg:{parent}:{e_use}"})
                 edits.append((s, e, e_use))
             fb.append({"var": var, "call": prev["name"] if prev else None,
                        "reg": parent, "value": list(val),
-                       "expr": known_expr if known_expr is not None else "self/0"})
+                       "expr": known_expr or preserved_expr or "self/0"})
         for s, e, expr in sorted(edits, reverse=True):
             body = body[:s] + expr + body[e:]
             res["bound"] += 1
@@ -5385,6 +5473,31 @@ def _code_seg_helper_lines(code_segments: dict[int, str] | None,
     return out
 
 
+def _strip_param_shadow_decls(body: str, params: str) -> str:
+    """G29/G65: 剔除函数体内与形参同名的局部声明行 (E1034 'already defined').
+
+    来源: Ghidra 伪代码自带, 或 promote_stack_args 把 in_stack 提升为形参后 body
+    里残留旧声明, 或 loose/unloose 往返. 只认真正的声明形态, 不误删 `return ...;`.
+    emit_c 与 emit_parts 共用, 防止分片/影子路径漏掉这一步.
+    """
+    param_names = []
+    for p in split_params(params):
+        p = p.strip()
+        m = re.search(r"([A-Za-z_]\w*)\s*(?:\[\s*\])?\s*$", p)
+        if m:
+            param_names.append(m.group(1))
+    if not param_names:
+        return body
+    decl_re = re.compile(
+        r"^(?!(?:return|goto|break|continue|else|if|while|for|switch|"
+        r"case|default|do|sizeof)\b)"
+        r"[A-Za-z_]\w*(?:\s+[A-Za-z_]\w*|\s*\*\s*)*(?:\s+|\*)("
+        + "|".join(re.escape(p) for p in param_names)
+        + r")\s*(?:\[\s*\])?\s*;\s*$")
+    return "\n".join(ln for ln in body.splitlines()
+                     if not decl_re.match(ln.strip()))
+
+
 def emit_c(functions: list[dict], order: list[str], smap: dict[str, str],
            stubbed: set[str], main_sym: str | None, strings: list[str] | None = None,
            globals_extra: list[str] | None = None,
@@ -5477,30 +5590,7 @@ def emit_c(functions: list[dict], order: list[str], smap: dict[str, str],
             out.append(f"{f['ret']} {f['name']}({'' if f.get('loose') else _clean_params(f['params'])}) {{ return 0; }}")
         else:
             out.append(f"{f['ret']} {f['name']}({'' if f.get('loose') else _clean_params(f['params'])})")
-            body = f["body"]
-            # G29/ARL: 形参名与函数体内同名局部声明冲突 → E1034 "Symbol already
-            # defined". 来源: Ghidra 伪代码自带, 或 promote_stack_args 把 in_stack
-            # 提升为形参后 body 里残留旧声明, 或 loose/unloose 往返. 通用修法:
-            # emit 时对**所有**函数, 先剔除 body 里与形参同名的声明行, 保留最外层
-            # (loose 用 params_as_locals, 非 loose 用函数签名) 的那份声明.
-            param_names = []
-            for p in split_params(f["params"]):
-                p = p.strip()
-                m = re.search(r"([A-Za-z_]\w*)\s*(?:\[\s*\])?\s*$", p)  # 末尾标识符=变量名
-                if m:
-                    param_names.append(m.group(1))
-            if param_names:
-                # G34: 类型位不能是 C 关键字 —— 否则 `return param_1;` 会被
-                # 当成 "return" 类型 + "param_1" 变量名的声明行删掉 (函数体
-                # 静默丢 return, 返回未定义值). 只认真正的声明形态.
-                decl_re = re.compile(
-                    r"^(?!(?:return|goto|break|continue|else|if|while|for|switch|"
-                    r"case|default|do|sizeof)\b)"
-                    r"[A-Za-z_]\w*(?:\s+[A-Za-z_]\w*|\s*\*\s*)*(?:\s+|\*)("
-                    + "|".join(re.escape(p) for p in param_names)
-                    + r")\s*(?:\[\s*\])?\s*;\s*$")
-                body = "\n".join(ln for ln in body.splitlines()
-                                 if not decl_re.match(ln.strip()))
+            body = _strip_param_shadow_decls(f["body"], f["params"])
             if f.get("loose"):
                 decls = params_as_locals(f["params"])
                 if decls:
@@ -5726,7 +5816,7 @@ def emit_parts(functions: list[dict], order: list[str], smap: dict[str, str],
                 out.append(f"{f['ret']} {f['name']}({'' if f.get('loose') else _clean_params(f['params'])}) {{ return 0; }}")
             else:
                 out.append(f"{f['ret']} {f['name']}({'' if f.get('loose') else _clean_params(f['params'])})")
-                body = f["body"]
+                body = _strip_param_shadow_decls(f["body"], f["params"])
                 if f.get("loose"):
                     decls = params_as_locals(f["params"])
                     if decls:
@@ -6308,7 +6398,8 @@ def rewrite_frame_int21(functions: list[dict]) -> dict:
 
 def apply_frame_layout(functions: list[dict],
                        frame_callees: set[str] | None = None,
-                       frame_bytes: int = 14) -> dict:
+                       frame_bytes: int = 14,
+                       extra_frames: dict[str, int] | None = None) -> dict:
     """G33: 把调用方传给寄存器帧助手的 ``&local_XX`` 改写为显式字节帧.
 
     原始机器码 (find FUN_1000_0ace 实测):
@@ -6328,10 +6419,13 @@ def apply_frame_layout(functions: list[dict],
     """
     stats: dict = {"rewritten": [], "skipped": []}
     callees = set(frame_callees or ())
-    if not callees:
+    extra = extra_frames or {}
+    # G66: 即使没有识别到寄存器帧助手, 只要存在被调函数写越界的连续帧需求,
+    # 仍须进入重写流程; 此时 callee_re 不能匹配空串.
+    if not callees and not extra:
         return stats
-    callee_re = re.compile(r"\b(" + "|".join(sorted(map(re.escape, callees), key=len, reverse=True))
-                           + r")\s*\(")
+    callee_re = (re.compile(r"\b(" + "|".join(sorted(map(re.escape, callees), key=len, reverse=True))
+                            + r")\s*\(") if callees else None)
     decl_re = re.compile(
         r"^(\s*)((?P<type>[A-Za-z_][A-Za-z0-9_ ]*?)\s*(?P<ptr>\*)?)\s*"
         r"(?P<name>local_[0-9a-fA-F]+)\s*(?P<arr>\[[^\]]*\])?\s*;\s*$")
@@ -6350,6 +6444,8 @@ def apply_frame_layout(functions: list[dict],
 
     def _call_first_args(body: str) -> list[str]:
         out: list[str] = []
+        if callee_re is None:
+            return out
         for m in callee_re.finditer(body):
             i, depth, quote = m.end(), 1, None
             while i < len(body) and depth:
@@ -6374,20 +6470,44 @@ def apply_frame_layout(functions: list[dict],
                 out.append(args[0])
         return out
 
+    # G66: 任意被调函数的指针形参若按 [k] 写入超出 Ghidra 标量局部组,
+    # 调用方也须用连续字节帧承载; 此时 &local_XX 可出现在任意实参位.
+    pat_any = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
     for f in functions:
         name = f.get("name") or ""
         if name in callees:
             continue
-        body = f.get("body") or ""
-        first_args = _call_first_args(body)
-        if not first_args:
-            continue
-        bases: list[str] = []
-        for arg in first_args:
-            m = re.search(r"&\s*(local_[0-9a-fA-F]+)\b", arg)
-            if m:
-                bases.append(m.group(1))
-        bases = sorted(set(bases))
+        if name in extra:
+            fb = extra[name]
+            body = f.get("body") or ""
+            bases: list[str] = []
+            for m in pat_any.finditer(body):
+                cn = m.group(1)
+                if cn in callees or cn in ("if", "while", "for", "switch", "sizeof", "return"):
+                    continue
+                j, depth = m.end(), 1
+                while j < len(body) and depth:
+                    if body[j] == "(":
+                        depth += 1
+                    elif body[j] == ")":
+                        depth -= 1
+                    j += 1
+                for arg in _split_top_args(body[m.end():j - 1]):
+                    bm = re.search(r"&\s*(local_[0-9a-fA-F]+)\b", arg)
+                    if bm:
+                        bases.append(bm.group(1))
+            bases = sorted(set(bases))
+        else:
+            if not callees:
+                continue
+            fb = frame_bytes
+            body = f.get("body") or ""
+            bases = []
+            for arg in _call_first_args(body):
+                bm = re.search(r"&\s*(local_[0-9a-fA-F]+)\b", arg)
+                if bm:
+                    bases.append(bm.group(1))
+            bases = sorted(set(bases))
         if not bases:
             continue
         if len(bases) > 1:
@@ -6432,13 +6552,13 @@ def apply_frame_layout(functions: list[dict],
                 continue
             p = off_base - int(vm.group(1), 16)
             if d["size"] is None:
-                if 0 <= p < frame_bytes:
+                if 0 <= p < fb:
                     bad_why = f"unknown_size_in_frame:{vname}"
                     break
                 continue
-            if p + d["size"] <= 0 or p >= frame_bytes:
+            if p + d["size"] <= 0 or p >= fb:
                 continue                      # 帧外的相邻局部, 保持原样
-            if p < 0 or p + d["size"] > frame_bytes:
+            if p < 0 or p + d["size"] > fb:
                 bad_why = f"frame_boundary_overlap:{vname}"
                 break
             for q in range(p, p + d["size"]):
@@ -6458,7 +6578,7 @@ def apply_frame_layout(functions: list[dict],
         arr_name = "frame"
         while re.search(r"\b" + arr_name + r"\b", body):
             arr_name += "_0"
-        nbytes = max([frame_bytes] + [v["pos"] + v["size"] for v in mapping.values()])
+        nbytes = max([fb] + [v["pos"] + v["size"] for v in mapping.values()])
         first_line = min(decls[v]["line"] for v in mapping)
         new_lines: list[str | None] = list(lines)
         for vname in mapping:
@@ -6486,6 +6606,79 @@ def apply_frame_layout(functions: list[dict],
             "fields": {k: v["pos"] for k, v in sorted(mapping.items(),
                                                        key=lambda kv: kv[1]["pos"])}})
     return stats
+
+
+def expand_local_frame_buffers(functions: list[dict]) -> dict[str, int]:
+    """G66: 被调函数按指针形参写入超出调用方标量局部组时, 改为连续字节帧.
+
+    Ghidra 常把栈帧拆成一组独立标量 `local_1c/local_1a/.../local_a`, 调用方只把
+    `&local_1c` 传给助手; 但助手若按 `param_k[9]` 写入, 需要的连续空间 (20 字节)
+    可能超过 Watcom 给这组标量实际分配的栈空间, 直接覆写栈上的远返回地址 ->
+    跳进 PAD/CRT 零区重启程序. 纯结构证据: 从被调函数对指针形参的下标写求所需
+    字节数, 从调用方 `&local_XX` 实参 + 同名局部后缀求跨度, 返回需要重写的
+    {调用方名: 帧字节数}, 由 apply_frame_layout 统一改写成连续数组.
+    """
+    by_name = {f.get("name"): f for f in functions}
+    pidx: dict[str, dict[str, int]] = {}
+    for f in functions:
+        d = {}
+        for i, p in enumerate(split_params(f.get("params", ""))):
+            m = re.search(r"\b(param_\d+)\b", p)
+            if m:
+                d[m.group(1)] = i
+        pidx[f.get("name") or ""] = d
+    max_write: dict[str, dict[int, int]] = {}
+    for f in functions:
+        body = f.get("body") or ""
+        for pname, k in pidx.get(f.get("name") or "", {}).items():
+            need = 0
+            for m in re.finditer(r"\b" + re.escape(pname)
+                                 + r"\s*\[\s*(\d+)\s*\]\s*=(?!=)", body):
+                need = max(need, (int(m.group(1)) + 1) * 2)
+            if re.search(r"\*\s*" + re.escape(pname) + r"\s*=(?!=)", body):
+                need = max(need, 2)
+            if need >= 8:
+                max_write.setdefault(f.get("name") or "", {})[k] = need
+    if not max_write:
+        return {}
+    out: dict[str, int] = {}
+    decl_re = re.compile(r"^\s*[A-Za-z_][A-Za-z0-9_ ]*?\s+(local_[0-9a-fA-F]+)\s*;\s*$")
+    pat = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+    for f in functions:
+        body = f.get("body") or ""
+        offs = {}
+        for ln in body.splitlines():
+            m = decl_re.match(ln)
+            if m:
+                offs[m.group(1)] = int(m.group(1)[6:], 16)
+        if len(offs) < 2:
+            continue
+        span = max(offs.values()) - min(offs.values()) + 2
+        for m in pat.finditer(body):
+            cn = m.group(1)
+            if cn not in max_write or (by_name.get(cn) or {}).get("loose"):
+                continue
+            j, depth = m.end(), 1
+            while j < len(body) and depth:
+                if body[j] == "(":
+                    depth += 1
+                elif body[j] == ")":
+                    depth -= 1
+                j += 1
+            args = _split_top_args(body[m.end():j - 1])
+            for k, arg in enumerate(args):
+                need = max_write[cn].get(k, 0)
+                if not need or k >= len(pidx.get(cn, {})):
+                    continue
+                bm = re.search(r"&\s*(local_[0-9a-fA-F]+)\b", arg)
+                if not bm or bm.group(1) not in offs:
+                    continue
+                # 帧基址是该组里后缀最大的局部 (最低栈地址)
+                if offs[bm.group(1)] != max(offs.values()):
+                    continue
+                want = max(need, span)
+                out[f.get("name") or ""] = max(out.get(f.get("name") or "", 0), want)
+    return out
 
 
 def real_int21_decls(svc: dict) -> str:
@@ -6983,9 +7176,14 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
            if (real_int21 and shadow_mem) else None)
     int21_rewrite = rewrite_real_int21(functions, svc) if svc else None
     frame_rewrite = rewrite_frame_int21(functions) if svc else None
-    frame_layout = (apply_frame_layout(functions,
-                                       {w["function"] for w in frame_rewrite.get("wrapped") or []})
-                    if (frame_rewrite and hints.get("frame_layout", True)) else None)
+    frame_callees = ({w["function"] for w in frame_rewrite.get("wrapped") or []}
+                     if frame_rewrite else set())
+    # G66: 栈帧局部组传给按指针下标深写的被调时, 扩成连续字节帧, 防覆写远返回地址
+    extra_frames = expand_local_frame_buffers(functions)
+    frame_layout = (apply_frame_layout(functions, frame_callees,
+                                       extra_frames=extra_frames)
+                    if (frame_callees or extra_frames) and hints.get("frame_layout", True)
+                    else None)
     # P13/G34: extraout_* 寄存器输出恢复 (机器码数据流; 纯机器证据, 不针对样本).
     # 必须在 trim_extra_args 之前: 漏标的寄存器形参被提升后, 调用点原有多余实参
     # 才能按新原型保留下来.

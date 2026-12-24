@@ -28,12 +28,12 @@
 |---|---|
 | 仓库 | `/d/Users/Hezb/WorkBuddy/spaces/2026_12_12_09-17-08/dos-decompiler-platform`（Python 里用 `D:/tmp/...`，别用 `/d/tmp`） |
 | 分支 | `feat/p13-semantic-recovery` |
-| 最新提交 | `7f09c58` @ G55/G56/G59（本地未推；G60/G61 工作树待提交） |
-| 工作区 | G60/G61 改动（`tools/p9_generate.py`、`tests/test_p13_g55_g56_recovery.py`、文档）；另手工补全 `D:/tmp/g55_ghidra/ghidra_export.json` 的 `compiler_fingerprint` |
+| 最新提交 | `8fa2751` @ G64（本地未推；G65–G68 工作树待提交） |
+| 工作区 | G65–G68 改动（`tools/p9_generate.py`、4 个新单测文件、文档）；另手工补全 `D:/tmp/g55_ghidra/ghidra_export.json` 的 `compiler_fingerprint` |
 | main | `a802ff1`（未动，禁止合并） |
-| 全量测试 | 282 passed + 11 subtests（G55/G56/G59 +5，G60/G61 +3） |
-| 当前状态 | parity 仍 `behavior_diverged`：G60 收紧机器证据窗口边界、禁止复制单一站点凑数、按 caller 局部替换事件；G61 撤掉「静态无引用跳过 caller」，修回 `f_3264 → f_317f` 被 G59 抹掉的 4 个栈参（`f_317f` 不再空桩）。21 片 `-mm` 编译/链接通过，stub=89，`mixed_promoted=230`，`calls=662`，`func0x_sites=7`。INT21 ORIG `[4A12,3000,4A12,6300,4A7B,4A12,3800]` vs RECON `[4A12,3000,4A12,2524,3523,2523,4A8F,3000]`，**前 3 条一致，第 3 条 DX=0xCD70 完全一致** |
-| 当前阻塞 | 第 4 条系统服务分叉（orig `6300` vs recon `2524`）。G61 状态取证把唯一根因链收敛到**启动首次 INT21 `4A` 的 BX 块大小差 0xAF4 节**：第 1 条 orig `BX=0x2D40(11584)` vs recon `0x2254(8788)`，该 0xAF4 一路传播到第 3 条 INT21 的 BX/CX/DX、DS/SS/ES 及 `g_770f`/`g_7713`（orig 0x2A7B vs recon 0x1F8F）；同期 `g_76ec/g_76ee/g_76f6/g_770d/g_7711/g_771c/771e/7720` 全一致。下一步查 `entry` 首条 4A 的 BX 计算依据（Watcom CRT 映像大小/堆布局），不要回退到追 `g_7720` 或再加保守桩 |
+| 全量测试 | 299 passed + 11 subtests（G65 +2，G66 +3，G66/G67 +2，G67 +2） |
+| 当前状态 | parity 仍 `behavior_diverged`，但**前 4 条 INT21 首次对齐**。G65 恢复 push 前缀入口 `f_8850`；G66 修 E1034/E1029，stub 84→66，并定位栈帧越界；G67 连续局部帧扩展 + 循环 extraout 保留恢复；G68 重建 21 片 `-mm` 编译/链接通过，stub=66，`dgroup_align` 对齐 `2259:0000`，`frame_layout.rewritten=['f_29c4_0000']`。INT21 ORIG `[4A12,3000,4A12,6300,4A7B,...]` vs RECON `[4A12,3000,4A12,6300,483D,...]`；#4 `6300` 的 BX=31036/DX=0 与原版一致（CX 32 vs 31046） |
+| 当前阻塞 | 第 5 条系统服务分叉（orig `4A7B` vs recon `483D`），且第 4 条 `6300` 的 CX 仍有差异。已定位：orig 在 `FUN_29c4_72f9 → FUN_29c4_4211` 后返回非 0 继续初始化链，recon `f_72f9 → f_4211` 返回 0 → `f_20e0 → f_5f49 → 483D`。下一步沿 `f_4211/f_38f6/thunk_FUN_29c4_86f4` 查返回值差异，不硬编码样本；勿回退 G62/G64/G67 的通用规则 |
 
 最近提交链：`fb4479e` → `3e5f7c3` → `d9ae705` → `da51596` → `0fd9694` → `4f41bb6` → `4611dc8`。
 
@@ -109,12 +109,13 @@
 
 ## 6. 下一步（优先级队列，供新 session 直接开工）
 
-> 状态更新（2026-12-24，G64）：影子 DGROUP 段布局对齐到原版 `2259:0000`，前 3 条 INT21 的 AX/BX/CX/DX 逐字节一致；第 4 条 orig `6300` vs recon `4A7B`（原版第 5 条）。最新 gap 见下面第 0 项。
+> 状态更新（2026-12-24，G68）：前 4 条 INT21 首次对齐 `[4A12,3000,4A12,6300]`（#4 BX/DX 一致，CX 32 vs 31046）；第 5 条 orig `4A7B` vs recon `483D`，已定位 `f_72f9 → f_4211` 返回值差异。最新 gap 见下面第 0 项。
+> 状态更新（2026-12-24，G64）：影子 DGROUP 段布局对齐到原版 `2259:0000`，前 3 条 INT21 的 AX/BX/CX/DX 逐字节一致；第 4 条 orig `6300` vs recon `4A7B`（原版第 5 条）。
 > 状态更新（2026-12-24，G62/G63）：`f_0000`/`f_0006`/`f_00a1`/`f_29c4_0000`/`f_1000_0000` 均不再是桩，stub=84，前 3 条 INT21 继续对齐；第 4 条 orig `6300` vs recon `4AF6`。
 > 状态更新（2026-12-23，G55/G56/G59）：启动主函数 `f_1000_0000` 与 `f_29c4_0000` 已分离且均不再是桩，7 处 `func_0x` 丢失寄存器实参、209 处混合栈参已按机器码证据恢复；编译/链接通过，stub=66，不再跑飞。
 > 状态更新（2026-12-21）：第 1 项（entry DS=PSP）与第 2 项（far 回调指针）已由 G48 修复并验证——recon 首对 INT21 现为 `4A12,3000`（与原版一致），36382 条跳 `0000:2B60` 已消失。G49 修好混合栈参数，错误的 `4800` 分支消失。G50 修好前缀 CALL + 栈变量指针类型，桩数 87→82，f_f39e/f_42f0 恢复。
 
-0. **G64 之后的卡点（最新，第 4 条 INT21 `6300` 缺失）**：G64 用 `link_shadow_aligned_dgroup` 把影子 DGROUP 段对齐到原版 `2259:0000`（原版 `shadow_lay["dseg_off"]>>4`，不硬编码），首次 `4A` 的 BX 从 8891 变为 11584，前 3 条 INT21 `4A12,3000,4A12` 的 AX/BX/CX/DX 全部逐字节一致（#3 BX=12096/CX=10875/DX=52592）。第 4 条 orig `6300` @`0x22498` vs recon `4A7B`（恰是 orig 第 5 条，即 recon 少走了 orig 第 3→4 条之间的一段逻辑）。下一步沿 orig `0x22500 → 0x22498` 的函数路径与 recon 对应分支追 `6300` 调用为何被跳过/替换，不继续调内存分配参数、不硬编码样本。G59/G62/G64 回归教训见 `docs/VERSION_RUNLOG.md` 对应条目：不要「静态无引用跳过 caller」；`_caller_bounds` 返回窗口长度而非结束偏移，窗口不得被 `unaff_BP` 碎片截断，也不能漏掉短碎片 `jmp` 到非入口共享尾部的调用；影子 DGROUP 段布局必须对齐原版 MZ 段偏移（wlink 段序可能随填充段变化，需按 map 实测斜率迭代收敛）。
+0. **G68 之后的卡点（最新，第 5 条 INT21 `4A7B` vs `483D`）**：G65–G68 已让第 4 条 `6300` 首次对齐（BX=31036/DX=0 一致，CX 32 vs orig 31046）。第 5 条 orig `4A7B` @`FUN_29c4_60e0` vs recon `483D` @`f_5f49`：recon 在 `f_72f9 → f_4211` 得到 0 而走 `if (iVar1 == 0) f_20e0()` 分支，`f_20e0 → f_5f49 → 483D`；原版 `FUN_29c4_72f9 → FUN_29c4_4211` 返回非 0 继续初始化链（`72f9 → 4211 → 4225 → 42f0`、最终 `21eb → 60b7 → 60e0 → 4A7B`）。下一步沿 `f_4211/f_38f6/thunk_FUN_29c4_86f4` 查返回值差异及 `f_72f9` 的实参传法（Ghidra `func_0x0003de51(0x29c4,param_3)`），不硬编码样本。G59/G62/G64/G67 回归教训见 `docs/VERSION_RUNLOG.md`：不要「静态无引用跳过 caller」；`_caller_bounds` 返回窗口长度；影子 DGROUP 段布局必须对齐原版 MZ 段偏移；被调按指针下标深写时调用方局部须改连续字节帧；循环内 `extraout_*` 回退要先查 `ImageFlow.preserves` 证据。
 1. **entry 寄存器语义**（G48 已修，保留记录）：G47 A/B 首对 INT21 为 `4AA8` vs 原版 `4A12`——原版入口 DS=PSP；修法：启动桩以 DS=PSP/ES=PSP 调 entry_，绑定 `unaff_DS`。G48 后 recon 首对已 `4A12,3000`。
 2. **DGROUP far 回调指针重定位**（G48 已修，保留记录）：Watcom 退出记录 far 指针被 Ghidra 当 2 字节 int，seg=0 → 跳 `0000:2B60`。G48 按 4 字节 far 指针恢复并 `CALL_FAR_PTR` 调用后已消除。
 2. **DGROUP far 回调指针重定位**：Watcom 退出记录（DGROUP:0x7946 起 6B：flag/prio/offset/seg）是 far 指针；Ghidra 生成 `(*(code *)*param_1)(0x29c4)` 把 16 位 int 转 far `code *`，seg=0 → 36382 条跳 `0000:2B60` 执行全 0。需按 4 字节 far 指针恢复，并把记录里的 offset/seg 重定位到 recon 对应分片符号（扩 `code_table_relocations`）。
