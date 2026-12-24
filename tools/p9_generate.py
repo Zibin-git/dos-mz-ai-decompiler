@@ -6498,7 +6498,8 @@ def real_int21_decls(svc: dict) -> str:
 def emit_shadow_asm(lay: dict, svc: dict | None = None,
                     call_relocs: bool = False,
                     large_code: bool = False,
-                    runtime_segs: bool = False) -> str:
+                    runtime_segs: bool = False,
+                    pad_code_bytes: int = 0) -> str:
     """生成无 CRT 的启动桩汇编 (wasm): 布置 SHADOW 段 + 自建栈 + 调 entry_.
 
     svc 非 None 时追加 INT 21h thunk: 每个 AH 一个近过程, `mov ah,NN; int 21h; ret`.
@@ -6519,8 +6520,16 @@ def emit_shadow_asm(lay: dict, svc: dict | None = None,
     # 实测 (para + BEGDATA + 首对象) SHADOW 落在 DGROUP:0000.
     shadow_align = "para" if large_code else "word"
     shadow_class = "BEGDATA" if large_code else "DATA"
-    lines = ["DGROUP group SHADOW",
-             f"SHADOW segment {shadow_align} public '{shadow_class}'"]
+    lines = []
+    if pad_code_bytes > 0:
+        # G64: 把影子 DGROUP 段起点对齐回原版 MZ 映像的段偏移 (见
+        # link_shadow_aligned_dgroup). 填充段放在所有段之前, 只占真实代码/数据
+        # 空间, 不改写任何 INT21 实参或样本常量.
+        lines += ["PAD_DGROUP segment para public 'CODE'",
+                  f"    db {pad_code_bytes} dup (0)",
+                  "PAD_DGROUP ends"]
+    lines += ["DGROUP group SHADOW",
+              f"SHADOW segment {shadow_align} public '{shadow_class}'"]
     for i in range(0, len(init), 16):
         chunk = init[i:i + 16]
         lines.append("    db " + ",".join(f"0{b:02X}h" for b in chunk))
@@ -6793,6 +6802,83 @@ def parse_shadow_map(map_path: str | Path) -> dict:
         info["shadow_off"] = int(m.group(2), 16)
         info["shadow_size"] = int(m.group(3), 16)
     return info
+
+
+def dgroup_pad_bytes(cur_para: int | None, target_para: int) -> int:
+    """G64: 把影子 DGROUP 段起点推到原版段偏移所需的纯代码填充字节数.
+
+    只前移、不回缩 (压缩已生成的 C 代码不在本规则范围内); 目标已满足时返回 0.
+    """
+    if cur_para is None or target_para <= 0 or cur_para >= target_para:
+        return 0
+    return max(0, (target_para - cur_para) * 16)
+
+
+def link_shadow_aligned_dgroup(work: Path, lay: dict, svc: dict | None,
+                               objs: list[str], target_para: int,
+                               call_relocs: bool = False,
+                               large_code: bool = True,
+                               runtime_segs: bool = True,
+                               library: str = "clibm", model: str = "-mm",
+                               cflags: list[str] | None = None) -> dict:
+    """G64: 链接影子 exe, 并把 DGROUP 段对齐到原版 MZ 映像的段偏移.
+
+    原版 Watcom CRT 启动代码用重定位后的 DGROUP 段值 (如 `mov cx,0x2a7b;
+    mov es,cx`) 计算首次 INT21 4A 的请求块大小 `BX = (0xad70>>4) + ES - PSP`;
+    这里 ES-PSP 实际就是原版映像的代码段大小 (DGROUP 相对加载基址的段偏移).
+    自编译的 recon 代码更紧凑, 若链接器把 DGROUP 放在更低的段, 运行时
+    `dgroup_seg` 变小, 启动 4A 的 BX 变小 → 后续堆段/分配序列全部分叉.
+
+    修复是通用布局对齐: 从 Ghidra memory_blocks 还原的 `dseg_off >> 4` 取目标
+    段偏移, 读 wlink map 的实际 SHADOW 段地址, 不足时在前置 CODE 填充段补差
+    (只重新汇编启动桩 + 重链接, 不重写任何样本常量/INT21 实参), 最多迭代 2 次.
+    """
+    def _link(pad: int):
+        asm = emit_shadow_asm(lay, svc, call_relocs=call_relocs,
+                              large_code=large_code, runtime_segs=runtime_segs,
+                              pad_code_bytes=pad)
+        ar = assemble_shadow(work, asm)
+        if not ar["ok"]:
+            return ar, None, {}
+        li = link_shadow_objs(ar["obj"], objs, work / "new.exe", work,
+                              cflags=cflags, library=library, model=model)
+        mp = parse_shadow_map(li["map"]) if li.get("map") else {}
+        return ar, li, mp
+
+    ar, li, mp = _link(0)
+    cur = mp.get("shadow_para")
+    stats = {"target_para": target_para, "before_para": cur,
+             "pad_bytes": 0, "after_para": cur,
+             "aligned": bool(cur == target_para)}
+    if li and li.get("ok") and cur is not None and cur != target_para:
+        # wlink 对 BEGDATA/CODE 的排序会随前置填充段变化 (SHADOW 可能从
+        # DGROUP 最前移到所有 CODE 段之后), 因此用 map 实测斜率迭代收敛,
+        # 而非假设 DGROUP 线性后移 pad 字节.
+        pad_paras = max(0, target_para - cur)
+        prev = (0, cur)
+        for _ in range(4):
+            pad = pad_paras * 16
+            ar2, li2, mp2 = _link(pad)
+            after = mp2.get("shadow_para")
+            if not (ar2["ok"] and li2 and li2.get("ok")) or after is None:
+                break
+            ar, li, mp = ar2, li2, mp2
+            stats["pad_bytes"] = pad
+            stats["after_para"] = after
+            if after == target_para:
+                stats["aligned"] = True
+                break
+            dpad, dpara = pad_paras - prev[0], after - prev[1]
+            if dpad == 0 or dpara <= 0:
+                break
+            slope = dpara / dpad
+            nxt = max(0, round(pad_paras + (target_para - after) / slope))
+            if nxt == pad_paras:
+                break
+            prev = (pad_paras, after)
+            pad_paras = nxt
+    return {"asm": ar, "link": li, "map": mp, "align": stats,
+            "ok": bool(ar["ok"] and li and li.get("ok"))}
 
 
 def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
@@ -7150,26 +7236,26 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
             if all_errs == 0 and objs:
                 if shadow_mem:
                     # G47: far 代码段 + shadow 启动桩 (far call entry_) + 无 CRT 链接
+                    # G64: 按原版 DGROUP 段偏移对齐影子段布局, 保证启动 4A 的 BX 一致
                     lay = dict(shadow_lay)
                     init_bytes = lay.pop("init_bytes")
-                    asm_res = assemble_shadow(work, emit_shadow_asm(
-                        {**lay, "init_bytes": init_bytes}, svc,
+                    aligned = link_shadow_aligned_dgroup(
+                        work, {**lay, "init_bytes": init_bytes}, svc, objs,
+                        target_para=(int(shadow_lay["dseg_off"]) >> 4) & 0xFFFF,
                         call_relocs=bool(code_relocs), large_code=True,
-                        runtime_segs=True))
-                    link_info = None
-                    if asm_res["ok"]:
-                        link_info = link_shadow_objs(asm_res["obj"], objs,
-                                                     work / "new.exe", work,
-                                                     cflags=["-s"],
-                                                     library="clibm", model="-mm")
+                        runtime_segs=True, library="clibm", model="-mm",
+                        cflags=["-s"])
+                    asm_res = aligned["asm"]
+                    link_info = aligned["link"]
                     shadow_build = {
                         "asm_ok": asm_res["ok"], "asm_tail": asm_res["tail"][-300:],
                         "link": link_info,
-                        "ok": bool(link_info and link_info.get("ok")),
+                        "ok": aligned["ok"],
                         "far_code": True,
+                        "dgroup_align": aligned["align"],
                     }
-                    if link_info and link_info.get("map"):
-                        shadow_build["map"] = parse_shadow_map(link_info["map"])
+                    if aligned["map"]:
+                        shadow_build["map"] = aligned["map"]
                     if shadow_build["ok"]:
                         break
                     # 链接失败不是函数级错误 (无 bad_functions), 再桩化无意义
@@ -7362,6 +7448,8 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
             sl.update({"asm_ok": shadow_build.get("asm_ok"),
                        "map": shadow_build.get("map") or {},
                        "link_ok": shadow_build.get("ok")})
+            if shadow_build.get("dgroup_align"):
+                sl["dgroup_align"] = shadow_build["dgroup_align"]
             if shadow_build.get("far_code"):
                 sl["far_code"] = True
             if not shadow_build.get("ok"):
