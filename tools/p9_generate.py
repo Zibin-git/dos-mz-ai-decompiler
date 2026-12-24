@@ -2310,27 +2310,84 @@ def promote_mixed_stack_args(functions: list[dict], export: dict,
         entry_flats.append(flat)
     sorted_entries = sorted(set(entry_flats))
 
-    def _caller_bounds(entry_flat: int, size: int) -> tuple[int, int]:
-        """G60: 调用者机器证据窗口只取 Ghidra 已知函数体范围.
+    # G62: Ghidra 偶尔会在同一个真实函数体内切出一个「重叠入口碎片」
+    # (如入口函数 FUN_1000_0000 size=6, 紧接着 FUN_1000_0006 从 0x10006 起
+    # 继续同一段代码). 碎片函数的伪代码依赖未定义的 unaff_BP (Ghidra 无法从
+    # 自己入口建立栈帧), 它不是真实函数边界; 计算机器证据窗口时若紧邻入口
+    # 正是这种碎片, 必须把窗口延续到下一个真正的函数入口, 否则入口函数的
+    # 调用点 (如 lcall 0x1004a) 会被 6 字节截断, 被调函数的栈参证据随之
+    # 失联并被 in_stack 守卫误桩化.
+    frag_entries: set[int] = set()
+    for _ef in export.get("functions", []):
+        if "unaff_BP" in (_ef.get("pseudocode") or ""):
+            try:
+                frag_entries.add(int(str(_ef["entry"]), 16))
+            except (ValueError, TypeError):
+                pass
 
-        G59 把窗口无条件扩到 0x400 并以邻近入口作锚点线性回退, 会把相邻短
-        函数的 CALL/压栈事件串进当前调用者 (实测 6 字节的 FUN_1000_0000
-        收下了 FUN_1000_0006 在 0x1004a 的调用), 进而生成错位的实参.
-        size 异常小 (重叠入口/碎片) 时最多看 0x20 且截断到下一已知函数入口,
-        绝不跨进后一个函数.
+    def _has_flow_terminator(start_flat: int, end_flat: int) -> bool:
+        """窗口内是否遇到 ret*/jmp 等终止指令 (未遇到说明代码继续顺序落入下段)."""
+        if end_flat <= start_flat:
+            return False
+        off = start_flat - load_base
+        end = min(end_flat, load_base + len(img)) - load_base
+        if off < 0 or end <= off:
+            return False
+        try:
+            for ins in md.disasm(img[off:end], start_flat):
+                mn = ins.mnemonic.lower()
+                if mn.startswith("ret") or mn == "jmp":
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _caller_bounds(entry_flat: int, size: int) -> tuple[int, int]:
+        """G60/G62: 调用者机器证据窗口只取 Ghidra 已知函数体范围.
+
+        G59 把窗口无条件扩到 0x400 会串入相邻函数的 CALL/压栈事件; G60 改为
+        按 Ghidra size 截断并取下一入口作上限. G62 修正 G60 的过度截断:
+        当紧邻入口是依赖 unaff_BP 的重叠碎片时, 它不构成真实函数边界,
+        窗口应延续到下一个真正的函数入口 (仍受 0x100 上限约束).
+        G62 还修正了第二个返回值语义: 必须是**窗口长度**(hi - 入口), 不能
+        是相对 load_base 的结束偏移 — 后者让所有非入口函数的窗口膨胀到
+        数万字节 (实测 f_1000_5f39 11 字节函数因此扫进 0x18152 的别家 CALL).
+        另外若窗口刚好被下一入口截断且窗口内没有 ret/jmp, 说明当前入口只是
+        顺序落入下一入口前的前缀碎片 (如 3 字节的 `mov ax,imm`), 窗口继续
+        延伸到再下一个真实入口 (仍受 0x100 上限).
         """
         off = entry_flat - load_base
         if off < 0 or off >= len(img):
             return 0, 0
         import bisect as _bisect
         i = _bisect.bisect_right(sorted_entries, entry_flat)
-        nxt = sorted_entries[i] if i < len(sorted_entries) else load_base + len(img)
+        raw_nxt = sorted_entries[i] if i < len(sorted_entries) else None
+        nxt = load_base + len(img)
+        for j in range(i, len(sorted_entries)):
+            if sorted_entries[j] not in frag_entries:
+                nxt = sorted_entries[j]
+                break
         span = size if 0 < size <= 0x1000 else 0
         if span < 0x20:
-            hi = min(entry_flat + 0x20, nxt)
+            if raw_nxt is not None and raw_nxt in frag_entries \
+                    and raw_nxt <= entry_flat + 0x20:
+                hi = min(nxt, entry_flat + 0x100)
+            else:
+                hi = min(entry_flat + 0x20, nxt)
         else:
-            hi = entry_flat + span
-        return off, max(0, min(hi, load_base + len(img)) - load_base)
+            hi = min(entry_flat + span, nxt)
+        hi = min(hi, load_base + len(img))
+        if raw_nxt is not None and hi >= raw_nxt \
+                and not _has_flow_terminator(entry_flat, hi):
+            k = _bisect.bisect_right(sorted_entries, raw_nxt)
+            nxt2 = load_base + len(img)
+            while k < len(sorted_entries):
+                if sorted_entries[k] not in frag_entries:
+                    nxt2 = sorted_entries[k]
+                    break
+                k += 1
+            hi = min(nxt2, entry_flat + 0x100, load_base + len(img))
+        return off, max(0, hi - entry_flat)
 
     def _ret_info(entry_flat: int, size: int) -> tuple[int, int]:
         """返回 (返回地址字节数, ret imm16 带出的栈参数字节数)."""
@@ -2615,6 +2672,49 @@ def promote_mixed_stack_args(functions: list[dict], export: dict,
         insns = list(md.disasm(img[off:off + win], entry_flat))
         if not insns:
             return None
+        # G62: 只按 size 截断会漏掉「短碎片 + 共享尾部」的真实调用点 (edit 的
+        # f_1000_5f39 11 字节: push bx/cx; mov [7b76],1202; jmp 0x15ef1, 尾部
+        # 3 个 lcall 落在前一个 Ghidra 函数区间内). 这里只沿**显式跳转目标**
+        # 补充解码, 不线性盲扫: 目标必须是已知函数入口以外的地址且距入口
+        # <=0x400 (共享尾/分支块), 每块以 ret/jmp 或下一入口为界. 这样既不
+        # 串入邻函数, 又能恢复碎片真实控制流里的调用证据.
+        addr2idx = {ins.address: i for i, ins in enumerate(insns)}
+        known_entries = set(sorted_entries)
+
+        def _add_cfg_block(start_flat: int):
+            if start_flat in addr2idx or start_flat in known_entries:
+                return
+            toff = start_flat - load_base
+            if toff < 0 or toff >= len(img):
+                return
+            import bisect as _b2
+            k = _b2.bisect_right(sorted_entries, start_flat)
+            nxt_e = sorted_entries[k] if k < len(sorted_entries) else load_base + len(img)
+            end = min(nxt_e, load_base + len(img), start_flat + 0x100)
+            for ins2 in md.disasm(img[toff:end - load_base], start_flat):
+                if ins2.address in addr2idx:
+                    break
+                addr2idx[ins2.address] = len(insns)
+                insns.append(ins2)
+                mn2 = ins2.mnemonic.lower()
+                if mn2.startswith("ret") or (mn2 == "jmp" and ins2.operands
+                        and ins2.operands[0].type == X86_OP_IMM):
+                    break
+                if ins2.address + ins2.size >= end:
+                    break
+
+        _scan_i = 0
+        while _scan_i < len(insns):
+            _ins = insns[_scan_i]
+            _scan_i += 1
+            _mn = _ins.mnemonic.lower()
+            if _mn.startswith("j") and _ins.operands \
+                    and _ins.operands[0].type == X86_OP_IMM:
+                _t = _ins.operands[0].imm & 0xFFFFFFFF
+                if _t not in addr2idx and _t not in known_entries \
+                        and abs(_t - entry_flat) <= 0x400 \
+                        and load_base <= _t < load_base + len(img):
+                    _add_cfg_block(_t)
         frame = _frame_bias(insns)
         self_plan = cands.get(f["name"])
         bp_map = _build_bp_map(f, frame, self_plan, body)
@@ -2687,7 +2787,6 @@ def promote_mixed_stack_args(functions: list[dict], export: dict,
 
         states: dict[int, tuple] = {entry_flat: (dict(entry_regs), ())}
         work = [entry_flat]
-        addr2idx = {ins.address: i for i, ins in enumerate(insns)}
         events: list[dict] = []
         ev_index: dict[tuple, dict] = {}
         steps = 0
@@ -2702,7 +2801,9 @@ def promote_mixed_stack_args(functions: list[dict], export: dict,
             ins = insns[idx]
             mn = ins.mnemonic.lower()
             ops = ins.operands
-            nxt = insns[idx + 1].address if idx + 1 < len(insns) else None
+            nxt = ins.address + ins.size
+            if nxt not in addr2idx:
+                nxt = None
             # 状态传播辅助
             def prop(target, nregs, npush):
                 if target is None or target not in addr2idx:
@@ -3327,6 +3428,7 @@ def promote_mixed_stack_args(functions: list[dict], export: dict,
             if mem is None:
                 ok = False
                 res["unresolved"].append({"func": cname, "site": hex(ev["site"]),
+                                          "caller": ev.get("caller"),
                                           "why": "stack unknown"})
                 break
             args = []
@@ -3338,6 +3440,7 @@ def promote_mixed_stack_args(functions: list[dict], export: dict,
                     ok = False
                     res["unresolved"].append({
                         "func": cname, "site": hex(ev["site"]),
+                        "caller": ev.get("caller"),
                         "param": p["name"], "offset": p["offset"],
                         "why": "machine value unresolved"})
                     break
@@ -3348,6 +3451,52 @@ def promote_mixed_stack_args(functions: list[dict], export: dict,
         if not ok:
             continue
         accepted[cname] = {"plan": plan, "events": rendered_by_event}
+
+    # G62: 实参表达式里引用调用者自身的 in_stack_* 占位名时, 只有当该调用者
+    # 自身也获得提升 (它的 in_stack_* 升级为形参) 或已有声明才是合法 C 标识符.
+    # 否则 (例如调用者因证据缺失被跳过提升) 注入的实参会变成未声明符号 E1011;
+    # 如果找不到可声明的调用者上下文, 保守放弃该被调函数本次提升 (留待
+    # fill/pad 阶段按原签名补 0), 绝不生成引用了未声明变量的代码.
+    def _declared_idents(fname: str, amap: dict) -> set[str]:
+        fobj = by_name.get(fname) or {}
+        ids: set[str] = set()
+        for pp in split_params(fobj.get("params", "")):
+            _t, _nm = _decl_type_name(pp)
+            if _nm:
+                ids.add(_nm)
+        for _ln in (fobj.get("body") or "").splitlines():
+            _di = _decl_line_info(_ln)
+            if _di:
+                ids.add(_di[1])
+        if fname in amap:
+            for _p in amap[fname]["plan"]["params"]:
+                ids.add(_p["name"])
+        return ids
+
+    _changed = True
+    while _changed:
+        _changed = False
+        for _cn in list(accepted):
+            _bad_ev = None
+            for _ev, _args in accepted[_cn]["events"]:
+                _ids = _declared_idents(_ev.get("caller"), accepted)
+                for _a in _args:
+                    for _idn in re.findall(r"\bin_stack_[0-9a-fA-F]+\b", _a):
+                        if _idn not in _ids:
+                            _bad_ev = (_ev, _idn)
+                            break
+                    if _bad_ev:
+                        break
+                if _bad_ev:
+                    break
+            if _bad_ev:
+                _ev, _idn = _bad_ev
+                res["unresolved"].append({
+                    "func": _cn, "site": hex(_ev["site"]),
+                    "caller": _ev.get("caller"), "why": "arg refs undeclared in_stack",
+                    "symbol": _idn})
+                del accepted[_cn]
+                _changed = True
 
     if not accepted:
         return res
@@ -3378,12 +3527,16 @@ def promote_mixed_stack_args(functions: list[dict], export: dict,
             body = body[:pos] + text + body[pos:]
         f["body"] = body
     # 补上从机器码 [bp-d] 恢复的 Ghidra 漏标局部栈缓冲声明
+    # G62: 必须检查“是否已有声明行”, 不能搜名字是否出现 — 阶段 4a 已把本名
+    # 写进调用实参, 之前的 `if re.search(name, body): continue` 会误判成已声明
+    # 而漏掉声明, 令调用者编译报 E1011 (f_0006 的 local_1a/local_c).
     for cname, nm in sorted(synth_locals):
         cf = by_name.get(cname)
         if not cf:
             continue
         cbody = cf.get("body") or ""
-        if re.search(r"\b" + re.escape(nm) + r"\b", cbody):
+        if any((_di := _decl_line_info(ln)) and _di[1] == nm
+               for ln in cbody.splitlines()):
             continue
         decl = f"  undefined1 {nm}[2];\r\n"
         idx = cbody.find("{")

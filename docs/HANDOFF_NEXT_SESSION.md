@@ -109,10 +109,11 @@
 
 ## 6. 下一步（优先级队列，供新 session 直接开工）
 
-> 状态更新（2026-12-23，G55/G56/G59）：启动主函数 `f_1000_0000` 与 `f_29c4_0000` 已分离且均不再是桩，7 处 `func_0x` 丢失寄存器实参、209 处混合栈参已按机器码证据恢复；编译/链接通过，stub=66，不再跑飞。最新 gap 见下面第 0 项。
+> 状态更新（2026-12-24，G62/G63）：`f_0000`/`f_0006`/`f_00a1`/`f_29c4_0000`/`f_1000_0000` 均不再是桩，stub=84，前 3 条 INT21 继续对齐；第 4 条 orig `6300` vs recon `4AF6`。最新 gap 见下面第 0 项。
+> 状态更新（2026-12-23，G55/G56/G59）：启动主函数 `f_1000_0000` 与 `f_29c4_0000` 已分离且均不再是桩，7 处 `func_0x` 丢失寄存器实参、209 处混合栈参已按机器码证据恢复；编译/链接通过，stub=66，不再跑飞。
 > 状态更新（2026-12-21）：第 1 项（entry DS=PSP）与第 2 项（far 回调指针）已由 G48 修复并验证——recon 首对 INT21 现为 `4A12,3000`（与原版一致），36382 条跳 `0000:2B60` 已消失。G49 修好混合栈参数，错误的 `4800` 分支消失。G50 修好前缀 CALL + 栈变量指针类型，桩数 87→82，f_f39e/f_42f0 恢复。
 
-0. **G61 之后的卡点（最新，启动首次内存分配块大小差 0xAF4 节）**：前 3 条 INT21 `4A12,3000,4A12` 已对齐、第 3 条 DX=0xCD70 完全一致；第 4 条 orig `6300` vs recon `2524`。第 3 条 INT21 瞬间 DGROUP 仅 `g_770f`/`g_7713` 不同（orig 0x2A7B vs recon 0x1F8F，差 0xAF4=2796），DS/SS/ES/CX/DX 均取此值；回溯到第 1 条 INT21 `4A`，BX 已差 0xAF4（orig 0x2D40 vs recon 0x2254），且 `int21_args` 恢复的启动表达式两边相同 ⇒ 差来自运行时输入（Watcom CRT 按程序映像/堆布局算出的块大小），不是栈参证据。下一步逐指令核对 `entry` 首条 4A 前 BX 的取值链（含 `_load_mz` 加载的映像大小、PSP/DGROUP 布局与 `dos_int21_4a` thunk 实参传递），不硬编码样本、不再堆标志/保守桩补丁。G59 回归的教训见 `docs/VERSION_RUNLOG.md` G60/G61 条目：不要再用「静态无引用跳过 caller」这类粗粒度过滤。
+0. **G63 之后的卡点（最新，启动首次内存分配块大小差仍在）**：G62/G63 修好 `unaff_BP` 重叠入口碎片截断与共享尾部 `jmp` 证据后，`f_0000`/`f_0006`/`f_00a1`/`f_29c4_0000` 均恢复非桩，stub=84，`mixed_promoted=221`，`calls=586`。前 3 条 INT21 `4A12,3000,4A12` 继续对齐、第 3 条 DX=0xCD70 一致（BX 9403 vs orig 12096）；第 4 条 orig `6300` vs recon `4AF6`（G61 为 `2524`，不再是提前 `4C00` 退出）。第 1 条 `4A` 的 BX 仍差（orig 11584 vs recon 8891）。下一步仍应逐指令核对 `entry` 首条 4A 前 BX 的取值链（Watcom CRT 映像大小/堆布局、`_load_mz`、`dos_int21_4a` thunk 实参），不硬编码样本、不再堆栈参补丁。G59/G62 回归教训见 `docs/VERSION_RUNLOG.md` G60/G61 与 G62/G63 条目：不要用「静态无引用跳过 caller」这类粗粒度过滤；`_caller_bounds` 必须返回窗口长度而非结束偏移，窗口不得被 `unaff_BP` 碎片截断，也不能漏掉短碎片 `jmp` 到非入口共享尾部的调用。
 1. **entry 寄存器语义**（G48 已修，保留记录）：G47 A/B 首对 INT21 为 `4AA8` vs 原版 `4A12`——原版入口 DS=PSP；修法：启动桩以 DS=PSP/ES=PSP 调 entry_，绑定 `unaff_DS`。G48 后 recon 首对已 `4A12,3000`。
 2. **DGROUP far 回调指针重定位**（G48 已修，保留记录）：Watcom 退出记录 far 指针被 Ghidra 当 2 字节 int，seg=0 → 跳 `0000:2B60`。G48 按 4 字节 far 指针恢复并 `CALL_FAR_PTR` 调用后已消除。
 2. **DGROUP far 回调指针重定位**：Watcom 退出记录（DGROUP:0x7946 起 6B：flag/prio/offset/seg）是 far 指针；Ghidra 生成 `(*(code *)*param_1)(0x29c4)` 把 16 位 int 转 far `code *`，seg=0 → 36382 条跳 `0000:2B60` 执行全 0。需按 4 字节 far 指针恢复，并把记录里的 offset/seg 重定位到 recon 对应分片符号（扩 `code_table_relocations`）。
@@ -177,6 +178,7 @@ python -m pytest -q -p no:cacheprovider
 13. G53 medium 模型：分片影子构建是 `-mm`（far code/near data），所有 asm 助手（含 `capture_flags_`、各 `dos_int21_XX_`）必须 `retf`，用 `ret` 会每次残留 2 字节 CS 跳飞。
 14. G54 死循环真相：不是 `while(1)`，是未初始化指针型 `in_stack_*` 写坏栈帧 → `retf` 弹出 DGROUP 段 → 数据段/段 0 当代码执行 → 撞进 `_cstart` 重启。预防三件套：`strip_push_cs_call_args`（必须在 `func_0x` 名字替换**前**调）、`guard_unresolved_in_stack_pointers` 保守桩化、`dual_run_align` 的 `guard_runaway` 早停并报现场。
 15. G54 诊断脚本坑：原版函数符号映射不要再加 `load_seg*16`（`_trace_orig_range.py` 曾因此函数名整体错位一轮）；`push cs; call near` 目标计算里 `i` 已是镜像绝对偏移，别再加 `off`。
+16. G62/G63 证据窗口坑：`_caller_bounds` 的第二返回值是**窗口长度**，不是相对 `load_base` 的结束偏移（误用会让短函数窗口膨胀数万字节）；Ghidra 的 `unaff_BP` 重叠入口碎片不是真实边界；短碎片常 `jmp` 到非入口共享尾部发 `lcall`，只按 `size` 线性截断会漏掉唯一调用点；合成局部声明必须查「是否已有声明行」，不能搜名字是否出现（阶段 4a 已把名字写进调用实参）。
 
 ---
 
