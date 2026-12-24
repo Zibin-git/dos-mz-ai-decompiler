@@ -1,4 +1,4 @@
-# 接手文档 — DOS 反编译平台（截至 2026-12-22）
+# 接手文档 — DOS 反编译平台（截至 2026-12-24）
 
 > 用途：会话过大、重开子 session 时，新接手的人先读这一份就能接上。
 > 读法：第 1 节（规则）→ 第 2 节（状态）→ 第 5 节（证据边界）→ 第 6 节（下一步）。
@@ -28,12 +28,12 @@
 |---|---|
 | 仓库 | `/d/Users/Hezb/WorkBuddy/spaces/2026_12_12_09-17-08/dos-decompiler-platform`（Python 里用 `D:/tmp/...`，别用 `/d/tmp`） |
 | 分支 | `feat/p13-semantic-recovery` |
-| 最新提交 | `8fa2751` @ G64（本地未推；G65–G68 工作树待提交） |
-| 工作区 | G65–G68 改动（`tools/p9_generate.py`、4 个新单测文件、文档）；另手工补全 `D:/tmp/g55_ghidra/ghidra_export.json` 的 `compiler_fingerprint` |
+| 最新提交 | `09d951d` @ G65–G68 主题（本地未推；G68 实际代码/单测与 G69–G72 工作树待提交） |
+| 工作区 | G68–G72 改动（`tools/p9_generate.py`、`tools/machine_flow.py`、新增单测 `test_p13_g68_func0x_entry_args.py` / `test_p13_g70_global_width.py` / `test_p13_g71_int21_raw_ah.py` / `test_p13_g72_seg_imm.py`、文档）；另手工补全 `D:/tmp/g55_ghidra/ghidra_export.json` 的 `compiler_fingerprint` |
 | main | `a802ff1`（未动，禁止合并） |
-| 全量测试 | 299 passed + 11 subtests（G65 +2，G66 +3，G66/G67 +2，G67 +2） |
-| 当前状态 | parity 仍 `behavior_diverged`，但**前 4 条 INT21 首次对齐**。G65 恢复 push 前缀入口 `f_8850`；G66 修 E1034/E1029，stub 84→66，并定位栈帧越界；G67 连续局部帧扩展 + 循环 extraout 保留恢复；G68 重建 21 片 `-mm` 编译/链接通过，stub=66，`dgroup_align` 对齐 `2259:0000`，`frame_layout.rewritten=['f_29c4_0000']`。INT21 ORIG `[4A12,3000,4A12,6300,4A7B,...]` vs RECON `[4A12,3000,4A12,6300,483D,...]`；#4 `6300` 的 BX=31036/DX=0 与原版一致（CX 32 vs 31046） |
-| 当前阻塞 | 第 5 条系统服务分叉（orig `4A7B` vs recon `483D`），且第 4 条 `6300` 的 CX 仍有差异。已定位：orig 在 `FUN_29c4_72f9 → FUN_29c4_4211` 后返回非 0 继续初始化链，recon `f_72f9 → f_4211` 返回 0 → `f_20e0 → f_5f49 → 483D`。下一步沿 `f_4211/f_38f6/thunk_FUN_29c4_86f4` 查返回值差异，不硬编码样本；勿回退 G62/G64/G67 的通用规则 |
+| 全量测试 | 305 passed + 11 subtests（G68 +2、G70 +2、G71 +3、G72 +2 均含在内） |
+| 当前状态 | parity 仍 `behavior_diverged`，但**前 5 条 INT21 首次全部对齐**。G68 入口形参回退修 `f_72f9` 的 `func_0x` 调用点；G70 `_direct_ptr_use` 让 `g_76ec` 回落 word，`f_21eb` 恢复 LIVE（stub 66→63）；G71 raw INT21 从机器流补 AH（`0059→4A59`）；G72 `mov reg,dseg_para` 归一 `dgroup_seg`（`4A59→4A7B`）。G72 重建：21 片 `-mm` 编译/链接通过，stub=63，`dgroup_align` 对齐 `2259:0000`。INT21 ORIG `[4A12,3000,4A12,6300,4A7B,4A12,3800]` vs RECON `[4A12,3000,4A12,6300,4A7B,2524,3523,2523,3D01,4000,4000,4C0F]`，`matched_int21=5` |
+| 当前阻塞 | 第 6 条系统服务分叉（orig `4A12` @`0x22500` vs recon `2524` @`f_2b23→dos_int21_25`）。已定位：`f_21eb` 中 `uVar5 = f_7718(); f_4211((int)uVar5 + (int)((ulong)uVar5 >> 0x10) - 8, 0)`，高 16 位应为调用前 DX（`f_7718` 只改 AX、保留 DX；原版实测 AX=0x1F46、DX=0x3290→传 20942，recon 因 `long` 返回 DX=0 只传 8000，`f_42f0` 提前返回非 0 使 `f_4211` 提前退出，走到 `2524/3D01/4C0F` 收尾路径）。下一步：给「调用返回 32 位值高半字 `(ulong)X >> 0x10`」建立从调用点 DX 的机器流绑定（G73）。注意 ImageFlow 在 `f_21eb` 的 `cmp bx,0x1000; jbe` 合并点选了未走分支，且 `and bl,0xf`/字节掩码未符号化，需要补条件剪枝或掩码符号支持才能得到正确 DX 表达式；勿回退 G62–G72 的通用规则 |
 
 最近提交链：`fb4479e` → `3e5f7c3` → `d9ae705` → `da51596` → `0fd9694` → `4f41bb6` → `4611dc8`。
 
@@ -115,7 +115,7 @@
 > 状态更新（2026-12-23，G55/G56/G59）：启动主函数 `f_1000_0000` 与 `f_29c4_0000` 已分离且均不再是桩，7 处 `func_0x` 丢失寄存器实参、209 处混合栈参已按机器码证据恢复；编译/链接通过，stub=66，不再跑飞。
 > 状态更新（2026-12-21）：第 1 项（entry DS=PSP）与第 2 项（far 回调指针）已由 G48 修复并验证——recon 首对 INT21 现为 `4A12,3000`（与原版一致），36382 条跳 `0000:2B60` 已消失。G49 修好混合栈参数，错误的 `4800` 分支消失。G50 修好前缀 CALL + 栈变量指针类型，桩数 87→82，f_f39e/f_42f0 恢复。
 
-0. **G68 之后的卡点（最新，第 5 条 INT21 `4A7B` vs `483D`）**：G65–G68 已让第 4 条 `6300` 首次对齐（BX=31036/DX=0 一致，CX 32 vs orig 31046）。第 5 条 orig `4A7B` @`FUN_29c4_60e0` vs recon `483D` @`f_5f49`：recon 在 `f_72f9 → f_4211` 得到 0 而走 `if (iVar1 == 0) f_20e0()` 分支，`f_20e0 → f_5f49 → 483D`；原版 `FUN_29c4_72f9 → FUN_29c4_4211` 返回非 0 继续初始化链（`72f9 → 4211 → 4225 → 42f0`、最终 `21eb → 60b7 → 60e0 → 4A7B`）。下一步沿 `f_4211/f_38f6/thunk_FUN_29c4_86f4` 查返回值差异及 `f_72f9` 的实参传法（Ghidra `func_0x0003de51(0x29c4,param_3)`），不硬编码样本。G59/G62/G64/G67 回归教训见 `docs/VERSION_RUNLOG.md`：不要「静态无引用跳过 caller」；`_caller_bounds` 返回窗口长度；影子 DGROUP 段布局必须对齐原版 MZ 段偏移；被调按指针下标深写时调用方局部须改连续字节帧；循环内 `extraout_*` 回退要先查 `ImageFlow.preserves` 证据。
+0. **G72 之后的卡点（最新，第 6 条 INT21 `4A12` vs `2524`）**：G68–G72 已让前 5 条 INT21 逐字节对齐（第 5 条 `4A7B`，AH=4A、AL=dgroup_seg 低字节；BX/DX 一致，CX 4 vs 7904 仅未比较差异）；stub=63。第 6 条 orig `4A12` @`f_8885`(0x22500) vs recon `2524`：`f_21eb` 调 `f_7718()` 后 `f_4211` 的参数应为 `AX + DX - 8`（原版实测 8006+12944-8=20942），recon 的 `f_7718`（`long` 返回）把 DX 清 0 只传 8000，`f_42f0` 提前返回非 0 导致 `f_4211` 提前返回，随后走 `f_2f96/f_2fb0/f_376e/f_1c61/entry/f_2f5e/f_1000_0000` 及 `2524/3523/2523/3D01/4000/4000/4C0F` 收尾。建议实现 G73：把 `(ulong)uVar >> 0x10`（调用返回高半字，对 16 位返回函数且 callee 保留 DX 时等于调用点 DX）绑定为机器流 DX 表达式；需先让 ImageFlow 支持 `and reg8, imm`/字节低高投影的符号跟踪，并避免 `cmp bx,0x1000; jbe` 合并点选错分支（可做常量标志剪枝/多状态保留）。不硬编码样本/地址。G59/G62/G64/G67/G70/G71/G72 回归教训见 `docs/VERSION_RUNLOG.md`。
 1. **entry 寄存器语义**（G48 已修，保留记录）：G47 A/B 首对 INT21 为 `4AA8` vs 原版 `4A12`——原版入口 DS=PSP；修法：启动桩以 DS=PSP/ES=PSP 调 entry_，绑定 `unaff_DS`。G48 后 recon 首对已 `4A12,3000`。
 2. **DGROUP far 回调指针重定位**（G48 已修，保留记录）：Watcom 退出记录 far 指针被 Ghidra 当 2 字节 int，seg=0 → 跳 `0000:2B60`。G48 按 4 字节 far 指针恢复并 `CALL_FAR_PTR` 调用后已消除。
 2. **DGROUP far 回调指针重定位**：Watcom 退出记录（DGROUP:0x7946 起 6B：flag/prio/offset/seg）是 far 指针；Ghidra 生成 `(*(code *)*param_1)(0x29c4)` 把 16 位 int 转 far `code *`，seg=0 → 36382 条跳 `0000:2B60` 执行全 0。需按 4 字节 far 指针恢复，并把记录里的 offset/seg 重定位到 recon 对应分片符号（扩 `code_table_relocations`）。

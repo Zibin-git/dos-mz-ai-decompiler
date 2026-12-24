@@ -953,6 +953,16 @@ def _rc_recover_site(img: bytes, md, entry_off: int, call_off: int,
     if regs is None:
         return None
     valid_names = set(types)
+    # G68: 当求值块就是函数入口块时, 未被改写的寄存器仍持有入口寄存器实参;
+    # Watcom __regcall 前 4 个形参按 AX,DX,BX,CX 传入. Ghidra pcode 快照
+    # (regmap) 在这些调用点可能为空或缺项, 此时按 ABI 回退到调用者形参名.
+    entry_regs: dict[str, str] = {}
+    _hdr = caller_pc[:caller_pc.find("{")] if "{" in caller_pc else caller_pc
+    if bstart == entry_off and "__regcall" in _hdr:
+        for _k, _p in enumerate(_rc_sig_params(caller_pc)[:4]):
+            _t, _nm = _decl_type_name(_p)
+            if _nm:
+                entry_regs[_RC_SLOT_REGS[_k]] = _nm
 
     def _node_is_ptr(node) -> bool:
         k = node[0]
@@ -976,7 +986,7 @@ def _rc_recover_site(img: bytes, md, entry_off: int, call_off: int,
             else:
                 s = _mixed_hex(v)
         elif k == "R":
-            nm = regmap.get(node[1])
+            nm = regmap.get(node[1]) or entry_regs.get(node[1])
             if not nm or nm not in valid_names:
                 return None
             s = nm
@@ -4232,7 +4242,8 @@ def _int21_ah(val) -> int | None:
 
 def rewrite_int21_args(functions: list[dict], export: dict,
                        orig_exe: str | None = None,
-                       dseg_para: int | None = None) -> dict:
+                       dseg_para: int | None = None,
+                       known_ahs: set[int] | None = None) -> dict:
     """G34: 用机器码数据流给 asm INT21 thunk 直调补回寄存器实参.
 
     `dos_int21_XX()` 由改写器生成时丢了参数; 但机器码在 INT 21h 站点前
@@ -4242,7 +4253,8 @@ def rewrite_int21_args(functions: list[dict], export: dict,
     (AL: 子功能/模式; AH 由 thunk 设定). 推不出的槽保守传 0, 全推不出则保持
     原样. 纯机器码证据, 不针对样本/地址.
     """
-    res = {"enabled": False, "functions": 0, "calls": 0, "bindings": []}
+    res = {"enabled": False, "functions": 0, "calls": 0, "bindings": [],
+           "renamed": []}
     if not orig_exe or not Path(orig_exe).exists():
         res["gap"] = "no orig_exe"
         return res
@@ -4353,6 +4365,18 @@ def rewrite_int21_args(functions: list[dict], export: dict,
                 continue
             used.add(pick)
             rg = sites[pick][1]
+            # G71: 选中 raw thunk 时它不设 AH. 机器流若已证明 INT21 前 AX 的高字节
+            # (如 `mov ah,0x4a; int 21h`), 改调已生成的 dos_int21_XX thunk 由 thunk
+            # 设 AH; 否则按 AL 重装 AX 会把 AH 清零 (4Ah 变 00h/退出, 后续全不走).
+            if name == "dos_int21_raw":
+                fah = _int21_ah(rg.get("AX"))
+                if fah is not None and known_ahs and fah in known_ahs:
+                    newname = f"dos_int21_{fah:02x}"
+                    edits.append((bc["start"], bc["start"] + len(name), newname))
+                    res["renamed"].append({"func": f["name"], "site": sites[pick][0],
+                                           "from": name, "to": newname})
+                    name = newname
+                    ah = fah
             exprs = [
                 _reg_low_cexpr(rg.get("AX"), pnames, dseg_para),
                 _val_cexpr(rg.get("DX"), pnames, dseg_para),
@@ -5000,6 +5024,24 @@ def _infer_global_width(name: str, bodies: str, ptrs: set[str]) -> str:
     return "byte"
 
 
+def _direct_ptr_use(name: str, text: str) -> bool:
+    """G70: 生成 C 里该全局是否被当作指针直接消费.
+
+    只认真指针用法: 解引用 `*g`, 下标 `g[`, 成员 `g->`, 经指针调用 `g(`, 或
+    直接把符号自身强转成指针 `(T *)g`. 单纯与 `(T *)0xNNNN` 比较、经指针
+    临时变量中转赋值, 都可能只是 Ghidra 把 16 位整数误标成指针, 不算证据.
+    """
+    g = re.escape(name)
+    pats = (
+        r"\*\s*" + g + r"\b",
+        r"\b" + g + r"\s*\[",
+        r"\b" + g + r"\s*->",
+        r"\b" + g + r"\s*\(",
+        r"\(\s*[A-Za-z_]\w*(?:\s+[A-Za-z_]\w*)*\s*\*+\s*\)\s*" + g + r"\b",
+    )
+    return any(re.search(p, text) for p in pats)
+
+
 def _machine_dgroup_widths(orig_exe: str | None, export: dict,
                            load_base: int, dseg_seg: int, window: int,
                            named_offsets: set[int] | None = None) -> dict[int, str]:
@@ -5098,8 +5140,13 @@ def shadow_global_aliases(export: dict, functions: list[dict],
         width = _infer_global_width(val, bodies, ptr_globals)
         if off in mach_w:
             mw = mach_w[off]
-            # 机器码证实为 word/long 时升宽 (硬证据压过 C 文本启发式); 指针维持 ptr
+            # 机器码证实为 word/long 时升宽 (硬证据压过 C 文本启发式); 指针维持 ptr,
+            # 但 G70: 若生成 C 中没有任何直接指针消费, 且机器码按 word 访问该槽,
+            # 则 ptr 只是 Ghidra 把 16 位整数与 (T*) 比较/中转造成的误判 -> 回落 word.
             if width != "ptr" and mw in ("word", "long"):
+                width = mw
+            elif (width == "ptr" and mw in ("word", "long")
+                  and not _direct_ptr_use(val, bodies)):
                 width = mw
         out[val] = {"seg": dseg_seg, "off": off, "width": width,
                     "ctype": ctype_of[width], "src": src}
@@ -7203,7 +7250,8 @@ def build(ghidra_json: str, out_c: str, max_rounds: int = 10,
     int21_args = (rewrite_int21_args(
                       functions, export, orig_exe,
                       dseg_para=((shadow_lay["dseg_off"] >> 4) & 0xFFFF)
-                      if shadow_lay else None)
+                      if shadow_lay else None,
+                      known_ahs=set(svc.get("ah_values") or []))
                   if (svc and orig_exe) else None)
     arity_trimmed = trim_extra_args(functions)
     arity_recovered = recover_missing_call_args(functions)

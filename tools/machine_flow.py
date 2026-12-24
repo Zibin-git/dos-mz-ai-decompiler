@@ -473,7 +473,16 @@ class ImageFlow:
                             # 8 位寄存器: 读取低/高字节值
                             _write_reg(nstate["r"], d.reg, _read_reg(nstate["r"], s_op.reg))
                     elif d.type == X86_OP_REG and s_op.type == X86_OP_IMM:
-                        _write_reg(nstate["r"], d.reg, ("c", s_op.imm & 0xFFFF))
+                        # G72: DGROUP 段值在镜像里是 MZ 重定位前的常量 (dseg_para);
+                        # 运行时会加装载段 delta. 装进通用寄存器的同值立即数同样
+                        # 归一为 dgroup_seg 符号, 否则 `mov dx,ds` 前的 `mov ax,0x2259`
+                        # 会把片段/实参写成常量 (INT21 前 AL = 段低字节时与原值差 delta).
+                        _imm = s_op.imm & 0xFFFF
+                        if (self.seg_mode and self.dseg_para is not None
+                                and _imm == self.dseg_para):
+                            _write_reg(nstate["r"], d.reg, _sym("dgroup_seg"))
+                        else:
+                            _write_reg(nstate["r"], d.reg, ("c", _imm))
                     elif d.type == X86_OP_REG and s_op.type == X86_OP_MEM:
                         key = self._mem_key(s_op, nstate["r"]) if self.seg_mode else None
                         val = nstate["mem"].get(key) if key is not None else None
