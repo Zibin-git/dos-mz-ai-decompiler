@@ -1,0 +1,72 @@
+{
+ "schema": "p14.p1_acceptance/v1",
+ "case_id": "p14-invalid-parameter-01",
+ "ground_truth": "R1",
+ "ground_truth_basis": "原版在 prog.exe /X 下复现 Invalid parameter - /X 且退出码 1，/B 消除",
+ "stages": {
+  "locator": {
+   "symptom": "Invalid parameter - /%s\n",
+   "string_addr": "0x3270d",
+   "xref_count": 1,
+   "site": "0x102cf",
+   "site_verified": true
+  },
+  "condition_tree": {
+   "nodes": 14,
+   "required_conditions": 12,
+   "alternative_conditions": 10
+  },
+  "diagnosis": {
+   "ranked_causes": [
+    "R1",
+    "R2",
+    "R3"
+   ],
+   "citation_total": 8,
+   "citation_passed": 8,
+   "unverified_shown": 0
+  },
+  "experiment": {
+   "verdicts": {
+    "S1": "orig_reproduced_shadow_missed",
+    "S2": "orig_eliminated",
+    "S3": "orig_eliminated",
+    "S4": "orig_eliminated"
+   },
+   "clean_scenarios": [
+    "S1",
+    "S2",
+    "S3"
+   ],
+   "orig_expected_matches": [
+    "S1",
+    "S2",
+    "S3"
+   ],
+   "orig_reproduced": [
+    "S1"
+   ],
+   "shadow_matched": [],
+   "a_lock_equivalent": false
+  },
+  "dialogue": {
+   "turns": 2,
+   "active_hypotheses": [
+    "R1"
+   ],
+   "converged": true,
+   "citations": "5/5"
+  }
+ },
+ "metrics": {
+  "top1_hit": true,
+  "top3_hit": true,
+  "citation_pass_rate": 1.0,
+  "unlocked_false_claims": 0,
+  "avg_dialogue_turns": 2,
+  "orig_reproducible_rate": 1.0,
+  "a_lock_shadow_matched": false
+ },
+ "verdict": "p1_closed_loop_pass_with_shadow_gap",
+ "honest_note": "原版已复现/消除关键结论，多轮问答收敛且引用全通过；但 G72 影子未匹配原版报警（orig_reproduced_shadow_missed），A 锁等价未达成，不得以影子结论替代原版裁决。"
+}

@@ -112,6 +112,19 @@
     "P1-5 已做原版复现与影子实验：prog.exe /X 原版输出 Invalid parameter - /X 且退出码 1；G72 影子未复现（orig_reproduced_shadow_missed），4 个场景影子 INT21 序列完全一致且退出码 15，说明当前影子未按命令行分支，不能作为该症状的 A 锁等价实验台。",
     "R2（未加引号含空格路径）在原版下触发 UC_ERR_FETCH_UNMAPPED，尚未得到干净的原版复现，不能标记为已验证。"
   ],
+  "acceptance": {
+    "ground_truth": "R1",
+    "ground_truth_basis": "原版在 prog.exe /X 下复现 Invalid parameter - /X 且退出码 1，/B 消除",
+    "symptom_pattern": "Invalid parameter",
+    "orig_alarm_offs": [719],
+    "dialogue_answers": {"Q1": "single", "Q2": "manual"},
+    "scenarios": [
+      {"id": "S1", "cmdline": "prog.exe /X", "expect_alarm": true},
+      {"id": "S2", "cmdline": "prog.exe /B", "expect_alarm": false},
+      {"id": "S3", "cmdline": "prog.exe", "expect_alarm": false},
+      {"id": "S4", "cmdline": "prog.exe \"my file.txt\"", "expect_alarm": false, "exclude_reason": "原版 UC_ERR_FETCH_UNMAPPED，虚拟环境桩不完整"}
+    ]
+  },
   "experiment": {
     "report": "docs/cases/p14_invalid_parameter_experiment.json",
     "summary": "原版在 prog.exe /X 下复现报警，G72 影子未匹配；当前状态为 orig_reproduced_shadow_missed，不以影子结论替代原版裁决。",

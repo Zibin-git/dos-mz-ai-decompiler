@@ -67,6 +67,10 @@ def build_condition_tree(exe: str | Path, ghidra_json: str | Path,
              if off_e < int(str(f["entry"]), 16) - lb <= off_e + 0x1000]
     end = min(len(lay["img"]), off_e + (min(nexts) - off_e if nexts else 0x1000))
     insns = _decode_range(lay["img"], off_e, end, lb)
+    if alarm not in insns and off_e <= off_a < off_e + 0x1000:
+        # 不同 Ghidra 导出的函数边界可能提前截断; 在 0x1000 上限内延到报警点重解.
+        end = min(len(lay["img"]), off_e + 0x1000, off_a + 16)
+        insns = _decode_range(lay["img"], off_e, end, lb)
     if alarm not in insns:
         raise ValueError("alarm_site not decoded inside function")
 
