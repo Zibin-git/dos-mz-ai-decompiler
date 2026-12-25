@@ -56,7 +56,7 @@
 - **出口门槛**：精度修复单测通过；检查点比较器可用于双跑。
 
 ### P1 首个样板案例（打通闭环）
-- 选 `samples/oss/edit/bin/edit.exe` 的真实警报（首选 `Cannot open printer file`），走通：
+- 选 `samples/oss/edit/bin/edit.exe` 的真实警报：`Invalid parameter - /%s\n`（原首选 `Cannot open printer file` 经机器码核查无直接 xref，详见 `docs/P14_CASE_INVALID_PARAMETER.md` §2），走通：
   定位 → 条件树 → 2–3 个候选成因 → 影子实验 → 原版确认 → 多轮问答记录 → 诊断报告。
 - 对话引擎最小版（假设列表 + 提问模板）；证据自动校验（citation-check，不过不展示）。
 - **出口门槛**：单个案例端到端完成，四项指标能报数。
@@ -73,7 +73,7 @@
 
 ## 5. 样板案例定义（P1）
 
-以 `Cannot open printer file` 为例的完成态：
+以 `Invalid parameter - /%s\n` 为例的完成态（事实包见 `docs/P14_CASE_INVALID_PARAMETER.md`）：
 
 1. 字符串地址与引用它的函数、调用链可点开查看（字节 + 地址）。
 2. 发出点的触发条件树：列出走到该报警所需条件（如打开设备失败、端口未配置等）。
