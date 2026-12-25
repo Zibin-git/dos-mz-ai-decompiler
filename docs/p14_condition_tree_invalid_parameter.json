@@ -1,0 +1,727 @@
+{
+ "exe": "samples/oss/edit/bin/edit.exe",
+ "sha256": "89e0079497e5e55466e6b35c6762707f0af0b6ecb45438efa1627768f14d5f86",
+ "function": {
+  "entry": "0x10105",
+  "alarm_site": "0x102cf",
+  "fired_instruction": {
+   "addr": "0x102cf",
+   "file_off": "0x1c8f",
+   "insn": "mov ax, 0x17d",
+   "bytes": "b87d01",
+   "condition": "mov ax, 0x17d"
+  }
+ },
+ "relevant_nodes": 226,
+ "required_conditions": [
+  {
+   "kind": "branch",
+   "branch": {
+    "addr": "0x10124",
+    "file_off": "0x1ae4",
+    "insn": "jne 0x10129",
+    "bytes": "7503",
+    "condition": "jcc jne 0x10129"
+   },
+   "test": {
+    "addr": "0x10122",
+    "file_off": "0x1ae2",
+    "insn": "test al, al",
+    "bytes": "84c0",
+    "condition": "test al, al"
+   },
+   "tag": "静态可判"
+  },
+  {
+   "kind": "branch",
+   "branch": {
+    "addr": "0x10175",
+    "file_off": "0x1b35",
+    "insn": "jne 0x101e4",
+    "bytes": "756d",
+    "condition": "jcc jne 0x101e4"
+   },
+   "test": {
+    "addr": "0x10172",
+    "file_off": "0x1b32",
+    "insn": "cmp ax, 0x32",
+    "bytes": "3d3200",
+    "condition": "cmp ax, 0x32"
+   },
+   "tag": "静态可判"
+  },
+  {
+   "kind": "branch",
+   "branch": {
+    "addr": "0x101c6",
+    "file_off": "0x1b86",
+    "insn": "jge 0x10225",
+    "bytes": "7d5d",
+    "condition": "jcc jge 0x10225"
+   },
+   "test": {
+    "addr": "0x101c3",
+    "file_off": "0x1b83",
+    "insn": "cmp bx, word ptr [bp - 2]",
+    "bytes": "3b5efe",
+    "condition": "cmp bx, word ptr [bp - 2]"
+   },
+   "tag": "需实验"
+  },
+  {
+   "kind": "branch",
+   "branch": {
+    "addr": "0x101da",
+    "file_off": "0x1b9a",
+    "insn": "jne 0x1023a",
+    "bytes": "755e",
+    "condition": "jcc jne 0x1023a"
+   },
+   "test": {
+    "addr": "0x101d8",
+    "file_off": "0x1b98",
+    "insn": "cmp al, 0x3f",
+    "bytes": "3c3f",
+    "condition": "cmp al, 0x3f"
+   },
+   "tag": "静态可判"
+  },
+  {
+   "kind": "branch",
+   "branch": {
+    "addr": "0x1023c",
+    "file_off": "0x1bfc",
+    "insn": "jne 0x1025f",
+    "bytes": "7521",
+    "condition": "jcc jne 0x1025f"
+   },
+   "test": {
+    "addr": "0x1023a",
+    "file_off": "0x1bfa",
+    "insn": "cmp al, 0x42",
+    "bytes": "3c42",
+    "condition": "cmp al, 0x42"
+   },
+   "tag": "静态可判"
+  },
+  {
+   "kind": "branch",
+   "branch": {
+    "addr": "0x10261",
+    "file_off": "0x1c21",
+    "insn": "je 0x1023e",
+    "bytes": "74db",
+    "condition": "jcc je 0x1023e"
+   },
+   "test": {
+    "addr": "0x1025f",
+    "file_off": "0x1c1f",
+    "insn": "cmp al, 0x62",
+    "bytes": "3c62",
+    "condition": "cmp al, 0x62"
+   },
+   "tag": "静态可判"
+  },
+  {
+   "kind": "branch",
+   "branch": {
+    "addr": "0x10265",
+    "file_off": "0x1c25",
+    "insn": "jne 0x1027b",
+    "bytes": "7514",
+    "condition": "jcc jne 0x1027b"
+   },
+   "test": {
+    "addr": "0x10263",
+    "file_off": "0x1c23",
+    "insn": "cmp al, 0x69",
+    "bytes": "3c69",
+    "condition": "cmp al, 0x69"
+   },
+   "tag": "静态可判"
+  },
+  {
+   "kind": "branch",
+   "branch": {
+    "addr": "0x1027d",
+    "file_off": "0x1c3d",
+    "insn": "je 0x10267",
+    "bytes": "74e8",
+    "condition": "jcc je 0x10267"
+   },
+   "test": {
+    "addr": "0x1027b",
+    "file_off": "0x1c3b",
+    "insn": "cmp al, 0x49",
+    "bytes": "3c49",
+    "condition": "cmp al, 0x49"
+   },
+   "tag": "静态可判"
+  },
+  {
+   "kind": "branch",
+   "branch": {
+    "addr": "0x10281",
+    "file_off": "0x1c41",
+    "insn": "jne 0x1028b",
+    "bytes": "7508",
+    "condition": "jcc jne 0x1028b"
+   },
+   "test": {
+    "addr": "0x1027f",
+    "file_off": "0x1c3f",
+    "insn": "cmp al, 0x72",
+    "bytes": "3c72",
+    "condition": "cmp al, 0x72"
+   },
+   "tag": "静态可判"
+  },
+  {
+   "kind": "branch",
+   "branch": {
+    "addr": "0x1028d",
+    "file_off": "0x1c4d",
+    "insn": "je 0x10283",
+    "bytes": "74f4",
+    "condition": "jcc je 0x10283"
+   },
+   "test": {
+    "addr": "0x1028b",
+    "file_off": "0x1c4b",
+    "insn": "cmp al, 0x52",
+    "bytes": "3c52",
+    "condition": "cmp al, 0x52"
+   },
+   "tag": "静态可判"
+  },
+  {
+   "kind": "branch",
+   "branch": {
+    "addr": "0x10291",
+    "file_off": "0x1c51",
+    "insn": "jne 0x102bf",
+    "bytes": "752c",
+    "condition": "jcc jne 0x102bf"
+   },
+   "test": {
+    "addr": "0x1028f",
+    "file_off": "0x1c4f",
+    "insn": "cmp al, 0x48",
+    "bytes": "3c48",
+    "condition": "cmp al, 0x48"
+   },
+   "tag": "静态可判"
+  },
+  {
+   "kind": "branch",
+   "branch": {
+    "addr": "0x102c1",
+    "file_off": "0x1c81",
+    "insn": "je 0x10293",
+    "bytes": "74d0",
+    "condition": "jcc je 0x10293"
+   },
+   "test": {
+    "addr": "0x102bf",
+    "file_off": "0x1c7f",
+    "insn": "cmp al, 0x68",
+    "bytes": "3c68",
+    "condition": "cmp al, 0x68"
+   },
+   "tag": "静态可判"
+  }
+ ],
+ "alternative_conditions": [
+  {
+   "kind": "branch",
+   "branch": {
+    "addr": "0x10148",
+    "file_off": "0x1b08",
+    "insn": "jne 0x10166",
+    "bytes": "751c",
+    "condition": "jcc jne 0x10166"
+   },
+   "test": {
+    "addr": "0x10142",
+    "file_off": "0x1b02",
+    "insn": "cmp word ptr ss:[0x7b88], 7",
+    "bytes": "36833e887b07",
+    "condition": "cmp word ptr ss:[0x7b88], 7"
+   },
+   "tag": "需实验"
+  },
+  {
+   "kind": "branch",
+   "branch": {
+    "addr": "0x10151",
+    "file_off": "0x1b11",
+    "insn": "jne 0x10166",
+    "bytes": "7513",
+    "condition": "jcc jne 0x10166"
+   },
+   "test": {
+    "addr": "0x1014f",
+    "file_off": "0x1b0f",
+    "insn": "test al, al",
+    "bytes": "84c0",
+    "condition": "test al, al"
+   },
+   "tag": "静态可判"
+  },
+  {
+   "kind": "branch",
+   "branch": {
+    "addr": "0x1015a",
+    "file_off": "0x1b1a",
+    "insn": "jne 0x10166",
+    "bytes": "750a",
+    "condition": "jcc jne 0x10166"
+   },
+   "test": {
+    "addr": "0x10158",
+    "file_off": "0x1b18",
+    "insn": "test al, al",
+    "bytes": "84c0",
+    "condition": "test al, al"
+   },
+   "tag": "静态可判"
+  },
+  {
+   "kind": "branch",
+   "branch": {
+    "addr": "0x101e7",
+    "file_off": "0x1ba7",
+    "insn": "jne 0x10228",
+    "bytes": "753f",
+    "condition": "jcc jne 0x10228"
+   },
+   "test": {
+    "addr": "0x101e4",
+    "file_off": "0x1ba4",
+    "insn": "cmp ax, 0x2b",
+    "bytes": "3d2b00",
+    "condition": "cmp ax, 0x2b"
+   },
+   "tag": "静态可判"
+  },
+  {
+   "kind": "branch",
+   "branch": {
+    "addr": "0x10201",
+    "file_off": "0x1bc1",
+    "insn": "je 0x10217",
+    "bytes": "7414",
+    "condition": "jcc je 0x10217"
+   },
+   "test": {
+    "addr": "0x101ff",
+    "file_off": "0x1bbf",
+    "insn": "test al, al",
+    "bytes": "84c0",
+    "condition": "test al, al"
+   },
+   "tag": "静态可判"
+  },
+  {
+   "kind": "branch",
+   "branch": {
+    "addr": "0x1021e",
+    "file_off": "0x1bde",
+    "insn": "jne 0x10203",
+    "bytes": "75e3",
+    "condition": "jcc jne 0x10203"
+   },
+   "test": {
+    "addr": "0x1021c",
+    "file_off": "0x1bdc",
+    "insn": "test al, al",
+    "bytes": "84c0",
+    "condition": "test al, al"
+   },
+   "tag": "静态可判"
+  },
+  {
+   "kind": "branch",
+   "branch": {
+    "addr": "0x1029a",
+    "file_off": "0x1c5a",
+    "insn": "je 0x102e3",
+    "bytes": "7447",
+    "condition": "jcc je 0x102e3"
+   },
+   "test": {
+    "addr": "0x10298",
+    "file_off": "0x1c58",
+    "insn": "test al, al",
+    "bytes": "84c0",
+    "condition": "test al, al"
+   },
+   "tag": "静态可判"
+  },
+  {
+   "kind": "branch",
+   "branch": {
+    "addr": "0x102a3",
+    "file_off": "0x1c63",
+    "insn": "je 0x102ef",
+    "bytes": "744a",
+    "condition": "jcc je 0x102ef"
+   },
+   "test": {
+    "addr": "0x102a1",
+    "file_off": "0x1c61",
+    "insn": "test al, al",
+    "bytes": "84c0",
+    "condition": "test al, al"
+   },
+   "tag": "静态可判"
+  },
+  {
+   "kind": "branch",
+   "branch": {
+    "addr": "0x102ea",
+    "file_off": "0x1caa",
+    "insn": "jne 0x1029c",
+    "bytes": "75b0",
+    "condition": "jcc jne 0x1029c"
+   },
+   "test": {
+    "addr": "0x102e8",
+    "file_off": "0x1ca8",
+    "insn": "test al, al",
+    "bytes": "84c0",
+    "condition": "test al, al"
+   },
+   "tag": "静态可判"
+  },
+  {
+   "kind": "branch",
+   "branch": {
+    "addr": "0x102f8",
+    "file_off": "0x1cb8",
+    "insn": "je 0x1032b",
+    "bytes": "7431",
+    "condition": "jcc je 0x1032b"
+   },
+   "test": {
+    "addr": "0x102f4",
+    "file_off": "0x1cb4",
+    "insn": "cmp word ptr [bp - 0xa], 0",
+    "bytes": "837ef600",
+    "condition": "cmp word ptr [bp - 0xa], 0"
+   },
+   "tag": "需实验"
+  }
+ ],
+ "call_sites": [
+  {
+   "addr": "0x10115",
+   "file_off": "0x1ad5",
+   "insn": "call 0x157ec",
+   "bytes": "e8d456",
+   "tag": "需实验"
+  },
+  {
+   "addr": "0x1014b",
+   "file_off": "0x1b0b",
+   "insn": "call 0x15e7b",
+   "bytes": "e82d5d",
+   "tag": "需实验"
+  },
+  {
+   "addr": "0x10161",
+   "file_off": "0x1b21",
+   "insn": "lcall 0x17f7, 0x89ae",
+   "bytes": "9aae89f717",
+   "tag": "需实验"
+  },
+  {
+   "addr": "0x101b2",
+   "file_off": "0x1b72",
+   "insn": "call 0x1009d",
+   "bytes": "e8e8fe",
+   "tag": "需实验"
+  },
+  {
+   "addr": "0x101fb",
+   "file_off": "0x1bbb",
+   "insn": "call 0x15eb4",
+   "bytes": "e8b65c",
+   "tag": "需实验"
+  },
+  {
+   "addr": "0x10253",
+   "file_off": "0x1c13",
+   "insn": "call 0x130b3",
+   "bytes": "e85d2e",
+   "tag": "需实验"
+  },
+  {
+   "addr": "0x1029d",
+   "file_off": "0x1c5d",
+   "insn": "call 0x15eb4",
+   "bytes": "e8145c",
+   "tag": "需实验"
+  },
+  {
+   "addr": "0x102b9",
+   "file_off": "0x1c79",
+   "insn": "call 0x12f9a",
+   "bytes": "e8de2c",
+   "tag": "需实验"
+  },
+  {
+   "addr": "0x102c7",
+   "file_off": "0x1c87",
+   "insn": "lcall 0x21e6, 0x3b6",
+   "bytes": "9ab603e621",
+   "tag": "需实验"
+  },
+  {
+   "addr": "0x102d3",
+   "file_off": "0x1c93",
+   "insn": "lcall 0x21e6, 0x3bb",
+   "bytes": "9abb03e621",
+   "tag": "需实验"
+  },
+  {
+   "addr": "0x10318",
+   "file_off": "0x1cd8",
+   "insn": "lcall 0x21e6, 0x424",
+   "bytes": "9a2404e621",
+   "tag": "需实验"
+  }
+ ],
+ "tree": {
+  "op": "AND",
+  "reason": "到达发出点需同时满足所有必经分支; 析取分支见 alternative_conditions",
+  "children": [
+   {
+    "kind": "branch",
+    "branch": {
+     "addr": "0x10124",
+     "file_off": "0x1ae4",
+     "insn": "jne 0x10129",
+     "bytes": "7503",
+     "condition": "jcc jne 0x10129"
+    },
+    "test": {
+     "addr": "0x10122",
+     "file_off": "0x1ae2",
+     "insn": "test al, al",
+     "bytes": "84c0",
+     "condition": "test al, al"
+    },
+    "tag": "静态可判"
+   },
+   {
+    "kind": "branch",
+    "branch": {
+     "addr": "0x10175",
+     "file_off": "0x1b35",
+     "insn": "jne 0x101e4",
+     "bytes": "756d",
+     "condition": "jcc jne 0x101e4"
+    },
+    "test": {
+     "addr": "0x10172",
+     "file_off": "0x1b32",
+     "insn": "cmp ax, 0x32",
+     "bytes": "3d3200",
+     "condition": "cmp ax, 0x32"
+    },
+    "tag": "静态可判"
+   },
+   {
+    "kind": "branch",
+    "branch": {
+     "addr": "0x101c6",
+     "file_off": "0x1b86",
+     "insn": "jge 0x10225",
+     "bytes": "7d5d",
+     "condition": "jcc jge 0x10225"
+    },
+    "test": {
+     "addr": "0x101c3",
+     "file_off": "0x1b83",
+     "insn": "cmp bx, word ptr [bp - 2]",
+     "bytes": "3b5efe",
+     "condition": "cmp bx, word ptr [bp - 2]"
+    },
+    "tag": "需实验"
+   },
+   {
+    "kind": "branch",
+    "branch": {
+     "addr": "0x101da",
+     "file_off": "0x1b9a",
+     "insn": "jne 0x1023a",
+     "bytes": "755e",
+     "condition": "jcc jne 0x1023a"
+    },
+    "test": {
+     "addr": "0x101d8",
+     "file_off": "0x1b98",
+     "insn": "cmp al, 0x3f",
+     "bytes": "3c3f",
+     "condition": "cmp al, 0x3f"
+    },
+    "tag": "静态可判"
+   },
+   {
+    "kind": "branch",
+    "branch": {
+     "addr": "0x1023c",
+     "file_off": "0x1bfc",
+     "insn": "jne 0x1025f",
+     "bytes": "7521",
+     "condition": "jcc jne 0x1025f"
+    },
+    "test": {
+     "addr": "0x1023a",
+     "file_off": "0x1bfa",
+     "insn": "cmp al, 0x42",
+     "bytes": "3c42",
+     "condition": "cmp al, 0x42"
+    },
+    "tag": "静态可判"
+   },
+   {
+    "kind": "branch",
+    "branch": {
+     "addr": "0x10261",
+     "file_off": "0x1c21",
+     "insn": "je 0x1023e",
+     "bytes": "74db",
+     "condition": "jcc je 0x1023e"
+    },
+    "test": {
+     "addr": "0x1025f",
+     "file_off": "0x1c1f",
+     "insn": "cmp al, 0x62",
+     "bytes": "3c62",
+     "condition": "cmp al, 0x62"
+    },
+    "tag": "静态可判"
+   },
+   {
+    "kind": "branch",
+    "branch": {
+     "addr": "0x10265",
+     "file_off": "0x1c25",
+     "insn": "jne 0x1027b",
+     "bytes": "7514",
+     "condition": "jcc jne 0x1027b"
+    },
+    "test": {
+     "addr": "0x10263",
+     "file_off": "0x1c23",
+     "insn": "cmp al, 0x69",
+     "bytes": "3c69",
+     "condition": "cmp al, 0x69"
+    },
+    "tag": "静态可判"
+   },
+   {
+    "kind": "branch",
+    "branch": {
+     "addr": "0x1027d",
+     "file_off": "0x1c3d",
+     "insn": "je 0x10267",
+     "bytes": "74e8",
+     "condition": "jcc je 0x10267"
+    },
+    "test": {
+     "addr": "0x1027b",
+     "file_off": "0x1c3b",
+     "insn": "cmp al, 0x49",
+     "bytes": "3c49",
+     "condition": "cmp al, 0x49"
+    },
+    "tag": "静态可判"
+   },
+   {
+    "kind": "branch",
+    "branch": {
+     "addr": "0x10281",
+     "file_off": "0x1c41",
+     "insn": "jne 0x1028b",
+     "bytes": "7508",
+     "condition": "jcc jne 0x1028b"
+    },
+    "test": {
+     "addr": "0x1027f",
+     "file_off": "0x1c3f",
+     "insn": "cmp al, 0x72",
+     "bytes": "3c72",
+     "condition": "cmp al, 0x72"
+    },
+    "tag": "静态可判"
+   },
+   {
+    "kind": "branch",
+    "branch": {
+     "addr": "0x1028d",
+     "file_off": "0x1c4d",
+     "insn": "je 0x10283",
+     "bytes": "74f4",
+     "condition": "jcc je 0x10283"
+    },
+    "test": {
+     "addr": "0x1028b",
+     "file_off": "0x1c4b",
+     "insn": "cmp al, 0x52",
+     "bytes": "3c52",
+     "condition": "cmp al, 0x52"
+    },
+    "tag": "静态可判"
+   },
+   {
+    "kind": "branch",
+    "branch": {
+     "addr": "0x10291",
+     "file_off": "0x1c51",
+     "insn": "jne 0x102bf",
+     "bytes": "752c",
+     "condition": "jcc jne 0x102bf"
+    },
+    "test": {
+     "addr": "0x1028f",
+     "file_off": "0x1c4f",
+     "insn": "cmp al, 0x48",
+     "bytes": "3c48",
+     "condition": "cmp al, 0x48"
+    },
+    "tag": "静态可判"
+   },
+   {
+    "kind": "branch",
+    "branch": {
+     "addr": "0x102c1",
+     "file_off": "0x1c81",
+     "insn": "je 0x10293",
+     "bytes": "74d0",
+     "condition": "jcc je 0x10293"
+    },
+    "test": {
+     "addr": "0x102bf",
+     "file_off": "0x1c7f",
+     "insn": "cmp al, 0x68",
+     "bytes": "3c68",
+     "condition": "cmp al, 0x68"
+    },
+    "tag": "静态可判"
+   },
+   {
+    "op": "LEAF",
+    "evidence": {
+     "addr": "0x102cf",
+     "file_off": "0x1c8f",
+     "insn": "mov ax, 0x17d",
+     "bytes": "b87d01",
+     "condition": "mov ax, 0x17d"
+    }
+   }
+  ]
+ }
+}
