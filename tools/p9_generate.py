@@ -4134,6 +4134,16 @@ def _term_cexpr(term, pnames: list[str], dseg_para: int | None = None) -> str | 
             return None
         op = ">>" if kind == "shr" else "<<"
         return f"((unsigned short)({inner}) {op} {term[2]})"
+    # P0-1: 字节投影/位掩码项的 C 渲染 (机器流已符号化, 不再退化为 UNK)
+    if kind in ("lb", "hb", "and"):
+        inner = _term_cexpr(term[1], pnames, dseg_para)
+        if inner is None:
+            return None
+        if kind == "lb":
+            return f"((unsigned short)({inner}) & 0xff)"
+        if kind == "hb":
+            return f"(((unsigned short)({inner}) >> 8) & 0xff)"
+        return f"((unsigned short)({inner}) & 0x{term[2]:x})"
     return None
 
 
@@ -4173,13 +4183,15 @@ def _val_cexpr(val, pnames: list[str], dseg_para: int | None = None) -> str | No
         head = _fmt_imm16(c) if c else out[0].lstrip("+ ")
         tail = " ".join(out if c else out[1:])
         return f"({head} {tail})" if tail else f"({head})"
-    if val[0] in ("lb", "hb"):
+    if val[0] in ("lb", "hb", "and"):
         inner = _val_cexpr(val[1], pnames, dseg_para)
         if inner is None:
             return None
         if val[0] == "lb":
             return f"((unsigned short)({inner}) & 0xff)"
-        return f"(((unsigned short)({inner}) >> 8) & 0xff)"
+        if val[0] == "hb":
+            return f"(((unsigned short)({inner}) >> 8) & 0xff)"
+        return f"((unsigned short)({inner}) & 0x{val[2]:x})"
     if val[0] == "s":
         k, part = val[1], val[2]
         if k >= len(pnames):
@@ -4214,7 +4226,7 @@ def _reg_low_cexpr(val, pnames: list[str], dseg_para: int | None = None) -> str 
     if val[0] in ("sym", "lin"):
         inner = _val_cexpr(val, pnames, dseg_para)
         return f"((unsigned short)({inner}) & 0xff)" if inner else None
-    if val[0] in ("lb", "hb"):
+    if val[0] in ("lb", "hb", "and"):
         return _val_cexpr(val, pnames, dseg_para)
     if val[0] == "s":
         k, part = val[1], val[2]

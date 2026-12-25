@@ -25,6 +25,12 @@ G53 段模式符号内存/算术扩展:
   DGROUP 基址常量 (dseg_para) 归一为 dgroup_seg; 跟踪 ES/DS 寻址的
   直接位移内存读写 (如 es:[76ee] 保存 PSP 段), 使启动代码的段基址算术
   能被还原成 psp_seg/dgroup_seg 表达式.
+
+P0-1 精度扩展:
+  ("and", v, mask)       位掩码符号 (如 `and bl,0xf`)
+  ("lb", v) / ("hb", v)  任意符号值的字节投影
+  state["cc"]            最近一次 cmp/test 的常量条件, 供 jcc 静态剪枝
+  trace_edges            实测分支边 (branch_off, target_off), 供符号条件消歧
 """
 from __future__ import annotations
 
@@ -84,6 +90,14 @@ _ALU_BIN = {
     "sal": lambda a, b: (a << b) & 0xFFFF if 0 <= b < 16 else a,
     "shr": lambda a, b: (a >> b) & 0xFFFF if 0 <= b < 16 else a,
     "sar": lambda a, b: a,
+}
+
+# 会改写 FLAGS 的指令 (cmp/test 单独记录条件, 其余一律清空 cc)
+_FLAGS_MOD = {
+    "add", "adc", "sub", "sbb", "and", "or", "xor", "inc", "dec", "neg",
+    "shl", "sal", "shr", "sar", "rol", "ror", "rcl", "rcr", "mul", "imul",
+    "div", "idiv", "daa", "das", "aaa", "aas", "aam", "aad",
+    "stc", "clc", "cmc", "std", "cld", "cmp", "test",
 }
 
 
@@ -155,6 +169,17 @@ def _lin_of(v):
         return (0, {(v[0], v[1], v[2]): 1})
     if v[0] == "lin":
         return (v[1] & 0xFFFF, {k: (coef % 0x10000) for k, coef in v[2]})
+    # P0-1: 字节投影 / 位掩码也是可追踪的符号项. 只在内层可规约为
+    # 单个系数 +1 的项时保留, 避免把二元表达式误当成一个原子.
+    if v[0] == "b" and len(v) >= 3 and v[2] == ("c", 0):
+        return _lin_of(v[1])
+    if v[0] in ("lb", "hb", "and"):
+        inner = _lin_of(v[1])
+        if inner is not None and len(inner[1]) == 1:
+            k, coef = next(iter(inner[1].items()))
+            if coef == 1:
+                term = (v[0], k) if v[0] in ("lb", "hb") else ("and", k, v[2])
+                return (0, {term: 1})
     return None
 
 
@@ -181,14 +206,15 @@ def _val_score(v) -> int:
         return 1
     if k == "b" and len(v) >= 3:
         return _val_score(v[1]) + _val_score(v[2])
-    if k in ("lb", "hb"):
+    if k in ("lb", "hb", "and"):
         return _val_score(v[1])
     if k in ("s", "sym", "g"):
         return 3
     if k == "lin":
         # 含依赖入口参数的项 (slot/shr) 比纯常量路径更能代表真实实参
         rich = sum(3 for term, _ in v[2]
-                   if isinstance(term, tuple) and term[0] in ("shr", "shl", "slot"))
+                   if isinstance(term, tuple)
+                   and term[0] in ("shr", "shl", "slot", "lb", "hb", "and"))
         return 4 + rich
     if k in ("shr", "shl"):
         lo = _lin_of(v[1])
@@ -260,12 +286,13 @@ def _entry_state(probe_reg: str | None = None, seg_mode: bool = False,
             r["SP"] = ("c", init_sp & 0xFFFF)
     if probe_reg and probe_reg in r:
         r[probe_reg] = PROBE
-    return {"r": r, "st": (), "bp_len": None, "mem": {}}
+    return {"r": r, "st": (), "bp_len": None, "cc": None, "mem": {}}
 
 
 def _clone(st):
     return {"r": dict(st["r"]), "st": st["st"],
-            "bp_len": st["bp_len"], "mem": dict(st.get("mem") or {})}
+            "bp_len": st["bp_len"], "cc": st.get("cc"),
+            "mem": dict(st.get("mem") or {})}
 
 
 def _merge_state(a, b):
@@ -273,7 +300,8 @@ def _merge_state(a, b):
         return _clone(b)
     if b is None:
         return _clone(a)
-    out = {"r": {}, "st": None, "bp_len": None, "mem": {}}
+    out = {"r": {}, "st": None, "bp_len": None, "cc": None, "mem": {}}
+    out["cc"] = a.get("cc") if a.get("cc") == b.get("cc") else None
     ma, mb = a.get("mem") or {}, b.get("mem") or {}
     for k in set(ma) & set(mb):
         if ma[k] == mb[k]:
@@ -297,7 +325,67 @@ def _merge_state(a, b):
 def _state_eq(a, b) -> bool:
     return (a["r"] == b["r"] and a["st"] == b["st"]
             and a["bp_len"] == b["bp_len"]
+            and a.get("cc") == b.get("cc")
             and (a.get("mem") or {}) == (b.get("mem") or {}))
+
+
+def _cond_true(mn: str, cc) -> bool | None:
+    """P0-1: 静态可判的条件跳转求值 (仅当比较双方都是常量).
+
+    cc 形如 ("cmp", lhs, rhs, size) 或 ("test", lhs, rhs, size),
+    其中 lhs/rhs 为抽象值. 无法判定时返回 None (由调用方保守探索双路).
+    """
+    if not cc or cc[0] not in ("cmp", "test"):
+        return None
+    op, a, b, size = cc
+    if a[0] != "c" or b[0] != "c":
+        return None
+    av, bv = a[1] & 0xFFFF, b[1] & 0xFFFF
+    signed = mn in ("jg", "jnle", "jge", "jnl", "jl", "jnge", "jle", "jng")
+    if signed and size == 1:
+        # 8 位有符号比较需按字节符号扩展, 抽象层未保留符号性 -> 不猜测
+        return None
+    if op == "test":
+        res = av & bv
+        zf = res == 0
+        cf = False
+        sf = bool((res >> (8 * size - 1)) & 1)
+        of = False
+    else:
+        diff = (av - bv) & 0xFFFF
+        zf = av == bv
+        cf = av < bv
+        sf = bool((diff >> (8 * size - 1)) & 1)
+        of = bool(((av ^ bv) & (av ^ diff)) & (1 << (8 * size - 1)))
+    if mn in ("je", "jz"):
+        return zf
+    if mn in ("jne", "jnz"):
+        return not zf
+    if mn in ("ja", "jnbe"):
+        return not cf and not zf
+    if mn in ("jae", "jnb", "jnc"):
+        return not cf
+    if mn in ("jb", "jnae", "jc"):
+        return cf
+    if mn in ("jbe", "jna"):
+        return cf or zf
+    if mn in ("jg", "jnle"):
+        return not zf and (sf == of)
+    if mn in ("jge", "jnl"):
+        return sf == of
+    if mn in ("jl", "jnge"):
+        return sf != of
+    if mn in ("jle", "jng"):
+        return zf or (sf != of)
+    return None
+
+
+def _cmp_operand(op, regs: dict):
+    if op.type == X86_OP_REG:
+        return _read_reg(regs, op.reg)
+    if op.type == X86_OP_IMM:
+        return ("c", op.imm & 0xFFFF)
+    return UNK
 
 
 def read_mz_image(path: str | Path) -> bytes:
@@ -340,12 +428,17 @@ class ImageFlow:
 
     def __init__(self, exe_path: str | Path, max_steps: int = 6000,
                  known_entries: set[int] | None = None,
-                 seg_mode: bool = False, dseg_para: int | None = None):
+                 seg_mode: bool = False, dseg_para: int | None = None,
+                 trace_edges: set[tuple[int, int]] | None = None):
         if not _HAVE_CAPSTONE:
             raise RuntimeError("capstone not available")
         self.img = read_mz_image(exe_path)
         self.seg_mode = bool(seg_mode)
         self.dseg_para = dseg_para
+        # P0-1: 动态 trace 证明过的分支边 (branch_off, target_off).
+        # 静态抽象无法判定符号比较时, 用实测路径消歧, 避免合并点把
+        # 未走的分支选为代表状态; 未提供时保持保守双路探索.
+        self.trace_edges = set(trace_edges or ())
         try:
             raw = Path(exe_path).read_bytes()
             self.hdr_sp = struct.unpack_from("<H", raw, 0x10)[0]
@@ -424,6 +517,12 @@ class ImageFlow:
             ops = ins.operands
             cur = st
             nstate = _clone(cur)
+            # P0-1: 维护最近一次常量 cmp/test, 供紧随其后的 jcc 静态剪枝
+            if mn in ("cmp", "test") and len(ops) == 2:
+                nstate["cc"] = (mn, _cmp_operand(ops[0], nstate["r"]),
+                                _cmp_operand(ops[1], nstate["r"]), ops[0].size)
+            elif mn in _FLAGS_MOD:
+                nstate["cc"] = None
 
             def push_state(target, s, src_addr):
                 if not (0 <= target < len(self.img)):
@@ -544,6 +643,15 @@ class ImageFlow:
                         sign = 1 if mn == "add" else -1
                         _write_reg(nstate["r"], d.reg,
                                    _lin_val(lc + sign * b, lt))
+                    elif self.seg_mode and mn == "and":
+                        # P0-1: `and bl,0xf` 这类掩码不可丢弃, 否则后续
+                        # `sub dx,bx` 会退化为 UNK (堆顶对齐算术丢失).
+                        la = _lin_of(a)
+                        if la is not None and len(la[1]) == 1 \
+                                and next(iter(la[1].values())) == 1:
+                            _write_reg(nstate["r"], d.reg, ("and", a, b))
+                        else:
+                            _write_reg(nstate["r"], d.reg, UNK)
                     else:
                         _write_reg(nstate["r"], d.reg, UNK)
                 elif (self.seg_mode and mn in ("add", "sub")
@@ -682,10 +790,20 @@ class ImageFlow:
 
             if mn.startswith("j") or mn in ("loop", "loope", "loopne", "jcxz"):
                 if len(ops) == 1 and ops[0].type == X86_OP_IMM:
-                    push_state(ops[0].imm, nstate, addr)
+                    target = ops[0].imm
+                    # P0-1: 先信实测 trace 边, 再试常量条件静态求值;
+                    # 两者都无结论时保守探索双路.
+                    rec = {t for b, t in self.trace_edges if b == addr}
+                    take = (target in rec) if rec else _cond_true(mn, cur.get("cc"))
+                    if take is True:
+                        push_state(target, nstate, addr)
+                    elif take is False:
+                        push_state(nxt, nstate, addr)
+                    else:
+                        push_state(target, nstate, addr)
+                        push_state(nxt, nstate, addr)
                 else:
                     unknown_exit = True
-                push_state(nxt, nstate, addr)
                 continue
 
             # 其余指令: 不改抽象寄存器值, 顺序执行
