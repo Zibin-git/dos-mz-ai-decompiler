@@ -1,7 +1,7 @@
 # P14 症状诊断平台实施方案
 
 > 分支：`feat/p14-symptom-diagnosis`（从 `feat/p13-semantic-recovery@2e49f41` 分出）
-> 状态：方案冻结 v1（2026-12-25）。是否回合并 `feat/p13-semantic-recovery` 日后另议，不合并 `main`。
+> 状态：方案冻结 v1 + 分支策略定稿（2026-12-25：p14 唯一活跃线，p13 封存基线，main 冻结）。
 
 ## 1. 目标
 
@@ -98,8 +98,14 @@
 | 实验环境难造（设备/BIOS） | 抽象为环境参数；不可造时降级“需用户给信息” |
 | 证据链依赖的模拟器自身有偏差 | P0 先修精度 + 证据自动校验；校验不过不展示 |
 
-## 8. 分支与协作
+## 8. 分支策略：p14 活跃、p13 封存（单主线，2026-12-25 定稿）
 
-- 新分支 `feat/p14-symptom-diagnosis` 从 `feat/p13-semantic-recovery`（`2e49f41`）分出。
-- 不合并 `main`；是否回合并 `feat/p13-semantic-recovery` 待样板案例跑通后讨论。
-- `feat/p13-semantic-recovery` 上的 G 系列规则冻结，仅作知识资产（转 IR 推理时参考）。
+| 分支 | 定位 | 规则 |
+|---|---|---|
+| `feat/p14-symptom-diagnosis` | **唯一活跃工作线** | P14 所有改动默认提交到此；从 `feat/p13-semantic-recovery@2e49f41` 分出 |
+| `feat/p13-semantic-recovery` | **封存基线** | 不再接收新提交；保留为版本对照与知识参照（G68–G72 原样冻结） |
+| `main` | 冻结（`a802ff1`） | 不合并；P1 样板案例跑通后再讨论是否回并 p13 / 合 main |
+
+- 共享文件（`tools/machine_flow.py`、`tools/p9_generate.py` 等）只在 p14 一处演进，避免双线冲突。
+- p13 若确需回填修复，先在本文档登记原因，确认后仅以 cherry-pick 方式回填，不直接在 p13 上开发。
+- 不推送远端，不合并 `main`；是否回并 `feat/p13-semantic-recovery` 待样板案例跑通后另议。
