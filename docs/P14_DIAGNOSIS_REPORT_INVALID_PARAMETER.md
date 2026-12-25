@@ -45,11 +45,21 @@
   1. 请用户提供实际执行的命令行或 AUTOEXEC.BAT 中 EDIT 那一行。
   2. 核对 `/` 后的字符是否属于 /? /B /I /R /H 集合。
 
+## 受控实验验证（A 锁）
+
+- 实验报告：`docs/cases/p14_invalid_parameter_experiment.json`
+- 结论：原版在 prog.exe /X 下复现报警，G72 影子未匹配；当前状态为 orig_reproduced_shadow_missed，不以影子结论替代原版裁决。
+- `S1` `prog.exe /X` → `orig_reproduced_shadow_missed`：原版 `Invalid parameter - /X\r\n` / 影子 ``
+- `S2` `prog.exe /B` → `orig_eliminated`：原版 `` / 影子 ``
+- `S3` `prog.exe` → `orig_eliminated`：原版 `` / 影子 ``
+- `S4` `prog.exe "my file.txt"` → `orig_eliminated`：原版 `` / 影子 ``
+
 ## 未决项 / 还需什么信息
 
-- 0x102c7: lcall 0x21e6,0x3b6（推测为参数文本格式化）是否需要首字符为 `/`，待 P1-5 静态/动态确认。
+- 0x102c7: lcall 0x21e6,0x3b6（推测为参数文本格式化）是否需要首字符为 `/`，待在 IR 层核对。
 - C1 (0x10124) 与 C2 (0x10175) 依赖运行时初始化/显示模式，需在受控实验中固定环境后复核。
-- 本案例尚未做原版复现与影子实验（P1-5 执行），当前结论仅完成静态定位与条件树。
+- P1-5 已做原版复现与影子实验：prog.exe /X 原版输出 Invalid parameter - /X 且退出码 1；G72 影子未复现（orig_reproduced_shadow_missed），4 个场景影子 INT21 序列完全一致且退出码 15，说明当前影子未按命令行分支，不能作为该症状的 A 锁等价实验台。
+- R2（未加引号含空格路径）在原版下触发 UC_ERR_FETCH_UNMAPPED，尚未得到干净的原版复现，不能标记为已验证。
 
 ## 校验统计
 

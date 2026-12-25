@@ -59,6 +59,7 @@ def build_report(case: dict, index: EvidenceIndex, top_n: int = 3) -> dict:
         "causes": top,
         "rejected_citations": rejected,
         "unresolved": case.get("unresolved") or [],
+        "experiment": case.get("experiment"),
         "metrics": {
             "citation_total": total_cites,
             "citation_passed": ok_cites,
@@ -93,6 +94,15 @@ def render_markdown(rep: dict) -> str:
             lines.append("- 怎么确认 / 复现：")
             for s in c["verify_steps"]:
                 lines.append(f"  1. {s}" if s == c["verify_steps"][0] else f"  2. {s}")
+        lines.append("")
+    exp = rep.get("experiment")
+    if exp:
+        lines += ["## 受控实验验证（A 锁）", "",
+                  f"- 实验报告：`{exp.get('report')}`",
+                  f"- 结论：{_one_line(exp.get('summary'))}"]
+        for s in exp.get("scenarios") or []:
+            lines.append(f"- `{s.get('id')}` `{s.get('cmdline')}` → `{s.get('verdict')}`："
+                         f"原版 `{_one_line(s.get('orig_out'))}` / 影子 `{_one_line(s.get('shadow_out'))}`")
         lines.append("")
     if rep["unresolved"]:
         lines += ["## 未决项 / 还需什么信息", ""]
