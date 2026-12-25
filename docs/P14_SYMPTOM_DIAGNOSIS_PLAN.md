@@ -108,4 +108,4 @@
 
 - 共享文件（`tools/machine_flow.py`、`tools/p9_generate.py` 等）只在 p14 一处演进，避免双线冲突。
 - p13 若确需回填修复，先在本文档登记原因，确认后仅以 cherry-pick 方式回填，不直接在 p13 上开发。
-- 不推送远端，不合并 `main`；是否回并 `feat/p13-semantic-recovery` 待样板案例跑通后另议。
+- 推送规则：`feat/p14-symptom-diagnosis` 已于 2026-12-25 推送至 `origin`（`git@github.com:Zibin-git/dos-mz-ai-decompiler.git`），后续 P14 提交正常推送该分支；`feat/p13-semantic-recovery` 与 `main` 不推送、不合并 `main`。是否回并 `feat/p13-semantic-recovery` 待样板案例跑通后另议。
