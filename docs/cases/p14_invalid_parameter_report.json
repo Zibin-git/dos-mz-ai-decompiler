@@ -1,0 +1,129 @@
+{
+ "schema": "p14.diagnosis_report/v1",
+ "symptom": "启动 EDIT 时弹出 Invalid parameter - /xxx 并立即退出",
+ "exe": "samples/oss/edit/bin/edit.exe",
+ "sha256": "89e0079497e5e55466e6b35c6762707f0af0b6ecb45438efa1627768f14d5f86",
+ "emission_point": {
+  "value": "Invalid parameter - /%s\n",
+  "addr": "0x3270d",
+  "file_off": "0x240cd",
+  "bytes": "496e76616c696420706172616d65746572202d202f25730a00",
+  "function": "FUN_1000_0105",
+  "site": "0x102cf",
+  "insn": "mov ax, 0x17d",
+  "insn_bytes": "b87d01"
+ },
+ "causes": [
+  {
+   "id": "R1",
+   "title": "命令行传了 EDIT 不认识的开关",
+   "tag": "需实验",
+   "score": 9,
+   "conditions": [
+    "C3",
+    "C4-C12"
+   ],
+   "evidence": [
+    {
+     "kind": "string",
+     "addr": "0x3270d",
+     "value": "Invalid parameter - /%s\n",
+     "verified": true
+    },
+    {
+     "kind": "bytes",
+     "addr": "0x102cf",
+     "bytes": "b87d01",
+     "verified": true
+    },
+    {
+     "kind": "bytes",
+     "addr": "0x102d3",
+     "bytes": "9abb03e621",
+     "verified": true
+    },
+    {
+     "kind": "bytes",
+     "addr": "0x101d8",
+     "bytes": "3c3f",
+     "verified": true
+    },
+    {
+     "kind": "bytes",
+     "addr": "0x102bf",
+     "bytes": "3c68",
+     "verified": true
+    }
+   ],
+   "verify_steps": [
+    "在隔离 DOS 环境用 `EDIT /X` 运行原版 exe，观察是否输出 Invalid parameter - /X 且退出码为 1。",
+    "改成合法开关 `EDIT /B` 复跑，观察报警是否消除。"
+   ],
+   "real_world_reason": "EDIT 的开关解析循环只接受 /?, /B,/b, /I,/i, /R,/r, /H,/h；其余首字符直接落入 0x102c3 的非法参数出口。"
+  },
+  {
+   "id": "R2",
+   "title": "文件名或路径含空格未加引号，被拆成两个参数",
+   "tag": "需实验",
+   "score": 7,
+   "conditions": [
+    "C3",
+    "C4-C12"
+   ],
+   "evidence": [
+    {
+     "kind": "bytes",
+     "addr": "0x101c3",
+     "bytes": "3b5efe",
+     "verified": true
+    },
+    {
+     "kind": "bytes",
+     "addr": "0x102cf",
+     "bytes": "b87d01",
+     "verified": true
+    }
+   ],
+   "verify_steps": [
+    "用含空格的未加引号路径启动 EDIT，观察报警文本中的 /%s 是否为路径第二段。",
+    "给路径加引号后复跑，观察报警是否消除。"
+   ],
+   "real_world_reason": "带空格路径未加引号时，第二段会被当作额外参数进入开关解析循环；若其首字符不在合法集合内即报此警。"
+  },
+  {
+   "id": "R3",
+   "title": "AUTOEXEC.BAT 或批处理脚本传错了参数",
+   "tag": "需用户给信息",
+   "score": 5,
+   "conditions": [
+    "C3",
+    "C4-C12"
+   ],
+   "evidence": [
+    {
+     "kind": "bytes",
+     "addr": "0x102cf",
+     "bytes": "b87d01",
+     "verified": true
+    }
+   ],
+   "verify_steps": [
+    "请用户提供实际执行的命令行或 AUTOEXEC.BAT 中 EDIT 那一行。",
+    "核对 `/` 后的字符是否属于 /? /B /I /R /H 集合。"
+   ],
+   "real_world_reason": "用户实际启动命令来自脚本而非手工输入，参数在脚本中被拼错或带多余字符。"
+  }
+ ],
+ "rejected_citations": [],
+ "unresolved": [
+  "0x102c7: lcall 0x21e6,0x3b6（推测为参数文本格式化）是否需要首字符为 `/`，待 P1-5 静态/动态确认。",
+  "C1 (0x10124) 与 C2 (0x10175) 依赖运行时初始化/显示模式，需在受控实验中固定环境后复核。",
+  "本案例尚未做原版复现与影子实验（P1-5 执行），当前结论仅完成静态定位与条件树。"
+ ],
+ "metrics": {
+  "citation_total": 8,
+  "citation_passed": 8,
+  "citation_pass_rate": 1.0,
+  "unverified_shown": 0
+ }
+}
