@@ -95,6 +95,27 @@ def render_markdown(rep: dict) -> str:
             for s in c["verify_steps"]:
                 lines.append(f"  1. {s}" if s == c["verify_steps"][0] else f"  2. {s}")
         lines.append("")
+    dlg = rep.get("dialogue")
+    if dlg:
+        lines += ["## 追问记录（假设—提问—剪枝）", "",
+                  f"- 当前存活假设：{', '.join(dlg.get('active_hypotheses') or []) or '无'}",
+                  f"- 已问轮数：{dlg.get('turns', 0)}", ""]
+        for t in dlg.get("transcript") or []:
+            lines += [f"### 第 {t['round']} 轮 · `{t['question_id']}`", "",
+                      f"- 问：{_one_line(t['question'])}",
+                      f"- 怎么查：{_one_line(t['how_to_check'])}",
+                      f"- 回答：`{t['answer']}`",
+                      f"- 假设变化：{', '.join(t['active_before']) or '无'} → "
+                      f"{', '.join(t['active_after']) or '无'}"
+                      + (f"（排除 {', '.join(t['eliminated'])}）" if t["eliminated"] else ""), ""]
+        nq = dlg.get("next_question")
+        if nq:
+            lines += ["### 下一问", "",
+                      f"- 问：{_one_line(nq['text'])}",
+                      f"- 怎么查：{_one_line(nq.get('how_to_check', ''))}",
+                      f"- 理由：{_one_line(nq.get('why', ''))}", ""]
+        lines.append(f"- 收敛说明：{_one_line(dlg.get('unresolved_note'))}")
+        lines.append("")
     exp = rep.get("experiment")
     if exp:
         lines += ["## 受控实验验证（A 锁）", "",

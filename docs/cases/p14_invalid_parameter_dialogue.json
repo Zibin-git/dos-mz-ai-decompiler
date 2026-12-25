@@ -1,0 +1,163 @@
+{
+ "schema": "p14.diagnosis_report/v1",
+ "symptom": "启动 EDIT 时弹出 Invalid parameter - /xxx 并立即退出",
+ "exe": "samples/oss/edit/bin/edit.exe",
+ "sha256": "89e0079497e5e55466e6b35c6762707f0af0b6ecb45438efa1627768f14d5f86",
+ "emission_point": {
+  "value": "Invalid parameter - /%s\n",
+  "addr": "0x3270d",
+  "file_off": "0x240cd",
+  "bytes": "496e76616c696420706172616d65746572202d202f25730a00",
+  "function": "FUN_1000_0105",
+  "site": "0x102cf",
+  "insn": "mov ax, 0x17d",
+  "insn_bytes": "b87d01"
+ },
+ "causes": [
+  {
+   "id": "R1",
+   "title": "命令行传了 EDIT 不认识的开关",
+   "tag": "需实验",
+   "score": 9,
+   "conditions": [
+    "C3",
+    "C4-C12"
+   ],
+   "evidence": [
+    {
+     "kind": "string",
+     "addr": "0x3270d",
+     "value": "Invalid parameter - /%s\n",
+     "verified": true
+    },
+    {
+     "kind": "bytes",
+     "addr": "0x102cf",
+     "bytes": "b87d01",
+     "verified": true
+    },
+    {
+     "kind": "bytes",
+     "addr": "0x102d3",
+     "bytes": "9abb03e621",
+     "verified": true
+    },
+    {
+     "kind": "bytes",
+     "addr": "0x101d8",
+     "bytes": "3c3f",
+     "verified": true
+    },
+    {
+     "kind": "bytes",
+     "addr": "0x102bf",
+     "bytes": "3c68",
+     "verified": true
+    }
+   ],
+   "verify_steps": [
+    "在隔离 DOS 环境用 `EDIT /X` 运行原版 exe，观察是否输出 Invalid parameter - /X 且退出码为 1。",
+    "改成合法开关 `EDIT /B` 复跑，观察报警是否消除。"
+   ],
+   "real_world_reason": "EDIT 的开关解析循环只接受 /?, /B,/b, /I,/i, /R,/r, /H,/h；其余首字符直接落入 0x102c3 的非法参数出口。"
+  }
+ ],
+ "rejected_citations": [],
+ "unresolved": [
+  "0x102c7: lcall 0x21e6,0x3b6（推测为参数文本格式化）是否需要首字符为 `/`，待在 IR 层核对。",
+  "C1 (0x10124) 与 C2 (0x10175) 依赖运行时初始化/显示模式，需在受控实验中固定环境后复核。",
+  "P1-5 已做原版复现与影子实验：prog.exe /X 原版输出 Invalid parameter - /X 且退出码 1；G72 影子未复现（orig_reproduced_shadow_missed），4 个场景影子 INT21 序列完全一致且退出码 15，说明当前影子未按命令行分支，不能作为该症状的 A 锁等价实验台。",
+  "R2（未加引号含空格路径）在原版下触发 UC_ERR_FETCH_UNMAPPED，尚未得到干净的原版复现，不能标记为已验证。"
+ ],
+ "experiment": {
+  "report": "docs/cases/p14_invalid_parameter_experiment.json",
+  "summary": "原版在 prog.exe /X 下复现报警，G72 影子未匹配；当前状态为 orig_reproduced_shadow_missed，不以影子结论替代原版裁决。",
+  "scenarios": [
+   {
+    "id": "S1",
+    "cmdline": "prog.exe /X",
+    "verdict": "orig_reproduced_shadow_missed",
+    "orig_out": "Invalid parameter - /X\\r\\n",
+    "shadow_out": ""
+   },
+   {
+    "id": "S2",
+    "cmdline": "prog.exe /B",
+    "verdict": "orig_eliminated",
+    "orig_out": "",
+    "shadow_out": ""
+   },
+   {
+    "id": "S3",
+    "cmdline": "prog.exe",
+    "verdict": "orig_eliminated",
+    "orig_out": "",
+    "shadow_out": ""
+   },
+   {
+    "id": "S4",
+    "cmdline": "prog.exe \"my file.txt\"",
+    "verdict": "orig_eliminated",
+    "orig_out": "",
+    "shadow_out": ""
+   }
+  ]
+ },
+ "metrics": {
+  "citation_total": 5,
+  "citation_passed": 5,
+  "citation_pass_rate": 1.0,
+  "unverified_shown": 0
+ },
+ "dialogue": {
+  "active_hypotheses": [
+   "R1"
+  ],
+  "asked_questions": [
+   "Q1",
+   "Q2"
+  ],
+  "turns": 2,
+  "transcript": [
+   {
+    "round": 1,
+    "question_id": "Q1",
+    "question": "报警里 / 后面显示的，是单个字母（例如 /X、/Z），还是一段带空格的路径？",
+    "how_to_check": "直接看屏幕上的报警文字，或把错误消息抄下来；不需要打开任何工具。",
+    "answer": "single",
+    "active_before": [
+     "R1",
+     "R2",
+     "R3"
+    ],
+    "active_after": [
+     "R1",
+     "R3"
+    ],
+    "eliminated": [
+     "R2"
+    ]
+   },
+   {
+    "round": 2,
+    "question_id": "Q2",
+    "question": "这次启动 EDIT 的命令，是你手工敲的，还是来自 AUTOEXEC.BAT 或其他批处理脚本？",
+    "how_to_check": "看自己刚才输入的命令；如果是开机自动弹出，用记事本查看 C:\\AUTOEXEC.BAT 或相应 .BAT 文件里带 EDIT 的那一行。",
+    "answer": "manual",
+    "active_before": [
+     "R1",
+     "R3"
+    ],
+    "active_after": [
+     "R1"
+    ],
+    "eliminated": [
+     "R3"
+    ]
+   }
+  ],
+  "converged": true,
+  "unresolved_note": "当前假设已收敛到 1 条且引用全通过；行为类结论仍需原版受控实验确认",
+  "next_question": null
+ }
+}

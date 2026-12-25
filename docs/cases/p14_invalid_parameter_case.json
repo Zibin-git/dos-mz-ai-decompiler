@@ -64,6 +64,48 @@
       ]
     }
   ],
+  "questions": [
+    {
+      "id": "Q1",
+      "text": "报警里 / 后面显示的，是单个字母（例如 /X、/Z），还是一段带空格的路径？",
+      "how_to_check": "直接看屏幕上的报警文字，或把错误消息抄下来；不需要打开任何工具。",
+      "discriminates": {
+        "single": ["R1", "R3"],
+        "path_fragment": ["R2"],
+        "unknown": ["R1", "R2", "R3"]
+      }
+    },
+    {
+      "id": "Q2",
+      "text": "这次启动 EDIT 的命令，是你手工敲的，还是来自 AUTOEXEC.BAT 或其他批处理脚本？",
+      "how_to_check": "看自己刚才输入的命令；如果是开机自动弹出，用记事本查看 C:\\AUTOEXEC.BAT 或相应 .BAT 文件里带 EDIT 的那一行。",
+      "discriminates": {
+        "manual": ["R1", "R2"],
+        "script": ["R3"],
+        "unknown": ["R1", "R2", "R3"]
+      }
+    },
+    {
+      "id": "Q3",
+      "text": "启动命令里的文件名或路径含空格，而且没有用英文双引号 \"\" 包起来吗？",
+      "how_to_check": "看命令中带空格的那一段前后有没有英文双引号，例如 EDIT \"C:\\MY DOCS\\A.TXT\" 是加了引号的。",
+      "discriminates": {
+        "yes": ["R2", "R3"],
+        "no": ["R1", "R3"],
+        "unknown": ["R1", "R2", "R3"]
+      }
+    },
+    {
+      "id": "Q4",
+      "text": "把参数换成 EDIT /B 后，这条报警是否消失？",
+      "how_to_check": "在 DOS 提示符下改敲 EDIT /B，看是否还弹同样的 Invalid parameter 报警。",
+      "discriminates": {
+        "yes": ["R1", "R3"],
+        "no": ["R2", "R3"],
+        "unknown": ["R1", "R2", "R3"]
+      }
+    }
+  ],
   "unresolved": [
     "0x102c7: lcall 0x21e6,0x3b6（推测为参数文本格式化）是否需要首字符为 `/`，待在 IR 层核对。",
     "C1 (0x10124) 与 C2 (0x10175) 依赖运行时初始化/显示模式，需在受控实验中固定环境后复核。",
